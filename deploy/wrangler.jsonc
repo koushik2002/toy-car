@@ -10,7 +10,7 @@
     "PUBLIC_WEB_URL": "https://staging.tinykars.com",
     "ALLOWED_ORIGINS": "https://staging.tinykars.com",
   },
-  "triggers": { "crons": ["* * * * *"] },
+  "triggers": { "crons": [] },
   "containers": [
     {
       "class_name": "TinyKarsContainer",

@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
 const port = 8080;
-const idleTimeout = 5 * 60 * 1000;
+const idleTimeout = 60 * 1000;
 const required = [
   'DATABASE_URL',
   'OUTBOX_ENCRYPTION_KEY',
@@ -93,12 +93,5 @@ export default {
         headers: { 'Cache-Control': 'no-store', 'Retry-After': '10' },
       });
     }
-  },
-  async scheduled(_controller, env) {
-    const response = await env.SHOP.getByName('store').fetch(
-      `${env.PUBLIC_WEB_URL}/api/health/ready`,
-    );
-    await response.body?.cancel();
-    if (!response.ok) throw new Error(`Tiny Kars background service returned ${response.status}`);
   },
 };
