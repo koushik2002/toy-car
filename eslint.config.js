@@ -39,4 +39,8 @@ export default tseslint.config(
     files: ['*.{js,mjs,cjs}', 'scripts/**/*.{js,mjs,cjs}'],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },
   },
+  {
+    files: ['deploy/cloudflare-worker.mjs'],
+    languageOptions: { globals: { ...globals.worker, scheduler: 'readonly' } },
+  },
 );

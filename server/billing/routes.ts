@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import type { ServerConfig } from '../config.js';
+import { lockOpenEvent } from './events.js';
 
 type SettingsRow = {
   id: string;
@@ -513,6 +514,7 @@ export async function registerBillingRoutes(
       customerPhone?: string;
       customerAddress?: string;
       paymentMethod?: 'cash' | 'upi' | 'card' | 'bank_transfer';
+      eventId?: string;
       note?: string;
       shippingPaise?: number;
       discountPaise?: number;
@@ -542,6 +544,7 @@ export async function registerBillingRoutes(
             customerPhone: { type: 'string', maxLength: 30 },
             customerAddress: { type: 'string', maxLength: 500 },
             paymentMethod: { type: 'string', enum: ['cash', 'upi', 'card', 'bank_transfer'] },
+            eventId: { type: 'string', format: 'uuid' },
             note: { type: 'string', maxLength: 500 },
             shippingPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
             discountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
@@ -575,6 +578,20 @@ export async function registerBillingRoutes(
       ]);
       if (!session) return reply;
       const b = request.body;
+      if (b.eventId && session.user.role === 'seller')
+        return fail(reply, 403, 'FORBIDDEN', 'Only admins can issue event invoices.');
+      if (
+        b.eventId &&
+        (b.channel !== 'offline' ||
+          !['cash', 'upi'].includes(b.paymentMethod || '') ||
+          b.items?.some((item) => !item.productId))
+      )
+        return fail(
+          reply,
+          400,
+          'EVENT_SALE_INVALID',
+          'Event sales require catalogue items and cash or UPI.',
+        );
       if (session.user.role === 'seller' && b.channel !== 'offline')
         return fail(reply, 403, 'FORBIDDEN', 'Sellers can issue counter-sale invoices only.');
       if (b.channel === 'online' && !b.orderId)
@@ -616,6 +633,7 @@ export async function registerBillingRoutes(
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        if (b.eventId) await lockOpenEvent(client, b.eventId);
         const settings = await client.query<SettingsRow>(
           'SELECT * FROM billing_settings WHERE active=true FOR SHARE',
         );
@@ -730,7 +748,18 @@ export async function registerBillingRoutes(
           const byId = new Map(products.rows.map((product) => [product.id, product]));
           for (const item of catalogueItems) {
             const product = byId.get(item.productId!)!;
-            if (product.available < item.quantity)
+            if (b.eventId) {
+              const updated = await client.query(
+                `UPDATE billing_event_stock SET sold=sold+$3
+                 WHERE event_id=$1 AND product_id=$2 AND taken-sold >= $3`,
+                [b.eventId, product.id, item.quantity],
+              );
+              if (!updated.rowCount)
+                throw Object.assign(
+                  new Error(`${product.name} does not have enough event stock.`),
+                  { httpStatus: 409, publicCode: 'INSUFFICIENT_EVENT_STOCK' },
+                );
+            } else if (product.available < item.quantity)
               throw Object.assign(new Error(`${product.name} does not have enough stock.`), {
                 httpStatus: 409,
                 publicCode: 'INSUFFICIENT_STOCK',
@@ -745,29 +774,32 @@ export async function registerBillingRoutes(
               units: [],
             });
             subtotalPaise += product.price_paise * item.quantity;
-            const updated = await client.query<{ available: number }>(
-              'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
-              [product.id, item.quantity],
-            );
-            await client.query(
-              `INSERT INTO inventory_movements
+            if (!b.eventId) {
+              const updated = await client.query<{ available: number }>(
+                'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
+                [product.id, item.quantity],
+              );
+              await client.query(
+                `INSERT INTO inventory_movements
                 (id,product_id,delta,after_available,reason,source_key,actor_id)
                VALUES($1,$2,$3,$4,'Offline invoice sale',$5,$6)`,
-              [
-                randomUUID(),
-                product.id,
-                -item.quantity,
-                updated.rows[0].available,
-                `invoice:${invoiceId}:${product.id}`,
-                session.user.id,
-              ],
-            );
+                [
+                  randomUUID(),
+                  product.id,
+                  -item.quantity,
+                  updated.rows[0].available,
+                  `invoice:${invoiceId}:${product.id}`,
+                  session.user.id,
+                ],
+              );
+            }
             if (product.serial_tracking) {
               const sold = await client.query<{ id: string; serial_code: string }>(
                 `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
-                  WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+                  WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1
+                    AND (($4::text IS NULL AND state='available') OR (state='reserved' AND sale_reference=$4))
                     ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id,serial_code`,
-                [product.id, number.rows[0].value, item.quantity],
+                [product.id, number.rows[0].value, item.quantity, b.eventId ?? null],
               );
               if (sold.rowCount !== item.quantity)
                 throw Object.assign(
@@ -809,8 +841,8 @@ export async function registerBillingRoutes(
           `INSERT INTO billing_invoices
             (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
              customer_phone,subtotal_paise,shipping_paise,discount_paise,tax_paise,total_paise,
-             settings_snapshot,created_by,customer_address,payment_method,note)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+             settings_snapshot,created_by,customer_address,payment_method,note,event_id)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
           [
             invoiceId,
             b.idempotencyKey,
@@ -831,6 +863,7 @@ export async function registerBillingRoutes(
             customerAddress,
             paymentMethod,
             b.note?.trim() || '',
+            b.eventId ?? null,
           ],
         );
         for (const line of lines) {
@@ -891,9 +924,18 @@ export async function registerBillingRoutes(
           if (existing) return reply.send({ invoice: existing });
           return fail(reply, 409, 'INVOICE_EXISTS', 'This invoice was already issued.');
         }
-        const known = error as Error & { httpStatus?: number; publicCode?: string };
-        if (known.httpStatus)
-          return fail(reply, known.httpStatus, known.publicCode || 'BILLING_FAILED', known.message);
+        const known = error as Error & {
+          httpStatus?: number;
+          statusCode?: number;
+          publicCode?: string;
+        };
+        if (known.httpStatus || known.statusCode === 409)
+          return fail(
+            reply,
+            known.httpStatus ?? 409,
+            known.publicCode || 'BILLING_FAILED',
+            known.message,
+          );
         request.log.error({ err: error }, 'Invoice creation failed');
         return fail(reply, 503, 'BILLING_UNAVAILABLE', 'Billing is temporarily unavailable.');
       } finally {

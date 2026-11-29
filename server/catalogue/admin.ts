@@ -396,7 +396,14 @@ export async function registerAdminCatalogueRoutes(
         if (
           request.body.serialTracking !== undefined &&
           request.body.serialTracking !== row.rows[0].serial_tracking &&
-          row.rows[0].available > 0
+          (row.rows[0].available > 0 ||
+            (
+              await client.query(
+                `SELECT 1 FROM billing_event_stock s JOIN billing_events e ON e.id=s.event_id
+               WHERE s.product_id=$1 AND s.taken>s.sold AND e.closed_at IS NULL LIMIT 1`,
+                [request.params.id],
+              )
+            ).rowCount)
         )
           return 'stock';
         const price = request.body.pricePaise ?? row.rows[0].price_paise;

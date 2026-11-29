@@ -2049,6 +2049,121 @@ suite('production catalogue and identity against PostgreSQL', () => {
     } finally {
       await connectorApp.close();
     }
+
+    const eventId = randomUUID();
+    const eventPath = `/api/admin/events/${eventId}`;
+    const entry = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: `${eventPath}/entries`,
+        headers: ownerHeaders,
+        payload: { entryId: randomUUID(), ...payload },
+      });
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/admin/events',
+      headers: ownerHeaders,
+      payload: {
+        id: eventId,
+        name: 'Collectors Expo',
+        eventDate: '2026-11-28',
+        cashFloatPaise: 5000,
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(
+      (await app.inject({ method: 'GET', url: eventPath, headers: sellerHeaders })).statusCode,
+    ).toBe(403);
+
+    const eventProduct = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products
+        (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
+       VALUES($1,$2,'Event Model','Acme','Billing',10000,10000,3,now(),true)`,
+      [eventProduct, `EVENT-${eventProduct}`],
+    );
+    for (let index = 0; index < 3; index++)
+      await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+        randomUUID(),
+        eventProduct,
+        `${eventProduct}-${index}`,
+      ]);
+    const stockEntry = {
+      entryId: randomUUID(),
+      kind: 'stock',
+      productId: eventProduct,
+      quantity: 3,
+    };
+    const reserved = await entry(stockEntry);
+    expect(reserved.statusCode, reserved.body).toBe(200);
+    expect((await entry(stockEntry)).statusCode).toBe(200);
+    const stock = async () =>
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [eventProduct]))
+        .rows[0].available;
+    expect(await stock()).toBe(0);
+    const sale = (method: string, headers = ownerHeaders, key = randomUUID(), quantity = 1) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers,
+        payload: {
+          eventId,
+          channel: 'offline',
+          paymentMethod: method,
+          idempotencyKey: key,
+          customerName: 'Event collector',
+          items: [{ productId: eventProduct, quantity }],
+        },
+      });
+    expect((await sale('cash', sellerHeaders)).statusCode).toBe(403);
+    expect((await sale('card')).statusCode).toBe(400);
+    const cashKey = randomUUID();
+    const cashSale = await sale('cash', ownerHeaders, cashKey);
+    expect(cashSale.statusCode, cashSale.body).toBe(201);
+    const retry = await sale('cash', ownerHeaders, cashKey);
+    expect(retry.json().invoice.id).toBe(cashSale.json().invoice.id);
+    expect((await sale('upi')).statusCode).toBe(201);
+    expect((await sale('cash', ownerHeaders, randomUUID(), 2)).statusCode).toBe(409);
+    expect(await stock()).toBe(0);
+    expect(
+      (
+        await entry({
+          kind: 'expense',
+          description: 'Table fee',
+          amountPaise: 1000,
+          method: 'cash',
+        })
+      ).statusCode,
+    ).toBe(200);
+    const closing = {
+      kind: 'close',
+      countedStock: { [eventProduct]: 1 },
+      cashPaise: 15800,
+      upiPaise: 11800,
+      note: '',
+    };
+    expect((await entry({ ...closing, countedStock: { [eventProduct]: 0 } })).statusCode).toBe(409);
+    expect((await entry({ ...closing, cashPaise: 15000 })).statusCode).toBe(409);
+    const closed = await entry(closing);
+    expect(closed.statusCode, closed.body).toBe(200);
+    expect(await stock()).toBe(1);
+    expect((await sale('cash')).statusCode).toBe(409);
+    const detail = await app.inject({ method: 'GET', url: eventPath, headers: ownerHeaders });
+    expect(detail.json()).toMatchObject({
+      stock: [{ taken: 3, sold: 2 }],
+      event: { closing: { cashDifference: 0, upiDifference: 0 } },
+      cashSales: 11800,
+      upiSales: 11800,
+      cashExpenses: 1000,
+    });
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS count FROM inventory_units WHERE product_id=$1 AND state='sold'",
+          [eventProduct],
+        )
+      ).rows[0].count,
+    ).toBe(2);
   });
 
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
@@ -2109,7 +2224,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toEqual({ status: 'sent', provider_id: 'wamid.test-1' });
   });
 
-  it('reconciles only signed captured Razorpay payments and handles retries safely', async () => {
+  it('sends email and opted-in WhatsApp once after a verified Razorpay capture', async () => {
     await pool.query('DELETE FROM commerce_notification_outbox');
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',
@@ -2120,9 +2235,9 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const paymentId = `pay_${randomBytes(8).toString('hex')}`;
     await pool.query(
       `INSERT INTO commerce_orders(id,customer_id,channel,status,subtotal_paise,
-       shipping_paise,tax_paise,discount_paise,total_paise,gateway_order_id)
-       VALUES($1,$2,'online','pending_payment',12000,500,0,0,12500,$3)`,
-      [orderId, customer.rows[0].id, gatewayOrderId],
+       shipping_paise,tax_paise,discount_paise,total_paise,gateway_order_id,address_snapshot,whatsapp_opt_in)
+       VALUES($1,$2,'online','pending_payment',12000,500,0,0,12500,$3,$4,true)`,
+      [orderId, customer.rows[0].id, gatewayOrderId, JSON.stringify({ phone: '+91 98765 43210' })],
     );
     let amount = 12500;
     let providerFails = false;
@@ -2146,6 +2261,10 @@ suite('production catalogue and identity against PostgreSQL', () => {
       razorpayKeyId: 'rzp_test_example',
       razorpayKeySecret: 'test-secret',
       razorpayWebhookSecret: 'webhook-secret',
+      metaWhatsAppToken: 'meta-test-token',
+      metaWhatsAppPhoneNumberId: '1234567890',
+      metaWhatsAppTemplateName: 'tiny_kars_payment_confirmed',
+      metaWhatsAppTemplateLanguage: 'en',
     };
     await registerRazorpayWebhook(webhookApp, pool, webhookConfig, transport);
     const event = JSON.stringify({
@@ -2188,6 +2307,13 @@ suite('production catalogue and identity against PostgreSQL', () => {
         [orderId],
       );
       expect(review.rows[0].outcome).toBe('requires_review');
+      expect(
+        (
+          await pool.query('SELECT 1 FROM commerce_notification_outbox WHERE order_id=$1', [
+            orderId,
+          ])
+        ).rowCount,
+      ).toBe(0);
       // A later valid provider event can still settle the order after the mismatch is resolved.
       amount = 12500;
       const retryEvent = JSON.stringify({ ...JSON.parse(event), created_at: Date.now() });
@@ -2208,28 +2334,63 @@ suite('production catalogue and identity against PostgreSQL', () => {
           )
         ).rowCount,
       ).toBe(1);
-      const notices = await pool.query<{ id: string; status: string }>(
-        'SELECT id,status FROM commerce_notification_outbox WHERE order_id=$1',
+      const notices = await pool.query(
+        'SELECT kind,status FROM commerce_notification_outbox WHERE order_id=$1 ORDER BY kind',
         [orderId],
       );
-      expect(notices.rows).toHaveLength(1);
-      expect(notices.rows[0].status).toBe('pending');
-      const mailTransport = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(notices.rows).toEqual([
+        { kind: 'payment_confirmed', status: 'pending' },
+        { kind: 'whatsapp_payment_confirmed', status: 'pending' },
+      ]);
+      const notificationTransport = vi.fn(async (url: string, init: RequestInit) => {
+        if (new URL(url).hostname === 'graph.facebook.com') {
+          expect(new URL(url).pathname).toMatch(/\/1234567890\/messages$/);
+          expect(JSON.parse(String(init.body))).toMatchObject({
+            messaging_product: 'whatsapp',
+            to: '919876543210',
+            template: {
+              name: 'tiny_kars_payment_confirmed',
+              language: { code: 'en' },
+              components: [
+                {
+                  type: 'body',
+                  parameters: [
+                    expect.objectContaining({ type: 'text' }),
+                    expect.objectContaining({ type: 'text' }),
+                    { type: 'text', text: '₹125.00' },
+                    {
+                      type: 'text',
+                      text: `${webhookConfig.publicWebUrl}/account/orders/${orderId}`,
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+          return new Response(JSON.stringify({ messages: [{ id: 'wamid.capture-test' }] }), {
+            status: 200,
+          });
+        }
         const mail = JSON.parse(String(init.body)) as { to: string[]; text: string };
         expect(mail.to).toEqual([email]);
         expect(mail.text).toContain(orderId);
         expect(mail.text).toContain('₹125.00');
         return new Response(JSON.stringify({ id: 'email_provider_1' }), { status: 200 });
       }) as unknown as typeof fetch;
-      expect(await sendOrderConfirmations(pool, webhookConfig, mailTransport)).toBe(1);
-      expect(await sendOrderConfirmations(pool, webhookConfig, mailTransport)).toBe(0);
+      expect(await sendOrderConfirmations(pool, webhookConfig, notificationTransport)).toBe(2);
+      expect(await sendOrderConfirmations(pool, webhookConfig, notificationTransport)).toBe(0);
+      expect(notificationTransport).toHaveBeenCalledTimes(2);
       expect(
         (
-          await pool.query('SELECT status FROM commerce_notification_outbox WHERE order_id=$1', [
-            orderId,
-          ])
-        ).rows[0].status,
-      ).toBe('sent');
+          await pool.query(
+            'SELECT kind,status,provider_id FROM commerce_notification_outbox WHERE order_id=$1 ORDER BY kind',
+            [orderId],
+          )
+        ).rows,
+      ).toEqual([
+        { kind: 'payment_confirmed', status: 'sent', provider_id: 'email_provider_1' },
+        { kind: 'whatsapp_payment_confirmed', status: 'sent', provider_id: 'wamid.capture-test' },
+      ]);
     } finally {
       await webhookApp.close();
     }

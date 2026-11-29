@@ -1,5 +1,24 @@
 # Tiny Kars project progress
 
+## Admin Events and Cloudflare staging preparation
+
+- Admins and super admins can open Events, transfer catalogue stock to an event, issue individual
+  Cash or UPI invoices, record expenses and close the event with counted stock and actual payment
+  totals. The shop and event use the same inventory. Reserved event units are unavailable to
+  regular checkout. Closing returns the counted unsold units and records payment discrepancies.
+- Events require a connection to the shop API. Physical stock counts must match the remaining
+  reserved stock before closure. The event summary shows sales less event expenses and excludes
+  cost of goods and other accounting adjustments.
+- Product photo upload was already present under Products → Edit for admins and super admins.
+  It accepts five photos per product and requires the R2 settings on the server.
+- The Docker image and Cloudflare Containers staging instructions are in
+  [deploy/CLOUDFLARE.md](deploy/CLOUDFLARE.md). The Docker build and Cloudflare deployment,
+  managed database, R2, Resend and payment integration remain to be validated on staging.
+- Local verification passed lint, both TypeScript checks, the Vite production build, 66 Vitest
+  cases with the database enabled, and 44 browser cases with six intentional skips. The
+  restart check applied 22 migrations. Worker routing, request forwarding and the scheduled
+  readiness call passed against a local runtime stub.
+
 Last verified: 22 November 2026
 
 ## Foundation status

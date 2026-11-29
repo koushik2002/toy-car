@@ -17,6 +17,7 @@ import { registerFinanceRoutes } from './commerce/finance.js';
 import { registerBillingRoutes } from './billing/routes.js';
 import { registerStorefrontRoutes } from './commerce/storefront.js';
 import { registerOperationsRoutes } from './commerce/operations.js';
+import { registerEventRoutes } from './billing/events.js';
 import { registerCartRoutes } from './commerce/carts.js';
 import { registerTestPaymentRoutes } from './commerce/test-payments.js';
 import { registerIdentityRoutes, requireIdentityRole } from './identity/routes.js';
@@ -207,6 +208,7 @@ export async function createApp(
   await registerCartRoutes(app, pool, identity);
   await registerTestPaymentRoutes(app, pool, identity, config);
   await registerOperationsRoutes(app, pool, identity);
+  await registerEventRoutes(app, pool, identity);
   await registerAuditRoutes(app, pool, identity);
   await registerRazorpayWebhook(app, pool, config, dependencies.razorpayTransport);
   return app;

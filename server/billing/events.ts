@@ -1,0 +1,332 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import type { Pool, PoolClient } from 'pg';
+import { requireIdentityRole, type IdentityConfig } from '../identity/routes.js';
+
+const tags = ['Events'];
+const uuid = { type: 'string', format: 'uuid' };
+const amount = { type: 'integer', minimum: 0, maximum: 100000000 };
+const quantity = { type: 'integer', minimum: 1, maximum: 10000 };
+const string = (minLength: number, maxLength: number) => ({
+  type: 'string',
+  minLength,
+  maxLength,
+  ...(minLength ? { pattern: '\\S' } : {}),
+});
+const shape = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
+  type: 'object',
+  properties,
+  required,
+  additionalProperties: false,
+});
+const params = shape({ id: uuid });
+
+type Stock = { product_id: string; taken: number; sold: number; sku: string; name: string };
+type Event = { id: string; name: string; cash_float_paise: number; closed_at: string | null };
+type Action =
+  | { kind: 'stock'; productId: string; quantity: number }
+  | { kind: 'expense'; description: string; amountPaise: number; method: 'cash' | 'upi' }
+  | {
+      kind: 'close';
+      cashPaise: number;
+      upiPaise: number;
+      note: string;
+      countedStock: Record<string, number>;
+    };
+
+function conflict(message: string): never {
+  throw Object.assign(new Error(message), { statusCode: 409 });
+}
+
+export async function lockOpenEvent(client: PoolClient, id: string) {
+  const result = await client.query<Event>('SELECT * FROM billing_events WHERE id=$1 FOR UPDATE', [
+    id,
+  ]);
+  if (!result.rows[0] || result.rows[0].closed_at) conflict('Choose an open event.');
+  return result.rows[0];
+}
+
+async function eventStock(client: PoolClient, id: string) {
+  return (
+    await client.query<Stock>(
+      `SELECT s.*,p.sku,p.name FROM billing_event_stock s JOIN catalogue_products p ON p.id=s.product_id
+     WHERE s.event_id=$1 ORDER BY s.product_id`,
+      [id],
+    )
+  ).rows;
+}
+
+async function eventLedger(client: PoolClient, id: string) {
+  const sales = (
+    await client.query<{
+      id: string;
+      invoice_number: string;
+      customer_name: string;
+      payment_method: string;
+      total_paise: number;
+      created_at: string;
+    }>(
+      `SELECT id,invoice_number,customer_name,payment_method,total_paise,created_at
+     FROM billing_invoices WHERE event_id=$1 ORDER BY created_at,id`,
+      [id],
+    )
+  ).rows;
+  const expenses = (
+    await client.query<{
+      id: string;
+      description: string;
+      method: string;
+      amount_paise: number;
+      created_at: string;
+    }>('SELECT * FROM billing_event_expenses WHERE event_id=$1 ORDER BY created_at,id', [id])
+  ).rows;
+  const cashSales = sales.reduce(
+    (sum, sale) => sum + (sale.payment_method === 'cash' ? sale.total_paise : 0),
+    0,
+  );
+  const upiSales = sales.reduce(
+    (sum, sale) => sum + (sale.payment_method === 'upi' ? sale.total_paise : 0),
+    0,
+  );
+  const cashExpenses = expenses.reduce(
+    (sum, row) => sum + (row.method === 'cash' ? row.amount_paise : 0),
+    0,
+  );
+  const upiExpenses = expenses.reduce(
+    (sum, row) => sum + (row.method === 'upi' ? row.amount_paise : 0),
+    0,
+  );
+  return { sales, expenses, cashSales, upiSales, cashExpenses, upiExpenses };
+}
+
+async function moveStock(
+  client: PoolClient,
+  eventId: string,
+  productId: string,
+  delta: number,
+  actorId: string,
+) {
+  const product = (
+    await client.query<{ available: number; serial_tracking: boolean }>(
+      `UPDATE catalogue_products SET available=available+$2,updated_at=now()
+     WHERE id=$1 AND available+$2>=0 AND ($2>0 OR published_at IS NOT NULL)
+     RETURNING available,serial_tracking`,
+      [productId, delta],
+    )
+  ).rows[0];
+  if (!product) conflict('The product does not have enough stock to take to the event.');
+  if (product.serial_tracking) {
+    const transfer = await client.query(
+      delta < 0
+        ? `UPDATE inventory_units SET state='reserved',sale_reference=$2
+           WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+             ORDER BY created_at,id LIMIT $3 FOR UPDATE)`
+        : `UPDATE inventory_units SET state='available',sale_reference=NULL
+           WHERE product_id=$1 AND sale_reference=$2 AND state='reserved'`,
+      delta < 0 ? [productId, eventId, -delta] : [productId, eventId],
+    );
+    if (transfer.rowCount !== Math.abs(delta)) conflict('Serial stock needs to be reconciled.');
+  }
+  const id = randomUUID();
+  await client.query(
+    `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
+     VALUES($1,$2,$3,$4,$5,$6,$7)`,
+    [
+      id,
+      productId,
+      delta,
+      product.available,
+      delta < 0 ? 'Stock taken to event' : 'Unsold stock returned from event',
+      `event:${eventId}:${id}`,
+      actorId,
+    ],
+  );
+}
+
+export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+  const roles = ['admin', 'super_admin'] as const;
+  app.get('/api/admin/events', { schema: { tags } }, async (request, reply) => {
+    if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+    const result = await pool.query(
+      'SELECT * FROM billing_events ORDER BY closed_at IS NULL DESC,event_date DESC,created_at DESC',
+    );
+    return { items: result.rows };
+  });
+  app.post<{ Body: { id: string; name: string; eventDate: string; cashFloatPaise: number } }>(
+    '/api/admin/events',
+    {
+      schema: {
+        tags,
+        body: shape({
+          id: uuid,
+          name: string(2, 120),
+          eventDate: { type: 'string', format: 'date' },
+          cashFloatPaise: amount,
+        }),
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
+      if (!session) return reply;
+      const b = request.body;
+      if (b.name.trim().length < 2)
+        return reply.code(400).send({ error: { message: 'Enter an event name.' } });
+      await pool.query(
+        `WITH created AS (
+           INSERT INTO billing_events(id,name,event_date,cash_float_paise,created_by)
+           VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING RETURNING id
+         )
+         INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
+         SELECT $6,$5,'event.created',id,$7 FROM created`,
+        [
+          b.id,
+          b.name.trim(),
+          b.eventDate,
+          b.cashFloatPaise,
+          session.user.id,
+          randomUUID(),
+          request.id,
+        ],
+      );
+      return reply.code(201).send({ id: b.id });
+    },
+  );
+  app.get<{ Params: { id: string } }>(
+    '/api/admin/events/:id',
+    { schema: { tags, params } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        const event = (
+          await client.query<Event>('SELECT * FROM billing_events WHERE id=$1', [request.params.id])
+        ).rows[0];
+        if (!event) return reply.code(404).send({ error: { message: 'Event not found.' } });
+        const stock = await eventStock(client, event.id);
+        const ledger = await eventLedger(client, event.id);
+        return { event, stock, ...ledger };
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+    },
+  );
+  app.post<{ Params: { id: string }; Body: Action & { entryId: string } }>(
+    '/api/admin/events/:id/entries',
+    {
+      schema: {
+        tags,
+        params,
+        body: {
+          oneOf: [
+            shape({ kind: { const: 'stock' }, entryId: uuid, productId: uuid, quantity }),
+            shape({
+              kind: { const: 'expense' },
+              entryId: uuid,
+              description: string(2, 200),
+              amountPaise: { ...amount, minimum: 1 },
+              method: { enum: ['cash', 'upi'] },
+            }),
+            shape({
+              kind: { const: 'close' },
+              entryId: uuid,
+              cashPaise: amount,
+              upiPaise: { ...amount, minimum: -amount.maximum },
+              note: string(0, 500),
+              countedStock: {
+                type: 'object',
+                additionalProperties: { type: 'integer', minimum: 0, maximum: 2147483647 },
+              },
+            }),
+          ],
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
+      if (!session) return reply;
+      const b = request.body;
+      const id = request.params.id;
+      const actorId = session.user.id;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        // Lock before looking up the retry key so submissions and closure are serialized.
+        const current = await client.query('SELECT id FROM billing_events WHERE id=$1 FOR UPDATE', [
+          id,
+        ]);
+        if (!current.rowCount) conflict('Event not found.');
+        const prior = await client.query(
+          'SELECT id FROM identity_audit_log WHERE id=$1 AND entity_id=$2',
+          [b.entryId, id],
+        );
+        if (prior.rowCount) return { saved: true };
+        const event = await lockOpenEvent(client, id);
+        if (b.kind === 'stock') {
+          await moveStock(client, id, b.productId, -b.quantity, actorId);
+          await client.query(
+            `INSERT INTO billing_event_stock(event_id,product_id,taken) VALUES($1,$2,$3)
+             ON CONFLICT(event_id,product_id) DO UPDATE SET taken=billing_event_stock.taken+excluded.taken`,
+            [id, b.productId, b.quantity],
+          );
+        } else if (b.kind === 'expense') {
+          if (b.description.trim().length < 2) conflict('Enter an expense description.');
+          await client.query(
+            'INSERT INTO billing_event_expenses(id,event_id,description,amount_paise,method,created_by) VALUES($1,$2,$3,$4,$5,$6)',
+            [b.entryId, id, b.description.trim(), b.amountPaise, b.method, actorId],
+          );
+        } else {
+          const stock = await eventStock(client, id);
+          if (
+            Object.keys(b.countedStock).length !== stock.length ||
+            stock.some((row) => b.countedStock[row.product_id] !== row.taken - row.sold)
+          )
+            conflict('Count and reconcile every unsold product before closing.');
+          const { cashSales, upiSales, cashExpenses, upiExpenses } = await eventLedger(client, id);
+          const cashDifference = b.cashPaise - (event.cash_float_paise + cashSales - cashExpenses);
+          const upiDifference = b.upiPaise - (upiSales - upiExpenses);
+          if ((cashDifference || upiDifference) && !b.note.trim())
+            conflict('Explain the payment difference before closing.');
+          for (const row of stock)
+            if (row.taken > row.sold)
+              await moveStock(client, id, row.product_id, row.taken - row.sold, actorId);
+          const closing = {
+            cashSales,
+            upiSales,
+            cashExpenses,
+            upiExpenses,
+            cashCounted: b.cashPaise,
+            upiCounted: b.upiPaise,
+            cashDifference,
+            upiDifference,
+            note: b.note.trim(),
+            countedStock: b.countedStock,
+          };
+          await client.query(
+            'UPDATE billing_events SET closing=$2,closed_at=now(),closed_by=$3 WHERE id=$1',
+            [id, JSON.stringify(closing), actorId],
+          );
+        }
+        await client.query(
+          'INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata) VALUES($1,$2,$3,$4,$5,$6)',
+          [
+            b.entryId,
+            actorId,
+            `event.${b.kind}`,
+            id,
+            request.id,
+            JSON.stringify(
+              b.kind === 'stock' ? { productId: b.productId, quantity: b.quantity } : {},
+            ),
+          ],
+        );
+        await client.query('COMMIT');
+        return { saved: true };
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+    },
+  );
+}

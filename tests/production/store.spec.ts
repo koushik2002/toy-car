@@ -354,6 +354,50 @@ test.describe('control room (super admin)', () => {
     await expect(dialog.locator('input[type="file"]')).toHaveCount(5);
   });
 
+  test('reconciles an event using reserved stock, a UPI invoice, and a cash expense', async ({
+    page,
+  }) => {
+    const product = await findProduct(page, 'Blue Sports Car');
+    const name = `Collectors Expo ${unique()}`;
+    await page.goto('/admin/events');
+    await page.getByLabel('Event name').fill(name);
+    await page.getByLabel('Event date').fill('2026-11-28');
+    await page.getByLabel('Opening cash float (₹)').fill('100');
+    await page.getByRole('button', { name: 'Create event' }).click();
+    await expect(page.getByRole('heading', { name })).toBeVisible();
+    await page.getByLabel('Product name or SKU').fill(product.name);
+    await page.getByRole('button', { name: 'Find product' }).click();
+    await page.getByLabel('Product to take').selectOption(product.id);
+    await page.getByLabel('Quantity to take').fill('2');
+    await page.getByRole('button', { name: 'Reserve event stock' }).click();
+    await expect(page.getByText(/Taken 2 · Sold 0 · Remaining 2/)).toBeVisible();
+    await expectNoHorizontalScroll(page);
+
+    const sale = page.locator('form').filter({ hasText: 'Record a customer sale' });
+    await sale.getByLabel('Customer name').fill('Event Collector');
+    await sale.getByLabel('Payment method').selectOption('upi');
+    await sale.getByLabel(product.name).fill('1');
+    await sale.getByRole('button', { name: 'Issue event invoice' }).click();
+    await expect(page.getByRole('link', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
+    await expect(page.getByText(/Taken 2 · Sold 1 · Remaining 1/)).toBeVisible();
+    await page.getByLabel('Description', { exact: true }).fill('Table fee');
+    await page.getByLabel('Expense (₹)').fill('25');
+    await page.getByRole('button', { name: 'Save expense' }).click();
+    await expect(page.getByText(/Table fee · CASH/)).toBeVisible();
+
+    await page.getByLabel(`Counted returns · ${product.name}`).fill('1');
+    await page.getByLabel('Counted closing cash (₹)').fill('75');
+    await page.getByLabel('Actual net UPI (₹)').fill(String(product.pricePaise / 100));
+    await page.getByRole('button', { name: 'Close and return unsold stock' }).click();
+    await expect(page.getByText(/Taken 2 · Sold 1 · Returned 1/)).toBeVisible();
+    await expect(
+      page.getByText(/Cash difference ₹0 · Actual net UPI .* · UPI difference ₹0$/),
+    ).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Issue event invoice' })).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByText(/Taken 2 · Sold 1 · Returned 1/)).toBeVisible();
+  });
+
   test('downloads the CSV template and imports a new draft model', async ({ page }) => {
     await page.goto('/admin/products');
     const download = page.waitForEvent('download');

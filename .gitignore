@@ -5,6 +5,8 @@ test-results/
 .DS_Store
 *.local
 .env*
+.dev.vars*
+.wrangler/
 
 *.tsbuildinfo
 reports/

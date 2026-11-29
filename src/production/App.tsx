@@ -50,6 +50,7 @@ const CustomersPage = lazy(() =>
 const OffersPage = lazy(() => import('./admin/Offers').then((m) => ({ default: m.OffersPage })));
 const FinancePage = lazy(() => import('./admin/Finance').then((m) => ({ default: m.FinancePage })));
 const BillingPage = lazy(() => import('./admin/Billing').then((m) => ({ default: m.BillingPage })));
+const EventsPage = lazy(() => import('./admin/Events').then((m) => ({ default: m.EventsPage })));
 const InvoicePage = lazy(() => import('./admin/Billing').then((m) => ({ default: m.InvoicePage })));
 const TallyPage = lazy(() => import('./admin/Tally').then((m) => ({ default: m.TallyPage })));
 const LabelsPage = lazy(() => import('./admin/Labels').then((m) => ({ default: m.LabelsPage })));
@@ -191,6 +192,8 @@ function AppRoutes() {
           <Route path="offers" element={<OffersPage />} />
           <Route path="finance" element={<FinancePage />} />
           <Route path="billing" element={<BillingPage />} />
+          <Route path="events" element={<EventsPage />} />
+          <Route path="events/:id" element={<EventsPage />} />
           <Route path="billing/invoices/:id" element={<InvoicePage />} />
           <Route path="tally" element={<TallyPage />} />
           <Route path="labels" element={<LabelsPage />} />
