@@ -3,6 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { requireIdentityRole, type IdentityConfig } from '../identity/routes.js';
 
+import { renderEventReport } from './event-report.js';
+
 const tags = ['Events'];
 const uuid = { type: 'string', format: 'uuid' };
 const amount = { type: 'integer', minimum: 0, maximum: 100000000 };
@@ -20,9 +22,33 @@ const shape = (properties: Record<string, unknown>, required = Object.keys(prope
   additionalProperties: false,
 });
 const params = shape({ id: uuid });
+const eventColumns =
+  'id,name,event_date::text AS event_date,cash_float_paise,created_by,created_at,closed_by,closed_at,closing';
 
 type Stock = { product_id: string; taken: number; sold: number; sku: string; name: string };
-type Event = { id: string; name: string; cash_float_paise: number; closed_at: string | null };
+type Closing = {
+  cashCounted: number;
+  upiCounted: number;
+  cashDifference: number;
+  upiDifference: number;
+  note: string;
+  countedStock: Record<string, number>;
+};
+type Event = {
+  id: string;
+  name: string;
+  event_date: string;
+  cash_float_paise: number;
+  closed_at: Date | null;
+  closing: Closing | null;
+};
+type SaleItem = {
+  sku: string;
+  name: string;
+  quantity: number;
+  unit_price_paise: number;
+  line_total_paise: number;
+};
 type Action =
   | { kind: 'stock'; productId: string; quantity: number }
   | { kind: 'expense'; description: string; amountPaise: number; method: 'cash' | 'upi' }
@@ -56,17 +82,22 @@ async function eventStock(client: PoolClient, id: string) {
   ).rows;
 }
 
-async function eventLedger(client: PoolClient, id: string) {
+async function eventLedger(client: PoolClient, id: string, includeItems = false) {
   const sales = (
     await client.query<{
       id: string;
       invoice_number: string;
       customer_name: string;
       payment_method: string;
+      subtotal_paise: number;
+      shipping_paise: number;
+      discount_paise: number;
+      tax_paise: number;
       total_paise: number;
-      created_at: string;
+      created_at: Date;
     }>(
-      `SELECT id,invoice_number,customer_name,payment_method,total_paise,created_at
+      `SELECT id,invoice_number,customer_name,payment_method,subtotal_paise,shipping_paise,
+        discount_paise,tax_paise,total_paise,created_at
      FROM billing_invoices WHERE event_id=$1 ORDER BY created_at,id`,
       [id],
     )
@@ -77,7 +108,8 @@ async function eventLedger(client: PoolClient, id: string) {
       description: string;
       method: string;
       amount_paise: number;
-      created_at: string;
+      created_at: Date;
+      created_by: string;
     }>('SELECT * FROM billing_event_expenses WHERE event_id=$1 ORDER BY created_at,id', [id])
   ).rows;
   const cashSales = sales.reduce(
@@ -96,8 +128,46 @@ async function eventLedger(client: PoolClient, id: string) {
     (sum, row) => sum + (row.method === 'upi' ? row.amount_paise : 0),
     0,
   );
-  return { sales, expenses, cashSales, upiSales, cashExpenses, upiExpenses };
+  const itemsBySale = new Map<string, SaleItem[]>();
+  if (includeItems && sales.length) {
+    const { rows } = await client.query<SaleItem & { invoice_id: string }>(
+      `SELECT l.invoice_id,l.sku,l.name,l.quantity,l.unit_price_paise,l.line_total_paise
+       FROM billing_invoice_items l JOIN billing_invoices i ON i.id=l.invoice_id
+       WHERE i.event_id=$1 ORDER BY l.invoice_id,l.id`,
+      [id],
+    );
+    for (const { invoice_id, ...item } of rows) {
+      const items = itemsBySale.get(invoice_id) || [];
+      items.push(item);
+      itemsBySale.set(invoice_id, items);
+    }
+  }
+  return {
+    sales: sales.map((sale) => ({ ...sale, items: itemsBySale.get(sale.id) || [] })),
+    expenses,
+    cashSales,
+    upiSales,
+    cashExpenses,
+    upiExpenses,
+  };
 }
+
+async function loadEvent(pool: Pool, id: string) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const {
+      rows: [event],
+    } = await client.query<Event>(`SELECT ${eventColumns} FROM billing_events WHERE id=$1`, [id]);
+    if (!event) return null;
+    return { event, stock: await eventStock(client, id), ...(await eventLedger(client, id, true)) };
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+}
+
+export type EventReport = NonNullable<Awaited<ReturnType<typeof loadEvent>>>;
 
 async function moveStock(
   client: PoolClient,
@@ -148,7 +218,8 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
   app.get('/api/admin/events', { schema: { tags } }, async (request, reply) => {
     if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
     const result = await pool.query(
-      'SELECT * FROM billing_events ORDER BY closed_at IS NULL DESC,event_date DESC,created_at DESC',
+      `SELECT ${eventColumns} FROM billing_events
+       ORDER BY closed_at IS NULL DESC,event_date DESC,created_at DESC`,
     );
     return { items: result.rows };
   });
@@ -196,20 +267,26 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
     { schema: { tags, params } },
     async (request, reply) => {
       if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-        const event = (
-          await client.query<Event>('SELECT * FROM billing_events WHERE id=$1', [request.params.id])
-        ).rows[0];
-        if (!event) return reply.code(404).send({ error: { message: 'Event not found.' } });
-        const stock = await eventStock(client, event.id);
-        const ledger = await eventLedger(client, event.id);
-        return { event, stock, ...ledger };
-      } finally {
-        await client.query('ROLLBACK');
-        client.release();
-      }
+      const report = await loadEvent(pool, request.params.id);
+      if (!report) return reply.code(404).send({ error: { message: 'Event not found.' } });
+      return report;
+    },
+  );
+  app.get<{ Params: { id: string } }>(
+    '/api/admin/events/:id/report.pdf',
+    { schema: { tags, params } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      const report = await loadEvent(pool, request.params.id);
+      if (!report) return reply.code(404).send({ error: { message: 'Event not found.' } });
+      return reply
+        .header('Cache-Control', 'private, no-store')
+        .header(
+          'Content-Disposition',
+          `attachment; filename="tiny-kars-event-${report.event.id}.pdf"`,
+        )
+        .type('application/pdf')
+        .send(renderEventReport(report));
     },
   );
   app.post<{ Params: { id: string }; Body: Action & { entryId: string } }>(

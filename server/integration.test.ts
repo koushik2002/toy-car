@@ -2097,6 +2097,17 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const reserved = await entry(stockEntry);
     expect(reserved.statusCode, reserved.body).toBe(200);
     expect((await entry(stockEntry)).statusCode).toBe(200);
+    const secondProduct = randomUUID();
+    const secondSku = `EVENT-SECOND-${secondProduct}`;
+    await pool.query(
+      `INSERT INTO catalogue_products
+        (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
+       VALUES($1,$2,'Second Event Model','Acme','Billing',20000,20000,3,now())`,
+      [secondProduct, secondSku],
+    );
+    expect((await entry({ kind: 'stock', productId: secondProduct, quantity: 3 })).statusCode).toBe(
+      200,
+    );
     const stock = async () =>
       (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [eventProduct]))
         .rows[0].available;
@@ -2112,7 +2123,10 @@ suite('production catalogue and identity against PostgreSQL', () => {
           paymentMethod: method,
           idempotencyKey: key,
           customerName: 'Event collector',
-          items: [{ productId: eventProduct, quantity }],
+          items: [
+            { productId: eventProduct, quantity },
+            ...(method === 'cash' ? [{ productId: secondProduct, quantity: 2 }] : []),
+          ],
         },
       });
     expect((await sale('cash', sellerHeaders)).statusCode).toBe(403);
@@ -2137,12 +2151,15 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toBe(200);
     const closing = {
       kind: 'close',
-      countedStock: { [eventProduct]: 1 },
-      cashPaise: 15800,
+      countedStock: { [eventProduct]: 1, [secondProduct]: 1 },
+      cashPaise: 63000,
       upiPaise: 11800,
       note: '',
     };
-    expect((await entry({ ...closing, countedStock: { [eventProduct]: 0 } })).statusCode).toBe(409);
+    expect(
+      (await entry({ ...closing, countedStock: { [eventProduct]: 0, [secondProduct]: 1 } }))
+        .statusCode,
+    ).toBe(409);
     expect((await entry({ ...closing, cashPaise: 15000 })).statusCode).toBe(409);
     const closed = await entry(closing);
     expect(closed.statusCode, closed.body).toBe(200);
@@ -2150,12 +2167,38 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect((await sale('cash')).statusCode).toBe(409);
     const detail = await app.inject({ method: 'GET', url: eventPath, headers: ownerHeaders });
     expect(detail.json()).toMatchObject({
-      stock: [{ taken: 3, sold: 2 }],
+      stock: expect.arrayContaining([
+        expect.objectContaining({ product_id: eventProduct, taken: 3, sold: 2 }),
+        expect.objectContaining({ product_id: secondProduct, taken: 3, sold: 2 }),
+      ]),
+      sales: expect.arrayContaining([
+        expect.objectContaining({
+          id: cashSale.json().invoice.id,
+          payment_method: 'cash',
+          total_paise: 59000,
+          items: expect.arrayContaining([
+            expect.objectContaining({ name: 'Event Model', quantity: 1, line_total_paise: 10000 }),
+            expect.objectContaining({ sku: secondSku, quantity: 2, line_total_paise: 40000 }),
+          ]),
+        }),
+      ]),
       event: { closing: { cashDifference: 0, upiDifference: 0 } },
-      cashSales: 11800,
+      cashSales: 59000,
       upiSales: 11800,
       cashExpenses: 1000,
     });
+    const pdfPath = `${eventPath}/report.pdf`;
+    const pdf = await app.inject({ method: 'GET', url: pdfPath, headers: ownerHeaders });
+    expect(pdf.statusCode).toBe(200);
+    expect(pdf.headers['content-type']).toBe('application/pdf');
+    expect(pdf.headers['content-disposition']).toContain('attachment');
+    expect(pdf.headers['cache-control']).toBe('private, no-store');
+    expect(pdf.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.rawPayload.toString('latin1')).toContain('%%EOF');
+    expect(
+      (await app.inject({ method: 'GET', url: pdfPath, headers: sellerHeaders })).statusCode,
+    ).toBe(403);
+    expect((await app.inject({ method: 'GET', url: pdfPath })).statusCode).toBe(401);
     expect(
       (
         await pool.query(

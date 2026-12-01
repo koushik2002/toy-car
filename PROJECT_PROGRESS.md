@@ -9,6 +9,10 @@
 - Events require a connection to the shop API. Physical stock counts must match the remaining
   reserved stock before closure. The event summary shows sales less event expenses and excludes
   cost of goods and other accounting adjustments.
+- Event admins can scan model SKUs to add units to a bill, combining repeated scans and different
+  models on the same invoice. The event history shows each invoice's items and payment method.
+- Event PDF downloads include invoice line items, Cash and UPI totals, expenses, stock returns and
+  closing differences. PDFs from open events are marked as interim reports.
 - Product photo upload was already present under Products → Edit for admins and super admins.
   It accepts five photos per product and requires the R2 settings on the server.
 - The Docker image and Cloudflare Containers staging instructions are in

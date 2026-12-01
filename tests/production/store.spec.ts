@@ -1,6 +1,7 @@
 // End-to-end journeys against the real app, API and seeded database started by the config.
 // The database lives for the whole run and is shared by the desktop and mobile projects, so
 // tests create uniquely named data and one-way order changes run on desktop only.
+import { readFile } from 'node:fs/promises';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import {
@@ -354,10 +355,11 @@ test.describe('control room (super admin)', () => {
     await expect(dialog.locator('input[type="file"]')).toHaveCount(5);
   });
 
-  test('reconciles an event using reserved stock, a UPI invoice, and a cash expense', async ({
+  test('scans multiple event items, reconciles a UPI sale and downloads the event PDF', async ({
     page,
   }) => {
     const product = await findProduct(page, 'Blue Sports Car');
+    const second = await findProduct(page, 'Nissan Skyline GT-R (R34)');
     const name = `Collectors Expo ${unique()}`;
     await page.goto('/admin/events');
     await page.getByLabel('Event name').fill(name);
@@ -365,35 +367,60 @@ test.describe('control room (super admin)', () => {
     await page.getByLabel('Opening cash float (₹)').fill('100');
     await page.getByRole('button', { name: 'Create event' }).click();
     await expect(page.getByRole('heading', { name })).toBeVisible();
-    await page.getByLabel('Product name or SKU').fill(product.name);
-    await page.getByRole('button', { name: 'Find product' }).click();
-    await page.getByLabel('Product to take').selectOption(product.id);
-    await page.getByLabel('Quantity to take').fill('2');
-    await page.getByRole('button', { name: 'Reserve event stock' }).click();
-    await expect(page.getByText(/Taken 2 · Sold 0 · Remaining 2/)).toBeVisible();
+    for (const [model, stock] of [
+      [product, '3'],
+      [second, '2'],
+    ] as const) {
+      await page.getByLabel('Product name or SKU').fill(model.sku);
+      await page.getByRole('button', { name: 'Find product' }).click();
+      await page.getByLabel('Product to take').selectOption(model.id);
+      await page.getByLabel('Quantity to take').fill(stock);
+      await page.getByRole('button', { name: 'Reserve event stock' }).click();
+      await expect(
+        page.getByText(
+          `${model.name} (${model.sku}) · Taken ${stock} · Sold 0 · Remaining ${stock}`,
+        ),
+      ).toBeVisible();
+    }
     await expectNoHorizontalScroll(page);
 
     const sale = page.locator('form').filter({ hasText: 'Record a customer sale' });
     await sale.getByLabel('Customer name').fill('Event Collector');
     await sale.getByLabel('Payment method').selectOption('upi');
-    await sale.getByLabel(product.name).fill('1');
+    const scanner = sale.getByLabel('Scan or type event SKU');
+    for (const sku of [product.sku, product.sku, second.sku]) {
+      await scanner.fill(sku);
+      await scanner.press('Enter');
+    }
+    await expect(sale.getByLabel(product.name)).toHaveValue('2');
+    await expect(sale.getByLabel(second.name)).toHaveValue('1');
     await sale.getByRole('button', { name: 'Issue event invoice' }).click();
     await expect(page.getByRole('link', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
     await expect(page.getByText(/Taken 2 · Sold 1 · Remaining 1/)).toBeVisible();
+    await expect(page.getByText(new RegExp(`^2 × ${product.name}`))).toBeVisible();
     await page.getByLabel('Description', { exact: true }).fill('Table fee');
     await page.getByLabel('Expense (₹)').fill('25');
     await page.getByRole('button', { name: 'Save expense' }).click();
     await expect(page.getByText(/Table fee · CASH/)).toBeVisible();
 
     await page.getByLabel(`Counted returns · ${product.name}`).fill('1');
+    await page.getByLabel(`Counted returns · ${second.name}`).fill('1');
     await page.getByLabel('Counted closing cash (₹)').fill('75');
-    await page.getByLabel('Actual net UPI (₹)').fill(String(product.pricePaise / 100));
+    await page
+      .getByLabel('Actual net UPI (₹)')
+      .fill(String((product.pricePaise * 2 + second.pricePaise) / 100));
     await page.getByRole('button', { name: 'Close and return unsold stock' }).click();
     await expect(page.getByText(/Taken 2 · Sold 1 · Returned 1/)).toBeVisible();
     await expect(
       page.getByText(/Cash difference ₹0 · Actual net UPI .* · UPI difference ₹0$/),
     ).toBeVisible();
     await expect(page.getByRole('button', { name: 'Issue event invoice' })).toHaveCount(0);
+    const [report] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('link', { name: 'Download event PDF' }).click(),
+    ]);
+    expect(report.suggestedFilename()).toMatch(/\.pdf$/);
+    expect((await readFile(await report.path())).subarray(0, 5).toString()).toBe('%PDF-');
     await page.reload();
     await expect(page.getByText(/Taken 2 · Sold 1 · Returned 1/)).toBeVisible();
   });

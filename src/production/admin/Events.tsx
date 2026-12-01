@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { money, mutate, request } from '../api';
+import { apiBase, money, mutate, request } from '../api';
 import { ErrorPanel, PageLoading } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
@@ -28,6 +28,7 @@ type EventDetail = {
     customer_name: string;
     payment_method: string;
     total_paise: number;
+    items: { sku: string; name: string; quantity: number; line_total_paise: number }[];
   }[];
   expenses: { id: string; description: string; method: string; amount_paise: number }[];
   cashSales: number;
@@ -179,6 +180,69 @@ function StockPicker() {
   );
 }
 
+function EventSaleItems({ products }: { products: EventDetail['stock'] }) {
+  const scanner = useRef<HTMLInputElement>(null);
+  const [feedback, setFeedback] = useState('');
+
+  function addScannedModel() {
+    const input = scanner.current;
+    const code = input?.value.trim().toUpperCase();
+    if (!input || !code) return;
+    const model = products.find((product) => product.sku.toUpperCase() === code);
+    const quantity = model && input.form?.elements.namedItem(model.product_id);
+    if (!model || !(quantity instanceof HTMLInputElement)) {
+      setFeedback(
+        'This SKU has no stock available at this event. Check the code or reserve stock first.',
+      );
+      return;
+    }
+    if (Number(quantity.value) >= Number(quantity.max)) {
+      setFeedback(`All available ${model.name} units are already on this bill.`);
+      return;
+    }
+    quantity.stepUp();
+    input.value = '';
+    input.focus();
+    setFeedback(`${model.name} · ${quantity.value} on this bill`);
+  }
+
+  return (
+    <>
+      <label>
+        Scan or type event SKU
+        <input
+          ref={scanner}
+          maxLength={80}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              addScannedModel();
+            }
+          }}
+        />
+      </label>
+      <button type="button" className="btn btn-ghost" onClick={addScannedModel}>
+        Add scanned item
+      </button>
+      {feedback && <p role="status">{feedback}</p>}
+      <div className="billing-field-grid">
+        {products.map((row) => (
+          <label key={row.product_id}>
+            {row.name} ({row.sku})
+            <input
+              name={row.product_id}
+              type="number"
+              min="0"
+              max={Math.min(100, row.taken - row.sold)}
+              placeholder="0"
+            />
+          </label>
+        ))}
+      </div>
+    </>
+  );
+}
+
 export function EventsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -250,6 +314,9 @@ export function EventsPage() {
   return (
     <>
       <PageHeading title={event.name}>
+        <a className="btn btn-primary" href={`${apiBase}/admin/events/${event.id}/report.pdf`}>
+          Download event PDF
+        </a>
         <Link className="btn btn-ghost" to="/admin/events">
           All events
         </Link>
@@ -351,20 +418,11 @@ export function EventsPage() {
                   <input name="customer" minLength={2} maxLength={200} />
                 </label>
                 <Payment />
-                <div className="billing-field-grid">
-                  {available.map((row) => (
-                    <label key={row.product_id}>
-                      {row.name} ({row.sku})
-                      <input
-                        name={row.product_id}
-                        type="number"
-                        min="0"
-                        max={Math.min(100, row.taken - row.sold)}
-                        placeholder="0"
-                      />
-                    </label>
-                  ))}
-                </div>
+                <p>
+                  Scan each model or enter quantities directly. Choose the payment method for this
+                  bill.
+                </p>
+                <EventSaleItems key={id} products={available} />
                 <p>Current catalogue prices and configured billing tax apply.</p>
               </EntryForm>
             )}
@@ -403,6 +461,15 @@ export function EventsPage() {
                 </Link>{' '}
                 · {sale.customer_name} · {sale.payment_method.toUpperCase()} ·{' '}
                 {money(sale.total_paise)}
+                {!!sale.items?.length && (
+                  <ul>
+                    {sale.items.map((item) => (
+                      <li key={item.sku}>
+                        {item.quantity} × {item.name} ({item.sku}) · {money(item.line_total_paise)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </li>
             ))}
           </ul>
