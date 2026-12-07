@@ -133,11 +133,12 @@ try {
   const customer = page.getByLabel('Customer name');
   await focus(page, customer);
   await customer.pressSequentially('Walk-in Collector', { delay: 40 });
-  const picker = page.getByLabel('Catalogue model 1');
+  await page.getByText('Find product', { exact: true }).click();
+  const picker = page.getByLabel('Product name or SKU');
   await focus(page, picker);
   await picker.pressSequentially('482916-P000001', { delay: 55 });
-  await page.getByRole('option', { name: /Blue Sports Car/ }).waitFor();
-  await caption(page, 'Scan or enter the unique SKU / barcode');
+  await page.getByRole('button', { name: /Blue Sports Car.*Add/ }).waitFor();
+  await caption(page, 'Find a product by name or SKU, or scan a unit barcode');
   await picker.press('Enter');
   await page.getByText(/₹1,299 each/).waitFor();
 

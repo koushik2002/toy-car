@@ -462,8 +462,38 @@
   min-width: 0;
   width: 100%;
 }
+.counter-feedback:not(:empty) {
+  margin-top: 10px;
+}
+.counter-find {
+  margin-top: 12px;
+}
+.counter-find summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.counter-find summary svg {
+  vertical-align: middle;
+  margin-inline: 4px;
+}
+.counter-search-results {
+  list-style: none;
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+}
+.counter-search-results button {
+  white-space: normal;
+  text-align: left;
+}
 .counter-billing .billing-line {
   padding: 12px;
+}
+.counter-billing .billing-line-heading {
+  color: var(--text);
+  font-size: 15px;
+  letter-spacing: normal;
 }
 .counter-options {
   border-top: 1px solid var(--line);

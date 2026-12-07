@@ -19,9 +19,10 @@ try {
   await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
   await page.getByText('Customer details (optional)', { exact: true }).click();
   await page.getByLabel('Customer name').fill('Production Walkthrough');
-  const picker = page.getByLabel('Catalogue model 1');
+  await page.getByText('Find product', { exact: true }).click();
+  const picker = page.getByLabel('Product name or SKU');
   await picker.fill('482916-P000001');
-  await page.getByRole('option', { name: /Blue Sports Car/ }).waitFor();
+  await page.getByRole('button', { name: /Blue Sports Car.*Add/ }).waitFor();
   await picker.press('Enter');
   await page.getByLabel('Payment received by').selectOption('upi');
   await page.getByRole('button', { name: 'Generate bill' }).click();

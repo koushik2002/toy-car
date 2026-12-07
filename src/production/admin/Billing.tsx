@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -98,7 +98,10 @@ export function BillingPage() {
   );
   const active = useResource<{ settings: BillingSettings | null }>('/billing/settings/active');
   const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '' });
-  const [lines, setLines] = useState<Line[]>([blankLine()]);
+  const [cart, setCart] = useState({ lines: [] as Line[], message: '', failed: false });
+  const { lines } = cart;
+  const setLines = (updateLines: (lines: Line[]) => Line[]) =>
+    setCart((current) => ({ ...current, lines: updateLines(current.lines) }));
   const [payment, setPayment] = useState('cash');
   const [shipping, setShipping] = useState('0');
   const [discount, setDiscount] = useState('0');
@@ -107,16 +110,26 @@ export function BillingPage() {
   const [error, setError] = useState('');
   // Kept for the whole form so a double submit cannot issue two invoices.
   const [billKey, setBillKey] = useState(newKey);
-  const [scan, setScan] = useState('');
+  const scanner = useRef<HTMLInputElement>(null);
+  const scanQueue = useRef(Promise.resolve());
+  const [pending, setPending] = useState(0);
+
+  useEffect(() => {
+    if (view === 'counter' && window.matchMedia('(pointer: fine)').matches)
+      scanner.current?.focus();
+  }, [view]);
 
   function reset() {
     setCustomer({ name: '', phone: '', email: '', address: '' });
-    setLines([blankLine()]);
+    setCart({ lines: [], message: '', failed: false });
     setPayment('cash');
     setShipping('0');
     setDiscount('0');
     setNote('Thank you for collecting with Tiny Kars!');
-    setScan('');
+    if (scanner.current) {
+      scanner.current.value = '';
+      scanner.current.focus();
+    }
     setError('');
     setBillKey(newKey());
   }
@@ -141,81 +154,80 @@ export function BillingPage() {
   const update = (key: string, value: Partial<Line>) =>
     setLines((current) => current.map((line) => (line.key === key ? { ...line, ...value } : line)));
 
-  async function scanUnit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const code = scan.trim();
-    if (!code) return;
-    try {
-      const result = await request<{ items: BillingProduct[] }>(
-        `/billing/products?q=${encodeURIComponent(code)}`,
-      );
-      const product = result.items.find(
-        (item) => item.scannedSerialCode?.toUpperCase() === code.toUpperCase(),
-      );
-      if (!product?.scannedSerialCode) {
-        ui.toast('Scan a unique physical-unit serial, not the shared product code.', true);
-        return;
-      }
-      if (product.scannedUnitState !== 'available') {
-        ui.toast(
-          `This unit is ${product.scannedUnitState || 'unavailable'} and cannot be billed.`,
-          true,
-        );
-        return;
-      }
-      if (lines.some((line) => line.serialCodes.includes(product.scannedSerialCode!))) {
-        ui.toast('This physical unit is already on the bill.', true);
-        return;
-      }
-      const existing = lines.find((line) => line.product?.id === product.id);
-      if (existing) {
-        if (existing.quantity >= product.available) {
-          ui.toast(`Only ${product.available} ${product.name} units are available.`, true);
-          return;
-        }
-        setLines(
-          lines.map((line) =>
-            line === existing
-              ? {
-                  ...line,
-                  quantity: line.quantity + 1,
-                  serialCodes: [...line.serialCodes, product.scannedSerialCode!],
-                }
-              : line,
-          ),
-        );
-      } else {
-        const blank = lines.find((line) => !line.custom && !line.product);
-        const next: Line = {
-          ...(blank || blankLine()),
-          product,
-          quantity: 1,
-          serialCodes: [product.scannedSerialCode],
+  function addToCart(product: BillingProduct) {
+    const serial = product.scannedSerialCode;
+    setCart((current) => {
+      if (serial && product.scannedUnitState !== 'available')
+        return {
+          ...current,
+          message: `This unit is ${product.scannedUnitState || 'unavailable'}.`,
+          failed: true,
         };
-        setLines(blank ? lines.map((line) => (line === blank ? next : line)) : [...lines, next]);
+      if (serial && current.lines.some((line) => line.serialCodes.includes(serial)))
+        return { ...current, message: 'This barcode is already in the cart.', failed: true };
+      const existing = current.lines.find((line) => line.product?.id === product.id);
+      const quantity = Math.max(existing?.quantity || 0, existing?.serialCodes.length || 0) + 1;
+      if (quantity > Math.min(100, product.available))
+        return {
+          ...current,
+          message: `Only ${Math.min(100, product.available)} units can be added for ${product.name}.`,
+          failed: true,
+        };
+      const updated: Line = {
+        ...(existing || blankLine()),
+        product,
+        quantity,
+        serialCodes: [...(existing?.serialCodes || []), ...(serial ? [serial] : [])],
+      };
+      return {
+        lines: existing
+          ? current.lines.map((line) => (line === existing ? updated : line))
+          : [...current.lines, updated],
+        message: `${product.name} added · ${quantity} in cart`,
+        failed: false,
+      };
+    });
+  }
+
+  function scanUnit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input = scanner.current;
+    const code = input?.value.trim();
+    if (!input || !code || busy) return;
+    // Clear immediately so another keyboard-style scan can begin while the request is running.
+    input.value = '';
+    input.focus();
+    setPending((current) => current + 1);
+    scanQueue.current = scanQueue.current.then(async () => {
+      try {
+        const result = await request<{ items: BillingProduct[] }>(
+          `/billing/products?q=${encodeURIComponent(code)}`,
+        );
+        const product = result.items.find(
+          (item) => item.scannedSerialCode?.toUpperCase() === code.toUpperCase(),
+        );
+        if (product) addToCart(product);
+        else
+          setCart((current) => ({
+            ...current,
+            message: `No unit matches ${code}. Use Find product for a model SKU.`,
+            failed: true,
+          }));
+      } catch (reason) {
+        setCart((current) => ({ ...current, message: (reason as Error).message, failed: true }));
+      } finally {
+        setPending((current) => current - 1);
       }
-      setScan('');
-      ui.toast(`${product.name} · ${product.scannedSerialCode} added.`);
-    } catch (reason) {
-      ui.toast((reason as Error).message, true);
-    }
+    });
   }
 
   async function generate(event: FormEvent) {
     event.preventDefault();
+    if (pending || busy) return;
     setError('');
     const ready = lines.filter((line) => line.product || (line.custom && line.name.trim()));
     if (!ready.length) {
       setError('Add at least one collectible.');
-      return;
-    }
-    if (lines.some((line) => !line.custom && !line.product)) {
-      setError('Choose a catalogue model for every item, or remove the empty item.');
-      return;
-    }
-    const ids = ready.filter((line) => line.product).map((line) => line.product!.id);
-    if (new Set(ids).size !== ids.length) {
-      setError('Each catalogue model can appear once. Increase its quantity instead.');
       return;
     }
     setBusy(true);
@@ -310,63 +322,73 @@ export function BillingPage() {
         </div>
         {view === 'counter' && (
           <>
-            <form className="panel cr-inline-form counter-scan" onSubmit={scanUnit}>
-              <label>
-                Scan barcode
-                <span className="search-input">
-                  <Barcode size={16} />
-                  <input
-                    autoComplete="off"
-                    value={scan}
-                    onChange={(event) => setScan(event.target.value)}
-                    placeholder="Scan or enter serial"
-                  />
-                </span>
-              </label>
-              <button className="btn btn-primary" disabled={!scan.trim()}>
-                Add item
-              </button>
-            </form>
+            <section className="panel">
+              <form className="cr-inline-form counter-scan" onSubmit={scanUnit}>
+                <label>
+                  Scan barcode
+                  <span className="search-input">
+                    <Barcode size={16} />
+                    <input
+                      ref={scanner}
+                      maxLength={80}
+                      autoComplete="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      enterKeyHint="go"
+                      readOnly={busy}
+                      placeholder="Scan or type serial"
+                    />
+                  </span>
+                </label>
+                <button className="btn" disabled={busy}>
+                  Add barcode
+                </button>
+              </form>
+              <p
+                className={cart.failed ? 'form-error counter-feedback' : 'muted counter-feedback'}
+                role="status"
+              >
+                {pending ? `Adding ${pending === 1 ? 'item' : `${pending} items`}…` : cart.message}
+              </p>
+              <FindBillingProduct
+                disabled={busy}
+                add={(product) => {
+                  addToCart(product);
+                  scanner.current?.focus();
+                }}
+              />
+            </section>
             <form onSubmit={generate}>
               <div className="billing-workspace">
                 <section className="panel billing-form">
-                  <h2>Items</h2>
+                  <h2>Cart</h2>
+                  {!lines.length && (
+                    <p className="muted">Scan a barcode or find a product to start.</p>
+                  )}
                   <div className="billing-lines">
                     {lines.map((line, index) => (
                       <BillLine
                         key={line.key}
                         line={line}
                         index={index}
-                        canRemove={lines.length > 1 || Boolean(line.product || line.custom)}
                         onChange={(value) => update(line.key, value)}
                         onRemove={() =>
-                          setLines((current) =>
-                            current.length === 1
-                              ? [blankLine()]
-                              : current.filter((item) => item.key !== line.key),
-                          )
+                          setLines((current) => current.filter((item) => item.key !== line.key))
                         }
                       />
                     ))}
                   </div>
-                  <div className="cr-editor-actions">
-                    <button
-                      className="btn"
-                      type="button"
-                      onClick={() => setLines([...lines, blankLine()])}
-                    >
-                      <Plus size={16} /> Add catalogue item
-                    </button>
-                    {manager && (
+                  {manager && (
+                    <div className="cr-editor-actions">
                       <button
                         className="btn"
                         type="button"
-                        onClick={() => setLines([...lines, blankLine(true)])}
+                        onClick={() => setLines((current) => [...current, blankLine(true)])}
                       >
                         <Plus size={16} /> Add custom item
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
                   <details
                     className="counter-options"
                     onInvalidCapture={(event) => {
@@ -511,7 +533,9 @@ export function BillingPage() {
                   )}
                   <button
                     className="btn btn-primary full"
-                    disabled={busy || active.data?.settings === null}
+                    disabled={
+                      busy || pending > 0 || !lines.length || active.data?.settings === null
+                    }
                   >
                     <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
                   </button>
@@ -519,7 +543,7 @@ export function BillingPage() {
                     className="btn btn-small counter-clear"
                     type="button"
                     onClick={reset}
-                    disabled={busy}
+                    disabled={busy || pending > 0}
                   >
                     Clear bill
                   </button>
@@ -611,46 +635,119 @@ export function BillingPage() {
   );
 }
 
+function FindBillingProduct({
+  add,
+  disabled,
+}: {
+  add: (product: BillingProduct) => void;
+  disabled: boolean;
+}) {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<BillingProduct[]>([]);
+  const [message, setMessage] = useState('');
+  const details = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const term = query.trim();
+    if (!term) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await request<{ items: BillingProduct[] }>(
+          `/billing/products?q=${encodeURIComponent(term)}`,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        const matches = result.items.filter(
+          (product) => !product.scannedSerialCode && product.available > 0,
+        );
+        setResults(matches);
+        setMessage(matches.length ? '' : 'No in-stock products found.');
+      } catch {
+        if (!controller.signal.aborted) setMessage('Search unavailable. Try again.');
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
+
+  function choose(product: BillingProduct) {
+    setQuery('');
+    setResults([]);
+    setMessage('');
+    if (details.current) details.current.open = false;
+    add(product);
+  }
+
+  return (
+    <details ref={details} className="counter-find">
+      <summary>
+        <Search size={16} /> Find product
+      </summary>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          const exact = results.find(
+            (product) => product.sku.toUpperCase() === query.trim().toUpperCase(),
+          );
+          const match = exact || (results.length === 1 ? results[0] : undefined);
+          if (match && !disabled) choose(match);
+        }}
+      >
+        <label>
+          Product name or SKU
+          <input
+            value={query}
+            maxLength={100}
+            placeholder="Search by name or SKU"
+            onChange={(event) => {
+              setResults([]);
+              setMessage('');
+              setQuery(event.target.value);
+            }}
+          />
+        </label>
+        {message && <p role="status">{message}</p>}
+        {results.length > 0 && (
+          <ul className="counter-search-results">
+            {results.map((product) => (
+              <li key={product.id}>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  disabled={disabled}
+                  onClick={() => choose(product)}
+                >
+                  {product.name} · {money(product.pricePaise)} · Add
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </form>
+    </details>
+  );
+}
+
 function BillLine({
   line,
   index,
-  canRemove,
   onChange,
   onRemove,
 }: {
   line: Line;
   index: number;
-  canRemove: boolean;
   onChange: (value: Partial<Line>) => void;
   onRemove: () => void;
 }) {
-  const [q, setQ] = useState('');
-  const [results, setResults] = useState<BillingProduct[]>([]);
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (line.custom || !open) return;
-    const id = setTimeout(() => {
-      if (!q.trim()) {
-        setResults([]);
-        return;
-      }
-      void request<{ items: BillingProduct[] }>(
-        `/billing/products?q=${encodeURIComponent(q.trim())}`,
-      ).then(
-        (result) => setResults(result.items),
-        () => setResults([]),
-      );
-    }, 250);
-    return () => clearTimeout(id);
-  }, [q, open, line.custom]);
   return (
     <div className="billing-line">
       <div className="billing-line-heading">
-        <b>{line.custom ? 'Custom item' : `Item ${index + 1}`}</b>
+        <b>{line.custom ? 'Custom item' : line.product?.name}</b>
         <button
           type="button"
           className="icon-btn"
-          disabled={!canRemove}
           aria-label={`Remove bill item ${index + 1}`}
           onClick={onRemove}
         >
@@ -684,79 +781,10 @@ function BillLine({
           </label>
         </div>
       ) : (
-        <div className="cr-picker">
-          <label>
-            Catalogue model
-            <span className="search-input">
-              <Search size={16} />
-              <input
-                aria-label={`Catalogue model ${index + 1}`}
-                placeholder="Search by name or SKU"
-                value={open ? q : line.product ? `${line.product.name} · ${line.product.sku}` : q}
-                onFocus={() => {
-                  setOpen(true);
-                  setQ('');
-                }}
-                onBlur={() => setTimeout(() => setOpen(false), 150)}
-                onChange={(e) => setQ(e.target.value)}
-                onKeyDown={(event) => {
-                  // A barcode scanner types the code and presses Enter: pick the exact match.
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    const exact = results.find(
-                      (p) =>
-                        p.sku.toUpperCase() === q.trim().toUpperCase() ||
-                        p.barcode.toUpperCase() === q.trim().toUpperCase(),
-                    );
-                    const pick = exact || (results.length === 1 ? results[0] : null);
-                    if (pick) {
-                      onChange({
-                        product: pick,
-                        quantity: 1,
-                        serialCodes: pick.scannedSerialCode ? [pick.scannedSerialCode] : [],
-                      });
-                      setOpen(false);
-                      (event.target as HTMLInputElement).blur();
-                    }
-                  }
-                }}
-              />
-            </span>
-          </label>
-          {open && (
-            <div className="cr-picker-results" role="listbox">
-              {results.length ? (
-                results.map((product) => (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={line.product?.id === product.id}
-                    key={product.id}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => {
-                      onChange({
-                        product,
-                        quantity: 1,
-                        serialCodes: product.scannedSerialCode ? [product.scannedSerialCode] : [],
-                      });
-                      setOpen(false);
-                    }}
-                  >
-                    <span>
-                      <b>{product.name}</b>
-                      <small>
-                        {product.sku} · {product.available} in stock
-                      </small>
-                    </span>
-                    <strong>{money(product.pricePaise)}</strong>
-                  </button>
-                ))
-              ) : (
-                <p className="muted">No in-stock model matches.</p>
-              )}
-            </div>
-          )}
-        </div>
+        <small className="muted">
+          {line.product?.sku} · {money(line.product?.pricePaise ?? 0)} each
+          {line.serialCodes.length ? ` · ${line.serialCodes.length} scanned` : ''}
+        </small>
       )}
       <div className="billing-field-grid">
         <label>
@@ -793,12 +821,6 @@ function BillLine({
           </label>
         </details>
       </div>
-      {line.product && (
-        <small className="muted">
-          {money(line.product.pricePaise)} each · {line.product.available} in stock
-          {line.serialCodes.length ? ` · ${line.serialCodes.length} exact serial(s) scanned` : ''}
-        </small>
-      )}
     </div>
   );
 }

@@ -574,7 +574,7 @@ test.describe('seller billing desk', () => {
       await page.getByText('Customer details (optional)', { exact: true }).click();
       await page.getByLabel('Customer name').fill(customerName);
     }
-    let serialCode: string | undefined;
+    let scannedSerials: string[] = [];
     if (testInfo.project.name === 'mobile') {
       const admin = await browser.newContext({
         baseURL: new URL(page.url()).origin,
@@ -587,19 +587,53 @@ test.describe('seller billing desk', () => {
         const { units } = (await response.json()) as {
           units: { state: string; serialCode: string }[];
         };
-        serialCode = units.find((unit) => unit.state === 'available')?.serialCode;
+        scannedSerials = units
+          .filter((unit) => unit.state === 'available')
+          .slice(0, 2)
+          .map((unit) => unit.serialCode);
       } finally {
         await admin.close();
       }
-      if (!serialCode) throw new Error('No available serial for the sample car.');
+      expect(scannedSerials).toHaveLength(2);
       const scanner = page.getByLabel('Scan barcode');
-      await scanner.fill(serialCode);
+      let releaseLookup!: () => void;
+      const firstLookup = new Promise<void>((resolve) => {
+        releaseLookup = resolve;
+      });
+      await page.route(
+        (url) =>
+          url.pathname === '/api/billing/products' &&
+          url.searchParams.get('q') === scannedSerials[0],
+        async (route) => {
+          await firstLookup;
+          await route.continue();
+        },
+        { times: 1 },
+      );
+      try {
+        for (const serial of [...scannedSerials, scannedSerials[0]]) {
+          await scanner.fill(serial);
+          await scanner.press('Enter');
+          await expect(scanner).toHaveValue('');
+        }
+        await expect(page.getByText('Adding 3 items…')).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Generate bill' })).toBeDisabled();
+      } finally {
+        releaseLookup();
+      }
+      await expect(page.getByText('This barcode is already in the cart.')).toBeVisible();
+      await expect(page.getByLabel('Item quantity 1')).toHaveValue('2');
+      await expect(page.getByText(/2 scanned/)).toBeVisible();
+      await expect(scanner).toBeFocused();
+      await scanner.fill('UNKNOWN-UNIT-TEST');
       await scanner.press('Enter');
-      await expect(page.getByText(/1 exact serial/)).toBeVisible();
+      await expect(page.getByText(/No unit matches UNKNOWN-UNIT-TEST/)).toBeVisible();
+      await expect(page.getByLabel('Item quantity 1')).toHaveValue('2');
     } else {
-      const picker = page.getByLabel('Catalogue model 1');
+      await page.getByText('Find product', { exact: true }).click();
+      const picker = page.getByLabel('Product name or SKU');
       await picker.fill('482916-P000001');
-      await expect(page.getByRole('option', { name: /Blue Sports Car/ })).toBeVisible();
+      await expect(page.getByRole('button', { name: /Blue Sports Car.*Add/ })).toBeVisible();
       await picker.press('Enter');
     }
     await expect(page.getByText(/₹1,299 each/)).toBeVisible();
@@ -617,11 +651,13 @@ test.describe('seller billing desk', () => {
     expect((await download).suggestedFilename()).toMatch(/^TK-\d{4}-\d{6}\.html$/);
     await expect(page.getByText('UPI')).toBeVisible();
     await expect(page.getByText(customerName, { exact: true })).toBeVisible();
-    if (serialCode) {
+    if (scannedSerials.length) {
       const invoiceId = new URL(page.url()).pathname.split('/').at(-1);
       const response = await page.request.get(`/api/billing/invoices/${invoiceId}`);
       expect(response.ok()).toBeTruthy();
-      expect((await response.json()).invoice.items[0].serial_codes).toEqual([serialCode]);
+      expect((await response.json()).invoice.items[0].serial_codes).toEqual(
+        [...scannedSerials].sort(),
+      );
     }
     await page.goto('/admin/billing');
     await page.getByRole('button', { name: 'Bill history' }).click();
