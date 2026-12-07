@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import Fastify from 'fastify';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -57,6 +58,63 @@ suite('production catalogue and identity against PostgreSQL', () => {
       await adminPool.end();
     }
     vi.unstubAllGlobals();
+  });
+
+  it('backfills remaining legacy event stock while preserving already assigned serials', async () => {
+    const [actor, productId, eventId, closedEventId, existingUnit] = Array.from({ length: 5 }, () =>
+      randomUUID(),
+    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO identity_users(id,name,email,password_hash) VALUES($1,'Migration Test',$2,'unused')`,
+        [actor, `${actor}@example.com`],
+      );
+      await client.query(
+        `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available)
+         VALUES($1,$2,'Legacy car','Acme','Road',100,100,3)`,
+        [productId, `LEG-${productId}`],
+      );
+      await client.query(
+        `INSERT INTO billing_events(id,name,event_date,created_by,cash_float_paise,closed_at)
+         VALUES($1,'Open event',current_date,$3,0,NULL),($2,'Closed event',current_date,$3,0,now())`,
+        [eventId, closedEventId, actor],
+      );
+      await client.query(
+        `INSERT INTO billing_event_stock(event_id,product_id,taken,sold)
+         VALUES($1,$3,3,1),($2,$3,2,0)`,
+        [eventId, closedEventId, productId],
+      );
+      await client.query(
+        `INSERT INTO inventory_units(id,product_id,serial_code,state,sale_reference)
+         VALUES($1,$2,'EXISTING-UNIT','reserved',$3)`,
+        [existingUnit, productId, eventId],
+      );
+      await client.query(
+        await readFile(
+          new URL('./catalogue/007_reserved_unit_serials.sql', import.meta.url),
+          'utf8',
+        ),
+      );
+      const { rows } = await client.query(
+        'SELECT id,serial_code,state,sale_reference FROM inventory_units WHERE product_id=$1',
+        [productId],
+      );
+      expect(rows).toHaveLength(2);
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: existingUnit, serial_code: 'EXISTING-UNIT' }),
+          expect.objectContaining({ serial_code: expect.stringMatching(/^TK-R-U\d{10}$/) }),
+        ]),
+      );
+      expect(rows.every((row) => row.state === 'reserved' && row.sale_reference === eventId)).toBe(
+        true,
+      );
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
   });
 
   it('rejects draft products and handles filters, prices, galleries and bad input', async () => {

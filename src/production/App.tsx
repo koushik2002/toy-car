@@ -58,6 +58,9 @@ const TeamPage = lazy(() => import('./admin/Team').then((m) => ({ default: m.Tea
 const AuditLogsPage = lazy(() =>
   import('./admin/AuditLogs').then((m) => ({ default: m.AuditLogsPage })),
 );
+const SettingsPage = lazy(() =>
+  import('./admin/Settings').then((m) => ({ default: m.SettingsPage })),
+);
 
 function loginPath(location: { pathname: string; search: string }) {
   return `/account/login?next=${encodeURIComponent(location.pathname + location.search)}`;
@@ -199,6 +202,7 @@ function AppRoutes() {
           <Route path="labels" element={<LabelsPage />} />
           <Route path="team" element={<TeamPage />} />
           <Route path="audit" element={<AuditLogsPage />} />
+          <Route path="settings" element={<SettingsPage />} />
         </Route>
         <Route path="/billing" element={<Navigate replace to="/admin/billing" />} />
         <Route path="/billing/invoices/:id" element={<LegacyInvoice />} />

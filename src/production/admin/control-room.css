@@ -342,6 +342,27 @@
   text-align: center;
   line-height: 1.3;
 }
+.label-sheet.thermal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.label-sheet.thermal figure {
+  box-sizing: border-box;
+  width: 50mm;
+  height: 25mm;
+  padding: 0;
+  gap: 0;
+  border: 0;
+}
+.label-sheet.thermal figure img {
+  width: 50mm;
+  height: 25mm;
+  max-height: none;
+}
+.label-sheet.thermal figcaption {
+  display: none;
+}
 
 @media print {
   body:has(.label-sheet) * {
@@ -357,8 +378,14 @@
     padding: 8mm;
     border-radius: 0;
   }
+  .label-sheet.thermal {
+    display: block;
+    padding: 0;
+  }
+  .label-sheet.thermal figure {
+    break-after: page;
+  }
   @page {
-    size: A4;
     margin: 0;
   }
 }

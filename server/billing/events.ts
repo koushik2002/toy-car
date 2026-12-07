@@ -50,7 +50,7 @@ type SaleItem = {
   line_total_paise: number;
 };
 type Action =
-  | { kind: 'stock'; productId: string; quantity: number }
+  | { kind: 'stock'; productId: string; quantity: number; serialCodes?: string[] }
   | { kind: 'expense'; description: string; amountPaise: number; method: 'cash' | 'upi' }
   | {
       kind: 'close';
@@ -175,6 +175,7 @@ async function moveStock(
   productId: string,
   delta: number,
   actorId: string,
+  serialCodes: string[] = [],
 ) {
   const product = (
     await client.query<{ available: number; serial_tracking: boolean }>(
@@ -186,16 +187,41 @@ async function moveStock(
   ).rows[0];
   if (!product) conflict('The product does not have enough stock to take to the event.');
   if (product.serial_tracking) {
-    const transfer = await client.query(
+    if (delta < 0 && serialCodes.length > -delta)
+      conflict('There are more scanned serials than the event quantity.');
+    let exactIds: string[] = [];
+    if (delta < 0 && serialCodes.length) {
+      const exact = await client.query<{ id: string }>(
+        `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+          AND serial_code=ANY($2::text[]) ORDER BY id FOR UPDATE`,
+        [productId, serialCodes],
+      );
+      if (exact.rowCount !== serialCodes.length)
+        conflict('A scanned serial is frozen, sold, reserved, or belongs to another product.');
+      exactIds = exact.rows.map((unit) => unit.id);
+      await client.query(
+        "UPDATE inventory_units SET state='reserved',sale_reference=$2 WHERE id=ANY($1::uuid[])",
+        [exactIds, eventId],
+      );
+    }
+    const remaining = delta < 0 ? -delta - exactIds.length : 0;
+    const transfer =
       delta < 0
-        ? `UPDATE inventory_units SET state='reserved',sale_reference=$2
-           WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
-             ORDER BY created_at,id LIMIT $3 FOR UPDATE)`
-        : `UPDATE inventory_units SET state='available',sale_reference=NULL
-           WHERE product_id=$1 AND sale_reference=$2 AND state='reserved'`,
-      delta < 0 ? [productId, eventId, -delta] : [productId, eventId],
-    );
-    if (transfer.rowCount !== Math.abs(delta)) conflict('Serial stock needs to be reconciled.');
+        ? remaining
+          ? await client.query(
+              `UPDATE inventory_units SET state='reserved',sale_reference=$2
+               WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+                 AND NOT(id=ANY($4::uuid[])) ORDER BY created_at,id LIMIT $3 FOR UPDATE)`,
+              [productId, eventId, remaining, exactIds],
+            )
+          : { rowCount: 0 }
+        : await client.query(
+            `UPDATE inventory_units SET state='available',sale_reference=NULL
+             WHERE product_id=$1 AND sale_reference=$2 AND state='reserved'`,
+            [productId, eventId],
+          );
+    if ((transfer.rowCount || 0) + exactIds.length !== Math.abs(delta))
+      conflict('Serial stock needs to be reconciled.');
   }
   const id = randomUUID();
   await client.query(
@@ -272,6 +298,70 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
       return report;
     },
   );
+  app.patch<{
+    Params: { id: string };
+    Body: { name?: string; eventDate?: string; cashFloatPaise?: number };
+  }>(
+    '/api/admin/events/:id',
+    {
+      schema: {
+        tags,
+        params,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            name: string(2, 120),
+            eventDate: { type: 'string', format: 'date' },
+            cashFloatPaise: amount,
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const current = await pool.query<Event>(
+        `SELECT ${eventColumns} FROM billing_events WHERE id=$1`,
+        [request.params.id],
+      );
+      if (!current.rowCount)
+        return reply.code(404).send({ error: { message: 'Event not found.' } });
+      const before = current.rows[0];
+      const next = {
+        name: request.body.name?.trim() || before.name,
+        eventDate: request.body.eventDate || before.event_date.slice(0, 10),
+        cashFloatPaise: request.body.cashFloatPaise ?? before.cash_float_paise,
+      };
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          'UPDATE billing_events SET name=$2,event_date=$3,cash_float_paise=$4 WHERE id=$1',
+          [request.params.id, next.name, next.eventDate, next.cashFloatPaise],
+        );
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+           VALUES($1,$2,'event.edited',$3,$4,$5)`,
+          [
+            randomUUID(),
+            session.user.id,
+            request.params.id,
+            request.id,
+            JSON.stringify({ before, after: next }),
+          ],
+        );
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+      return { saved: true };
+    },
+  );
   app.get<{ Params: { id: string } }>(
     '/api/admin/events/:id/report.pdf',
     { schema: { tags, params } },
@@ -297,7 +387,21 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         params,
         body: {
           oneOf: [
-            shape({ kind: { const: 'stock' }, entryId: uuid, productId: uuid, quantity }),
+            shape(
+              {
+                kind: { const: 'stock' },
+                entryId: uuid,
+                productId: uuid,
+                quantity,
+                serialCodes: {
+                  type: 'array',
+                  maxItems: 10000,
+                  uniqueItems: true,
+                  items: { type: 'string', minLength: 1, maxLength: 80 },
+                },
+              },
+              ['kind', 'entryId', 'productId', 'quantity'],
+            ),
             shape({
               kind: { const: 'expense' },
               entryId: uuid,
@@ -341,7 +445,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         if (prior.rowCount) return { saved: true };
         const event = await lockOpenEvent(client, id);
         if (b.kind === 'stock') {
-          await moveStock(client, id, b.productId, -b.quantity, actorId);
+          await moveStock(client, id, b.productId, -b.quantity, actorId, b.serialCodes || []);
           await client.query(
             `INSERT INTO billing_event_stock(event_id,product_id,taken) VALUES($1,$2,$3)
              ON CONFLICT(event_id,product_id) DO UPDATE SET taken=billing_event_stock.taken+excluded.taken`,

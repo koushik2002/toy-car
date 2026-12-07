@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Minus, Plus, Printer, Search, Trash2 } from 'lucide-react';
+import { Plus, Printer, Search, Trash2 } from 'lucide-react';
 import { apiBase, request } from '../api';
 import { Empty, useUI } from '../ui';
 import type { AdminProduct } from './Products';
@@ -7,7 +7,6 @@ import { PageHeading } from './shared';
 
 type Pick = {
   product: AdminProduct;
-  copies: number;
   units: { id: string; serialCode: string }[] | null;
 };
 
@@ -17,6 +16,7 @@ export function LabelsPage() {
   const [q, setQ] = useState('');
   const [results, setResults] = useState<AdminProduct[]>([]);
   const [picks, setPicks] = useState<Pick[]>([]);
+  const [printMode, setPrintMode] = useState<'a4' | 'thermal'>('thermal');
   useEffect(() => {
     const id = setTimeout(() => {
       void request<{ items: AdminProduct[] }>(
@@ -29,38 +29,23 @@ export function LabelsPage() {
     return () => clearTimeout(id);
   }, [q]);
 
-  function add(product: AdminProduct) {
+  async function add(product: AdminProduct) {
     if (picks.some((pick) => pick.product.id === product.id)) return;
-    setPicks([...picks, { product, copies: 1, units: null }]);
-  }
-  async function loadUnits(pick: Pick) {
-    const ok = await ui.run(async () => {
+    await ui.run(async () => {
       const result = await request<{ units: { id: string; serialCode: string; state: string }[] }>(
-        `/admin/products/${pick.product.id}/units`,
+        `/admin/products/${product.id}/units`,
       );
       const available = result.units.filter((unit) => unit.state === 'available');
-      setPicks((current) =>
-        current.map((item) =>
-          item.product.id === pick.product.id ? { ...item, units: available } : item,
-        ),
-      );
+      setPicks((current) => [...current, { product, units: available }]);
     });
-    if (!ok) return;
   }
   const labels = picks.flatMap((pick) =>
-    pick.units
-      ? pick.units.map((unit) => ({
-          key: unit.id,
-          src: `${apiBase}/admin/units/${unit.id}/label.svg`,
-          title: pick.product.name,
-          code: unit.serialCode,
-        }))
-      : Array.from({ length: pick.copies }, (_, index) => ({
-          key: `${pick.product.id}-${index}`,
-          src: `${apiBase}/admin/products/${pick.product.id}/label.svg`,
-          title: pick.product.name,
-          code: pick.product.sku,
-        })),
+    (pick.units || []).map((unit) => ({
+      key: unit.id,
+      src: `${apiBase}/admin/units/${unit.id}/label.svg`,
+      title: pick.product.name,
+      code: unit.serialCode,
+    })),
   );
 
   return (
@@ -91,7 +76,7 @@ export function LabelsPage() {
                 <button
                   className="btn btn-small"
                   disabled={picks.some((pick) => pick.product.id === product.id)}
-                  onClick={() => add(product)}
+                  onClick={() => void add(product)}
                 >
                   <Plus size={14} /> Add
                 </button>
@@ -107,49 +92,9 @@ export function LabelsPage() {
               <div className="cr-list-row" key={pick.product.id}>
                 <span>
                   <b>{pick.product.name}</b>
-                  <small>
-                    {pick.units
-                      ? `${pick.units.length} numbered units`
-                      : `${pick.copies} × ${pick.product.sku}`}
-                  </small>
+                  <small>{pick.units?.length || 0} unique physical-unit labels</small>
                 </span>
                 <span className="table-actions">
-                  {!pick.units && (
-                    <span className="quantity">
-                      <button
-                        aria-label={`Fewer labels for ${pick.product.name}`}
-                        disabled={pick.copies <= 1}
-                        onClick={() =>
-                          setPicks(
-                            picks.map((item) =>
-                              item === pick ? { ...item, copies: item.copies - 1 } : item,
-                            ),
-                          )
-                        }
-                      >
-                        <Minus size={14} />
-                      </button>
-                      <span>{pick.copies}</span>
-                      <button
-                        aria-label={`More labels for ${pick.product.name}`}
-                        disabled={pick.copies >= 100}
-                        onClick={() =>
-                          setPicks(
-                            picks.map((item) =>
-                              item === pick ? { ...item, copies: item.copies + 1 } : item,
-                            ),
-                          )
-                        }
-                      >
-                        <Plus size={14} />
-                      </button>
-                    </span>
-                  )}
-                  {pick.product.serialTracking && !pick.units && (
-                    <button className="btn btn-small" onClick={() => void loadUnits(pick)}>
-                      Every unit
-                    </button>
-                  )}
                   <button
                     className="icon-btn"
                     aria-label={`Remove ${pick.product.name}`}
@@ -168,13 +113,24 @@ export function LabelsPage() {
           >
             <Printer size={17} /> Print labels
           </button>
+          <label>
+            Printer layout
+            <select
+              value={printMode}
+              onChange={(event) => setPrintMode(event.target.value as 'a4' | 'thermal')}
+            >
+              <option value="thermal">Thermal label · 50 × 25 mm</option>
+              <option value="a4">A4 label sheet · 3 columns</option>
+            </select>
+          </label>
           <small className="muted">
-            Prints on A4, three labels per row. Check one test page with your scanner first.
+            Uses the Windows/macOS print dialog, so a cable-connected printer works through its
+            installed driver. Check one test label with your scanner first.
           </small>
         </div>
       </div>
       {labels.length ? (
-        <div className="label-sheet" aria-label="Label preview">
+        <div className={`label-sheet ${printMode}`} aria-label="Label preview">
           {labels.map((label) => (
             <figure key={label.key}>
               <img src={label.src} alt={`Barcode ${label.code}`} />

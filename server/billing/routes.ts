@@ -287,6 +287,48 @@ export async function registerBillingRoutes(
         return reply;
       const query = request.query.q.trim();
       const contains = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
+      const exactUnit = await pool.query<{
+        unit_id: string;
+        serial_code: string;
+        unit_state: string;
+        sale_reference: string | null;
+        id: string;
+        sku: string;
+        name: string;
+        brand: string;
+        series: string;
+        price_paise: number;
+        available: number;
+        serial_tracking: boolean;
+      }>(
+        `SELECT u.id AS unit_id,u.serial_code,u.state AS unit_state,u.sale_reference,
+          p.id,p.sku,p.name,p.brand,p.series,p.price_paise,p.available,p.serial_tracking
+         FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id
+         WHERE upper(u.serial_code)=upper($1) LIMIT 1`,
+        [query],
+      );
+      if (exactUnit.rowCount) {
+        const row = exactUnit.rows[0];
+        return reply.header('Cache-Control', 'private, no-store').send({
+          items: [
+            {
+              id: row.id,
+              sku: row.sku,
+              barcode: row.serial_code,
+              name: row.name,
+              brand: row.brand,
+              series: row.series,
+              pricePaise: row.price_paise,
+              available: row.available,
+              serialTracking: true,
+              scannedUnitId: row.unit_id,
+              scannedSerialCode: row.serial_code,
+              scannedUnitState: row.unit_state,
+              scannedEventId: row.sale_reference,
+            },
+          ],
+        });
+      }
       const result = await pool.query(
         `SELECT id,sku,name,brand,series,price_paise,available,serial_tracking
            FROM catalogue_products
@@ -524,6 +566,7 @@ export async function registerBillingRoutes(
         unitPricePaise?: number;
         quantity: number;
         hsn?: string;
+        serialCodes?: string[];
       }[];
       idempotencyKey: string;
     };
@@ -563,6 +606,12 @@ export async function registerBillingRoutes(
                   unitPricePaise: { type: 'integer', minimum: 0, maximum: 10000000 },
                   quantity: { type: 'integer', minimum: 1, maximum: 100 },
                   hsn: { type: 'string', pattern: '^$|^[0-9]{4,8}$' },
+                  serialCodes: {
+                    type: 'array',
+                    maxItems: 100,
+                    uniqueItems: true,
+                    items: { type: 'string', minLength: 1, maxLength: 80 },
+                  },
                 },
               },
             },
@@ -794,14 +843,51 @@ export async function registerBillingRoutes(
               );
             }
             if (product.serial_tracking) {
-              const sold = await client.query<{ id: string; serial_code: string }>(
-                `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
-                  WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1
-                    AND (($4::text IS NULL AND state='available') OR (state='reserved' AND sale_reference=$4))
-                    ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id,serial_code`,
-                [product.id, number.rows[0].value, item.quantity, b.eventId ?? null],
-              );
-              if (sold.rowCount !== item.quantity)
+              const requestedCodes = item.serialCodes || [];
+              if (requestedCodes.length > item.quantity)
+                throw Object.assign(
+                  new Error(`${product.name} has more scanned serials than the billed quantity.`),
+                  { httpStatus: 400, publicCode: 'SERIAL_QUANTITY_MISMATCH' },
+                );
+              const exact = requestedCodes.length
+                ? await client.query<{ id: string; serial_code: string }>(
+                    `SELECT id,serial_code FROM inventory_units WHERE product_id=$1
+                       AND serial_code=ANY($2::text[])
+                       AND (($3::text IS NULL AND state='available') OR
+                            ($3::text IS NOT NULL AND state='reserved' AND sale_reference=$3))
+                     ORDER BY id FOR UPDATE`,
+                    [product.id, requestedCodes, b.eventId ?? null],
+                  )
+                : { rows: [], rowCount: 0 };
+              if (exact.rowCount !== requestedCodes.length)
+                throw Object.assign(
+                  new Error(
+                    `${product.name} has a scanned serial that is unavailable, frozen, sold, or assigned elsewhere.`,
+                  ),
+                  { httpStatus: 409, publicCode: 'SERIAL_UNAVAILABLE' },
+                );
+              const exactIds = exact.rows.map((unit) => unit.id);
+              if (exactIds.length)
+                await client.query(
+                  `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
+                   WHERE id=ANY($1::uuid[])`,
+                  [exactIds, number.rows[0].value],
+                );
+              const remaining = item.quantity - exactIds.length;
+              const automatic = remaining
+                ? await client.query<{ id: string; serial_code: string }>(
+                    `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
+                      WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1
+                        AND (($4::text IS NULL AND state='available') OR
+                             (state='reserved' AND sale_reference=$4))
+                        AND NOT (id=ANY($5::uuid[]))
+                        ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3)
+                      RETURNING id,serial_code`,
+                    [product.id, number.rows[0].value, remaining, b.eventId ?? null, exactIds],
+                  )
+                : { rows: [], rowCount: 0 };
+              const sold = [...exact.rows, ...automatic.rows];
+              if (sold.length !== item.quantity)
                 throw Object.assign(
                   new Error(`${product.name} serial inventory needs reconciliation.`),
                   {
@@ -809,7 +895,7 @@ export async function registerBillingRoutes(
                     publicCode: 'SERIAL_STOCK_MISMATCH',
                   },
                 );
-              lines[lines.length - 1].units = sold.rows.map((unit) => ({
+              lines[lines.length - 1].units = sold.map((unit) => ({
                 id: unit.id,
                 serialCode: unit.serial_code,
               }));

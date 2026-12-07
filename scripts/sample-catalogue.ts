@@ -71,7 +71,7 @@ export async function seedSampleCatalogue(pool: pg.Pool, ownerId: string) {
           item.sold,
           item.description.replace('Demo artwork is illustrative', 'Sample photographs'),
           item.offer ? offerNames[item.offer] || null : null,
-          item.rare,
+          true,
           item.threshold,
           `sample:${item.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
           [item.brand, item.series, item.scale, item.condition].filter(Boolean).join(' · '),
@@ -94,9 +94,14 @@ export async function seedSampleCatalogue(pool: pg.Pool, ownerId: string) {
            VALUES($1,$2,$3,$3,'Opening stock (sample catalogue)',$4,$5)`,
           [randomUUID(), id, item.stock, `sample:${id}`, ownerId],
         );
-        // Rare pieces demonstrate per-car serial labels.
-        if (item.rare)
-          for (const code of await nextUnitCodes(client, item.brand, item.series, item.stock))
+        // Every physical car has its own serial label, including ordinary sample stock.
+        for (let left = item.stock; left > 0; left -= 100)
+          for (const code of await nextUnitCodes(
+            client,
+            item.brand,
+            item.series,
+            Math.min(100, left),
+          ))
             await client.query(
               'INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)',
               [randomUUID(), id, code],

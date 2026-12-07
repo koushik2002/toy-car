@@ -10,6 +10,7 @@ import { readConfig } from '../server/config.js';
 import { migrate } from '../server/migrate.js';
 import { localReviewAccounts, localReviewPassword } from './local-review-accounts.js';
 import { sampleImagePrefix, seedSampleCatalogue, seedSampleOrders } from './sample-catalogue.js';
+import { nextUnitCodes } from '../server/catalogue/series-codes.js';
 
 if (process.env.NODE_ENV === 'production' || process.env.DATABASE_URL) {
   throw new Error(
@@ -66,11 +67,24 @@ if (!seeded.rowCount) {
   await pool.query(
     `INSERT INTO catalogue_products
       (id,sku,name,brand,series,manufacture_year,scale,condition,price_paise,mrp_paise,
-       available,description,published_at)
+       available,description,serial_tracking,published_at)
      VALUES($1,'482916-P000001','Blue Sports Car','Tiny Kars','Collector Series',2026,
-       '1:64','New',129900,149900,10,'Local production walkthrough product.',now())`,
+       '1:64','New',129900,149900,10,'Local production walkthrough product.',true,now())`,
     [productId],
   );
+  const serialClient = await pool.connect();
+  let localUnitCodes: string[];
+  try {
+    localUnitCodes = await nextUnitCodes(serialClient, 'Tiny Kars', 'Collector Series', 10);
+  } finally {
+    serialClient.release();
+  }
+  for (const code of localUnitCodes)
+    await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+      randomUUID(),
+      productId,
+      code,
+    ]);
   for (let slot = 1; slot <= 5; slot += 1)
     await pool.query(
       'INSERT INTO catalogue_product_images(product_id,slot,url,alt) VALUES($1,$2,$3,$4)',

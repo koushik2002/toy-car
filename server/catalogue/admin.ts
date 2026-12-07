@@ -28,6 +28,10 @@ const productFields = {
   variantLabel: { type: 'string', maxLength: 160 },
   serialTracking: { type: 'boolean' },
   lowStockThreshold: { type: 'integer', minimum: 0, maximum: 10000 },
+  weightGrams: { anyOf: [{ type: 'integer', minimum: 0, maximum: 1000000 }, { type: 'null' }] },
+  lengthMm: { anyOf: [{ type: 'integer', minimum: 0, maximum: 100000 }, { type: 'null' }] },
+  widthMm: { anyOf: [{ type: 'integer', minimum: 0, maximum: 100000 }, { type: 'null' }] },
+  heightMm: { anyOf: [{ type: 'integer', minimum: 0, maximum: 100000 }, { type: 'null' }] },
 } as const;
 type ProductBody = {
   sku?: string;
@@ -46,6 +50,10 @@ type ProductBody = {
   variantLabel?: string;
   serialTracking?: boolean;
   lowStockThreshold?: number;
+  weightGrams?: number | null;
+  lengthMm?: number | null;
+  widthMm?: number | null;
+  heightMm?: number | null;
 };
 const fields: Record<string, string> = {
   name: 'name',
@@ -63,10 +71,39 @@ const fields: Record<string, string> = {
   variantLabel: 'variant_label',
   serialTracking: 'serial_tracking',
   lowStockThreshold: 'low_stock_threshold',
+  weightGrams: 'weight_grams',
+  lengthMm: 'length_mm',
+  widthMm: 'width_mm',
+  heightMm: 'height_mm',
 };
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
+}
+function brandedUnitLabel(serialCode: string) {
+  const barcode = bwipjs.toSVG({
+    bcid: 'code128',
+    text: serialCode,
+    scale: 3,
+    height: 10,
+    includetext: false,
+  });
+  const encoded = Buffer.from(barcode).toString('base64');
+  const serial = serialCode.replace(
+    /[&<>"']/g,
+    (character) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character]!,
+  );
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="25mm" viewBox="0 0 500 250">
+    <rect width="500" height="250" rx="10" fill="#fff"/>
+    <g fill="#111" font-family="Arial,Helvetica,sans-serif">
+      <text x="22" y="35" font-size="24" font-weight="800" font-style="italic">TINY KARS</text>
+      <text x="478" y="30" font-size="17" text-anchor="end">www.tinykars.com</text>
+      <text x="478" y="52" font-size="16" text-anchor="end">Insta: @tinykars</text>
+    </g>
+    <image href="data:image/svg+xml;base64,${encoded}" x="26" y="62" width="448" height="135" preserveAspectRatio="none"/>
+    <text x="250" y="229" fill="#111" font-family="Arial,Helvetica,sans-serif" font-size="22" font-weight="700" text-anchor="middle">${serial}</text>
+  </svg>`;
 }
 async function tx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
   const client = await pool.connect();
@@ -227,6 +264,10 @@ export async function registerAdminCatalogueRoutes(
         'serial_tracking',
         'variant_group',
         'variant_label',
+        'weight_grams',
+        'length_mm',
+        'width_mm',
+        'height_mm',
         'description',
       ];
       // Formula-looking cells are prefixed so spreadsheet apps never execute them.
@@ -254,6 +295,10 @@ export async function registerAdminCatalogueRoutes(
           row.serial_tracking,
           row.variant_group,
           row.variant_label,
+          row.weight_grams,
+          row.length_mm,
+          row.width_mm,
+          row.height_mm,
           row.description,
         ]
           .map(cell)
@@ -317,8 +362,8 @@ export async function registerAdminCatalogueRoutes(
           await client.query(
             `INSERT INTO catalogue_products(id,sku,name,brand,series,manufacture_year,scale,condition,
         price_paise,mrp_paise,rare,description,offer,variant_group,variant_label,serial_tracking,
-        low_stock_threshold)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+        low_stock_threshold,weight_grams,length_mm,width_mm,height_mm)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
             [
               id,
               sku,
@@ -335,8 +380,12 @@ export async function registerAdminCatalogueRoutes(
               b.offer || null,
               b.variantGroup?.trim() || '',
               b.variantLabel?.trim() || '',
-              b.serialTracking || false,
+              true,
               b.lowStockThreshold ?? 3,
+              b.weightGrams ?? null,
+              b.lengthMm ?? null,
+              b.widthMm ?? null,
+              b.heightMm ?? null,
             ],
           );
           await audit(client, request, 'product.created', session.user.id, id);
@@ -368,6 +417,13 @@ export async function registerAdminCatalogueRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
+      if (request.body.serialTracking === false)
+        return fail(
+          reply,
+          400,
+          'UNIT_SERIALS_REQUIRED',
+          'Every physical car must keep its unique serial barcode.',
+        );
       const result = await tx(pool, async (client) => {
         const row = await client.query<{
           available: number;
@@ -571,19 +627,191 @@ export async function registerAdminCatalogueRoutes(
         [request.params.id],
       );
       if (!row.rowCount) return fail(reply, 404, 'UNIT_NOT_FOUND', 'Physical unit not found.');
-      const svg = bwipjs.toSVG({
-        bcid: 'code128',
-        text: row.rows[0].serial_code,
-        scale: 2,
-        height: 12,
-        includetext: true,
-        textxalign: 'center',
-      });
+      const svg = brandedUnitLabel(row.rows[0].serial_code);
       return reply
         .header('Content-Type', 'image/svg+xml')
         .header('Cache-Control', 'private, no-store')
         .header('Content-Disposition', `inline; filename="${row.rows[0].serial_code}.svg"`)
         .send(svg);
+    },
+  );
+
+  app.get<{ Querystring: { q?: string; limit?: number } }>(
+    '/api/admin/units',
+    {
+      schema: {
+        tags: ['Admin catalogue'],
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            q: { type: 'string', maxLength: 100 },
+            limit: { type: 'integer', minimum: 1, maximum: 100 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      const q = request.query.q?.trim() || '';
+      const contains = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+      const result = await pool.query<{
+        id: string;
+        serial_code: string;
+        state: string;
+        frozen_reason: string;
+        created_at: string;
+        product_id: string;
+        sku: string;
+        name: string;
+        brand: string;
+        series: string;
+        reprint_count: string;
+        last_reprinted_at: string | null;
+      }>(
+        `SELECT u.id,u.serial_code,u.state,u.frozen_reason,u.created_at,p.id AS product_id,
+          p.sku,p.name,p.brand,p.series,count(r.id)::text AS reprint_count,
+          max(r.created_at)::text AS last_reprinted_at
+         FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id
+         LEFT JOIN inventory_label_reprints r ON r.unit_id=u.id
+         WHERE ($1='' OR u.serial_code ILIKE $2 ESCAPE '\\' OR p.sku ILIKE $2 ESCAPE '\\'
+           OR p.name ILIKE $2 ESCAPE '\\')
+         GROUP BY u.id,p.id ORDER BY u.created_at DESC,u.id DESC LIMIT $3`,
+        [q, contains, request.query.limit ?? 50],
+      );
+      return {
+        units: result.rows.map((row) => ({
+          id: row.id,
+          serialCode: row.serial_code,
+          state: row.state,
+          frozenReason: row.frozen_reason,
+          createdAt: row.created_at,
+          productId: row.product_id,
+          sku: row.sku,
+          name: row.name,
+          brand: row.brand,
+          series: row.series,
+          reprintCount: Number(row.reprint_count),
+          lastReprintedAt: row.last_reprinted_at,
+        })),
+      };
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+    '/api/admin/units/:id/reprints',
+    {
+      schema: {
+        tags: ['Admin catalogue'],
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { reason: { type: 'string', minLength: 2, maxLength: 500 } },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const exists = await pool.query('SELECT id FROM inventory_units WHERE id=$1', [
+        request.params.id,
+      ]);
+      if (!exists.rowCount) return fail(reply, 404, 'UNIT_NOT_FOUND', 'Physical unit not found.');
+      const id = randomUUID();
+      await tx(pool, async (client) => {
+        await client.query(
+          'INSERT INTO inventory_label_reprints(id,unit_id,printed_by,reason) VALUES($1,$2,$3,$4)',
+          [id, request.params.id, session.user.id, request.body.reason?.trim() || 'Damaged label'],
+        );
+        await audit(client, request, 'unit.label_reprinted', session.user.id, request.params.id, {
+          reprintId: id,
+        });
+      });
+      return reply.code(201).send({
+        reprintId: id,
+        labelUrl: `/api/admin/units/${request.params.id}/label.svg`,
+      });
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { frozen: boolean; reason?: string } }>(
+    '/api/admin/units/:id/freeze',
+    {
+      schema: {
+        tags: ['Admin catalogue'],
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['frozen'],
+          properties: {
+            frozen: { type: 'boolean' },
+            reason: { type: 'string', maxLength: 500 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const result = await tx(pool, async (client) => {
+        const unit = await client.query<{ product_id: string; state: string }>(
+          'SELECT product_id,state FROM inventory_units WHERE id=$1 FOR UPDATE',
+          [request.params.id],
+        );
+        if (!unit.rowCount) return 'missing';
+        const current = unit.rows[0];
+        if (request.body.frozen && current.state !== 'available') return 'unavailable';
+        if (!request.body.frozen && current.state !== 'frozen') return 'not_frozen';
+        const delta = request.body.frozen ? -1 : 1;
+        const state = request.body.frozen ? 'frozen' : 'available';
+        await client.query(
+          `UPDATE inventory_units SET state=$2,frozen_reason=$3,
+             frozen_at=CASE WHEN $2='frozen' THEN now() ELSE NULL END,
+             frozen_by=CASE WHEN $2='frozen' THEN $4::uuid ELSE NULL END WHERE id=$1`,
+          [
+            request.params.id,
+            state,
+            request.body.frozen ? request.body.reason?.trim() || 'Frozen by super admin' : '',
+            session.user.id,
+          ],
+        );
+        const product = await client.query<{ available: number }>(
+          'UPDATE catalogue_products SET available=available+$2,updated_at=now() WHERE id=$1 RETURNING available',
+          [current.product_id, delta],
+        );
+        await client.query(
+          `INSERT INTO inventory_movements
+            (id,product_id,unit_id,delta,after_available,reason,source_key,actor_id)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [
+            randomUUID(),
+            current.product_id,
+            request.params.id,
+            delta,
+            product.rows[0].available,
+            request.body.frozen ? request.body.reason?.trim() || 'Unit frozen' : 'Unit unfrozen',
+            `freeze:${request.params.id}:${randomUUID()}`,
+            session.user.id,
+          ],
+        );
+        await audit(
+          client,
+          request,
+          request.body.frozen ? 'unit.frozen' : 'unit.unfrozen',
+          session.user.id,
+          request.params.id,
+        );
+        return 'ok';
+      });
+      if (result === 'missing')
+        return fail(reply, 404, 'UNIT_NOT_FOUND', 'Physical unit not found.');
+      if (result === 'unavailable')
+        return fail(reply, 409, 'UNIT_NOT_AVAILABLE', 'Only an available unit can be frozen.');
+      if (result === 'not_frozen')
+        return fail(reply, 409, 'UNIT_NOT_FROZEN', 'This unit is not frozen.');
+      return { saved: true };
     },
   );
 

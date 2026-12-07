@@ -100,8 +100,10 @@ export async function registerVoucherRoutes(
       const expires = new Date(b.expiresAt);
       if (expires <= starts)
         return fail(reply, 400, 'INVALID_DATES', 'Expiry must be after the start date.');
-      if (b.kind === 'percent' && b.value > 10000)
-        return fail(reply, 400, 'INVALID_DISCOUNT', 'Percentage cannot exceed 100%.');
+      if (b.kind === 'percent' && b.value > 5000)
+        return fail(reply, 400, 'INVALID_DISCOUNT', 'Percentage cannot exceed 50%.');
+      if (b.kind === 'percent' && (b.maxDiscountPaise ?? 10000) > 10000)
+        return fail(reply, 400, 'INVALID_DISCOUNT', 'Percentage discount is capped at ₹100.');
       if (b.kind === 'fixed' && b.maxDiscountPaise)
         return fail(
           reply,
@@ -124,7 +126,7 @@ export async function registerVoucherRoutes(
             code,
             b.kind,
             b.value,
-            b.maxDiscountPaise ?? null,
+            b.kind === 'percent' ? Math.min(b.maxDiscountPaise ?? 10000, 10000) : null,
             b.minimumSubtotalPaise ?? 0,
             b.useScope,
             starts,

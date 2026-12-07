@@ -23,6 +23,10 @@ export interface CatalogueProduct {
   variantGroup: string;
   variantLabel: string;
   requiresReview?: boolean;
+  weightGrams: number | null;
+  lengthMm: number | null;
+  widthMm: number | null;
+  heightMm: number | null;
   images: { slot: number; url: string; alt: string }[];
   createdAt: string;
 }

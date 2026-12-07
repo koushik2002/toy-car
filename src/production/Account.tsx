@@ -658,6 +658,11 @@ export function AddressFields({
           onChange={(event) => set('postalCode', event.target.value.replace(/\D/g, ''))}
         />
       </label>
+      <label>
+        Country
+        <input value="India" readOnly aria-readonly="true" />
+        <small>Only Indian delivery addresses are supported.</small>
+      </label>
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  Barcode,
   Download,
   Plus,
   Printer,
@@ -50,6 +51,7 @@ type Line = {
   price: string;
   quantity: number;
   hsn: string;
+  serialCodes: string[];
 };
 type BillingProduct = {
   id: string;
@@ -61,6 +63,10 @@ type BillingProduct = {
   pricePaise: number;
   available: number;
   serialTracking: boolean;
+  scannedUnitId?: string;
+  scannedSerialCode?: string;
+  scannedUnitState?: string;
+  scannedEventId?: string | null;
 };
 const blankLine = (custom = false): Line => ({
   key: newKey(),
@@ -70,6 +76,7 @@ const blankLine = (custom = false): Line => ({
   price: '',
   quantity: 1,
   hsn: '',
+  serialCodes: [],
 });
 const payments = [
   ['cash', 'Cash'],
@@ -97,6 +104,7 @@ export function BillingPage() {
   const [error, setError] = useState('');
   // Kept for the whole form so a double submit cannot issue two invoices.
   const [billKey, setBillKey] = useState(newKey);
+  const [scan, setScan] = useState('');
 
   function reset() {
     setCustomer({ name: '', phone: '', email: '', address: '' });
@@ -127,6 +135,66 @@ export function BillingPage() {
 
   const update = (key: string, value: Partial<Line>) =>
     setLines((current) => current.map((line) => (line.key === key ? { ...line, ...value } : line)));
+
+  async function scanUnit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const code = scan.trim();
+    if (!code) return;
+    try {
+      const result = await request<{ items: BillingProduct[] }>(
+        `/billing/products?q=${encodeURIComponent(code)}`,
+      );
+      const product = result.items.find(
+        (item) => item.scannedSerialCode?.toUpperCase() === code.toUpperCase(),
+      );
+      if (!product?.scannedSerialCode) {
+        ui.toast('Scan a unique physical-unit serial, not the shared product code.', true);
+        return;
+      }
+      if (product.scannedUnitState !== 'available') {
+        ui.toast(
+          `This unit is ${product.scannedUnitState || 'unavailable'} and cannot be billed.`,
+          true,
+        );
+        return;
+      }
+      if (lines.some((line) => line.serialCodes.includes(product.scannedSerialCode!))) {
+        ui.toast('This physical unit is already on the bill.', true);
+        return;
+      }
+      const existing = lines.find((line) => line.product?.id === product.id);
+      if (existing) {
+        if (existing.quantity >= product.available) {
+          ui.toast(`Only ${product.available} ${product.name} units are available.`, true);
+          return;
+        }
+        setLines(
+          lines.map((line) =>
+            line === existing
+              ? {
+                  ...line,
+                  quantity: line.quantity + 1,
+                  serialCodes: [...line.serialCodes, product.scannedSerialCode!],
+                }
+              : line,
+          ),
+        );
+      } else {
+        const blank = lines.find((line) => !line.custom && !line.product);
+        const next: Line = {
+          ...(blank || blankLine()),
+          product,
+          quantity: 1,
+          serialCodes: [product.scannedSerialCode],
+        };
+        setLines(blank ? lines.map((line) => (line === blank ? next : line)) : [...lines, next]);
+      }
+      setScan('');
+      ui.toast(`${product.name} · ${product.scannedSerialCode} added.`);
+    } catch (reason) {
+      ui.toast((reason as Error).message, true);
+    }
+  }
 
   async function generate(event: FormEvent) {
     event.preventDefault();
@@ -171,6 +239,7 @@ export function BillingPage() {
                   productId: line.product!.id,
                   quantity: line.quantity,
                   ...(line.hsn ? { hsn: line.hsn } : {}),
+                  ...(line.serialCodes.length ? { serialCodes: line.serialCodes } : {}),
                 },
           ),
           idempotencyKey: billKey,
@@ -259,6 +328,23 @@ export function BillingPage() {
             </select>
           </label>
         </div>
+        <form className="panel cr-inline-form" onSubmit={scanUnit}>
+          <label>
+            Scan unique serial
+            <span className="search-input">
+              <Barcode size={16} />
+              <input
+                autoComplete="off"
+                value={scan}
+                onChange={(event) => setScan(event.target.value)}
+                placeholder="Scan the physical car label"
+              />
+            </span>
+          </label>
+          <button className="btn btn-primary" disabled={!scan.trim()}>
+            Add scanned unit
+          </button>
+        </form>
         <form onSubmit={generate}>
           <div className="billing-workspace">
             <section className="panel billing-form">
@@ -609,7 +695,11 @@ function BillLine({
                     );
                     const pick = exact || (results.length === 1 ? results[0] : null);
                     if (pick) {
-                      onChange({ product: pick, quantity: 1 });
+                      onChange({
+                        product: pick,
+                        quantity: 1,
+                        serialCodes: pick.scannedSerialCode ? [pick.scannedSerialCode] : [],
+                      });
                       setOpen(false);
                       (event.target as HTMLInputElement).blur();
                     }
@@ -629,7 +719,11 @@ function BillLine({
                     key={product.id}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => {
-                      onChange({ product, quantity: 1 });
+                      onChange({
+                        product,
+                        quantity: 1,
+                        serialCodes: product.scannedSerialCode ? [product.scannedSerialCode] : [],
+                      });
                       setOpen(false);
                     }}
                   >
@@ -655,7 +749,7 @@ function BillLine({
           <input
             aria-label={`Item quantity ${index + 1}`}
             type="number"
-            min="1"
+            min={Math.max(1, line.serialCodes.length)}
             max={line.product ? Math.min(100, line.product.available) : 100}
             step="1"
             required
@@ -679,6 +773,7 @@ function BillLine({
       {line.product && (
         <small className="muted">
           {money(line.product.pricePaise)} each · {line.product.available} in stock
+          {line.serialCodes.length ? ` · ${line.serialCodes.length} exact serial(s) scanned` : ''}
         </small>
       )}
     </div>

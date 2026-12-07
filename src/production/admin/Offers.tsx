@@ -92,7 +92,8 @@ function Vouchers() {
               kind,
               value: Math.round(value * 100),
               minimumSubtotalPaise: rupeesToPaise(data.get('minimum')),
-              maxDiscountPaise: kind === 'percent' && cap ? rupeesToPaise(cap) : null,
+              maxDiscountPaise:
+                kind === 'percent' ? Math.min(10000, cap ? rupeesToPaise(cap) : 10000) : null,
               useScope: String(data.get('scope')),
               expiresAt: new Date(`${expires}T23:59:59+05:30`).toISOString(),
             },
@@ -209,15 +210,15 @@ function Vouchers() {
                 name="value"
                 type="number"
                 min="0.01"
-                max={kind === 'percent' ? 100 : undefined}
+                max={kind === 'percent' ? 50 : undefined}
                 step="0.01"
                 required
               />
             </label>
             {kind === 'percent' && (
               <label>
-                Maximum discount (₹, optional)
-                <input name="cap" type="number" min="1" step="0.01" />
+                Maximum discount (₹, up to ₹100)
+                <input name="cap" type="number" min="1" max="100" step="0.01" defaultValue="100" />
               </label>
             )}
             <label>

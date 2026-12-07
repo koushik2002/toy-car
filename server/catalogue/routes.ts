@@ -61,6 +61,10 @@ export function product(row: Row) {
     variantGroup: row.variant_group,
     variantLabel: row.variant_label,
     requiresReview: row.requires_review ?? false,
+    weightGrams: row.weight_grams ?? null,
+    lengthMm: row.length_mm ?? null,
+    widthMm: row.width_mm ?? null,
+    heightMm: row.height_mm ?? null,
     images: row.images || [],
     createdAt: row.created_at,
   };

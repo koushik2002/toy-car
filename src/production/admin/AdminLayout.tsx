@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   ScrollText,
   ShoppingBag,
+  Settings,
   Tags,
   Users,
   Wallet,
@@ -38,6 +39,7 @@ const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][]
   ['labels', 'Barcode labels', Barcode, managers],
   ['audit', 'Audit logs', ScrollText, managers],
   ['team', 'Team & codes', ShieldCheck, ['super_admin']],
+  ['settings', 'Settings', Settings, ['super_admin']],
 ];
 const homeFor: Record<Role, string> = {
   seller: '/admin/billing',

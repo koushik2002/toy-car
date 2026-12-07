@@ -62,6 +62,10 @@ const templateColumns = [
   'serial_tracking',
   'variant_group',
   'variant_label',
+  'weight_grams',
+  'length_mm',
+  'width_mm',
+  'height_mm',
   'description',
   'sku',
 ];
@@ -78,11 +82,15 @@ function downloadTemplate() {
     '349',
     '8',
     '3',
-    'no',
+    'yes',
     'Starter Garage',
     'no',
     'hot-wheels-r34',
     'Blue / Mainline',
+    '120',
+    '90',
+    '40',
+    '35',
     'Detailed diecast body with real rider tyres.',
     '',
   ];
@@ -283,15 +291,13 @@ export function ProductsPage() {
                           >
                             <Pencil size={16} />
                           </button>
-                          <a
+                          <Link
                             className="icon-btn"
-                            aria-label={`Print barcode for ${product.name}`}
-                            href={`${apiBase}/admin/products/${product.id}/label.svg`}
-                            target="_blank"
-                            rel="noreferrer"
+                            aria-label={`Open unique serial labels for ${product.name}`}
+                            to="/admin/labels"
                           >
                             <Barcode size={16} />
-                          </a>
+                          </Link>
                           <button
                             className="btn btn-small"
                             disabled={
@@ -379,6 +385,10 @@ type Draft = {
   variantGroup: string;
   variantLabel: string;
   serialTracking: boolean;
+  weightGrams: string;
+  lengthMm: string;
+  widthMm: string;
+  heightMm: string;
   description: string;
 };
 
@@ -397,7 +407,11 @@ function draftOf(product: AdminProduct | null): Draft {
     offer: product?.offer ?? '',
     variantGroup: product?.variantGroup ?? '',
     variantLabel: product?.variantLabel ?? '',
-    serialTracking: product?.serialTracking ?? false,
+    serialTracking: true,
+    weightGrams: product?.weightGrams == null ? '' : String(product.weightGrams),
+    lengthMm: product?.lengthMm == null ? '' : String(product.lengthMm),
+    widthMm: product?.widthMm == null ? '' : String(product.widthMm),
+    heightMm: product?.heightMm == null ? '' : String(product.heightMm),
     description: product?.description ?? '',
   };
 }
@@ -446,7 +460,11 @@ function ProductEditor({
       offer: draft.offer.trim() || null,
       variantGroup: draft.variantGroup.trim(),
       variantLabel: draft.variantLabel.trim(),
-      serialTracking: draft.serialTracking,
+      serialTracking: true,
+      weightGrams: draft.weightGrams === '' ? null : Number(draft.weightGrams),
+      lengthMm: draft.lengthMm === '' ? null : Number(draft.lengthMm),
+      widthMm: draft.widthMm === '' ? null : Number(draft.widthMm),
+      heightMm: draft.heightMm === '' ? null : Number(draft.heightMm),
       description: draft.description,
     };
     if ((fields.mrpPaise as number) < (fields.pricePaise as number)) {
@@ -548,14 +566,9 @@ function ProductEditor({
             <span>
               {product.sku} · {product.available} in stock
             </span>
-            <a
-              className="text-link"
-              href={`${apiBase}/admin/products/${product.id}/label.svg`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <Barcode size={15} /> Print label
-            </a>
+            <Link className="text-link" to="/admin/labels">
+              <Barcode size={15} /> Print unique serial labels
+            </Link>
           </div>
         )}
         <div className="form-grid">
@@ -699,16 +712,48 @@ function ProductEditor({
               />
               Rare / chase piece
             </label>
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={draft.serialTracking}
-                disabled={!!product && product.available > 0}
-                onChange={(e) => set('serialTracking', e.target.checked)}
-              />
-              Number each physical car (serial labels)
-            </label>
+            <span className="muted">Every physical car receives a unique serial label.</span>
           </div>
+          <label>
+            Weight (grams)
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={draft.weightGrams}
+              onChange={(e) => set('weightGrams', e.target.value)}
+            />
+          </label>
+          <label>
+            Length (mm)
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={draft.lengthMm}
+              onChange={(e) => set('lengthMm', e.target.value)}
+            />
+          </label>
+          <label>
+            Width (mm)
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={draft.widthMm}
+              onChange={(e) => set('widthMm', e.target.value)}
+            />
+          </label>
+          <label>
+            Height (mm)
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={draft.heightMm}
+              onChange={(e) => set('heightMm', e.target.value)}
+            />
+          </label>
           <label className="span-2">
             Description
             <textarea

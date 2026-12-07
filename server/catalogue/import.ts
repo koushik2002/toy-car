@@ -26,6 +26,10 @@ type ImportRow = {
   requiresReview?: boolean;
   variantGroup?: string;
   variantLabel?: string;
+  weightGrams?: number | null;
+  lengthMm?: number | null;
+  widthMm?: number | null;
+  heightMm?: number | null;
 };
 const headers = [
   'sku',
@@ -47,6 +51,10 @@ const headers = [
   'serial_tracking',
   'variant_group',
   'variant_label',
+  'weight_grams',
+  'length_mm',
+  'width_mm',
+  'height_mm',
 ];
 const booleanWords = ['true', 'false', '1', '0', 'yes', 'no', 'y', 'n'];
 const isTrue = (value: string) => ['true', '1', 'yes', 'y'].includes(value);
@@ -109,6 +117,15 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
   };
   const stock = whole('stock', 0, 10000);
   const lowStockThreshold = whole('low_stock_threshold', 3, 10000);
+  const optionalWhole = (key: string, maximum: number) => {
+    const value = text(key);
+    if (!value) return null;
+    if (!/^\d{1,7}$/.test(value) || Number(value) > maximum) {
+      errors.push(`${key} must be a whole number from 0 to ${maximum}.`);
+      return null;
+    }
+    return Number(value);
+  };
   const rareText = text('rare').toLowerCase();
   if (rareText && !booleanWords.includes(rareText)) errors.push('rare must be yes or no.');
   if (text('offer').length > 100) errors.push('offer must be at most 100 characters.');
@@ -135,7 +152,9 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
     pricePaise,
     mrpPaise,
     description: text('description'),
-    serialTracking: isTrue(serialText),
+    // Every physical car receives a unique serial barcode. Keep accepting the legacy column so
+    // older CSV templates still import, but it can no longer disable unit tracking.
+    serialTracking: true,
     stock,
     rare: isTrue(rareText),
     offer: text('offer') || null,
@@ -143,6 +162,10 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
     requiresReview: !suppliedName,
     variantGroup: text('variant_group'),
     variantLabel: text('variant_label'),
+    weightGrams: optionalWhole('weight_grams', 1000000),
+    lengthMm: optionalWhole('length_mm', 100000),
+    widthMm: optionalWhole('width_mm', 100000),
+    heightMm: optionalWhole('height_mm', 100000),
   };
   return { rowNumber, normalized, errors };
 }
@@ -379,8 +402,8 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
               await client.query(
                 `INSERT INTO catalogue_products(id,sku,name,brand,series,manufacture_year,scale,condition,
             price_paise,mrp_paise,description,serial_tracking,available,rare,offer,low_stock_threshold,
-            requires_review,variant_group,variant_label)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+            requires_review,variant_group,variant_label,weight_grams,length_mm,width_mm,height_mm)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
                 [
                   productId,
                   sku,
@@ -401,6 +424,10 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
                   b.requiresReview ?? false,
                   b.variantGroup || '',
                   b.variantLabel || '',
+                  b.weightGrams ?? null,
+                  b.lengthMm ?? null,
+                  b.widthMm ?? null,
+                  b.heightMm ?? null,
                 ],
               );
             else {
@@ -417,6 +444,7 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
                   price_paise=$6,mrp_paise=$7,description=$8,serial_tracking=$9,available=$10,
                   rare=$11,offer=$12,low_stock_threshold=$13,requires_review=$14,
                   variant_group=$15,variant_label=$16,
+                  weight_grams=$17,length_mm=$18,width_mm=$19,height_mm=$20,
                   published_at=CASE WHEN $14 THEN NULL ELSE published_at END,updated_at=now()
                  WHERE id=$1`,
                 [
@@ -436,6 +464,10 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
                   b.requiresReview ?? false,
                   b.variantGroup || '',
                   b.variantLabel || '',
+                  b.weightGrams ?? null,
+                  b.lengthMm ?? null,
+                  b.widthMm ?? null,
+                  b.heightMm ?? null,
                 ],
               );
             }

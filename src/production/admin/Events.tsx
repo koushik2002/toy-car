@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { apiBase, money, mutate, request } from '../api';
+import { apiBase, money, mutate, request, send } from '../api';
 import { ErrorPanel, PageLoading } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
@@ -36,7 +36,15 @@ type EventDetail = {
   cashExpenses: number;
   upiExpenses: number;
 };
-type Product = { id: string; name: string; sku: string; available: number; pricePaise: number };
+type Product = {
+  id: string;
+  name: string;
+  sku: string;
+  available: number;
+  pricePaise: number;
+  scannedSerialCode?: string;
+  scannedUnitState?: string;
+};
 const value = (form: FormData, field: string) => String(form.get(field) ?? '').trim();
 
 function EntryForm({
@@ -119,16 +127,32 @@ function StockPicker() {
   const [products, setProducts] = useState<Product[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState('');
+  const [serialCodes, setSerialCodes] = useState<string[]>([]);
   async function search() {
     if (!query.trim()) return;
     setBusy(true);
     setMessage('');
     setProducts([]);
+    setSelected('');
+    setSerialCodes([]);
     try {
       const response = await request<{ items: Product[] }>(
         `/billing/products?q=${encodeURIComponent(query.trim())}`,
       );
       setProducts(response.items);
+      const scanned = response.items.find(
+        (item) => item.scannedSerialCode?.toUpperCase() === query.trim().toUpperCase(),
+      );
+      if (scanned) {
+        if (scanned.scannedUnitState !== 'available') {
+          setMessage(`This physical unit is ${scanned.scannedUnitState || 'unavailable'}.`);
+          return;
+        }
+        setSelected(scanned.id);
+        setSerialCodes([scanned.scannedSerialCode!]);
+        setMessage(`${scanned.name} · exact unit ${scanned.scannedSerialCode}`);
+      }
       if (!response.items.length) setMessage('No matching products.');
     } catch (reason) {
       setMessage((reason as Error).message);
@@ -163,7 +187,15 @@ function StockPicker() {
       {message && <p role="status">{message}</p>}
       <label>
         Product to take
-        <select name="productId" required defaultValue="">
+        <select
+          name="productId"
+          required
+          value={selected}
+          onChange={(event) => {
+            setSelected(event.target.value);
+            setSerialCodes([]);
+          }}
+        >
           <option value="">Choose a product</option>
           {products.map((item) => (
             <option key={item.id} value={item.id} disabled={item.available < 1}>
@@ -174,21 +206,68 @@ function StockPicker() {
       </label>
       <label>
         Quantity to take
-        <input name="quantity" type="number" min="1" max="10000" required />
+        <input
+          key={serialCodes.join(',') || 'manual'}
+          name="quantity"
+          type="number"
+          min={Math.max(1, serialCodes.length)}
+          max="10000"
+          defaultValue={serialCodes.length || undefined}
+          required
+        />
       </label>
+      <input type="hidden" name="serialCodes" value={JSON.stringify(serialCodes)} />
     </>
   );
 }
 
-function EventSaleItems({ products }: { products: EventDetail['stock'] }) {
+function EventSaleItems({
+  products,
+  eventId,
+}: {
+  products: EventDetail['stock'];
+  eventId: string;
+}) {
   const scanner = useRef<HTMLInputElement>(null);
   const [feedback, setFeedback] = useState('');
+  const [serials, setSerials] = useState<Record<string, string[]>>({});
 
-  function addScannedModel() {
+  async function addScannedModel() {
     const input = scanner.current;
     const code = input?.value.trim().toUpperCase();
     if (!input || !code) return;
-    const model = products.find((product) => product.sku.toUpperCase() === code);
+    let model = products.find((product) => product.sku.toUpperCase() === code);
+    let serialCode = '';
+    if (!model) {
+      try {
+        const result = await request<{
+          items: {
+            id: string;
+            scannedSerialCode?: string;
+            scannedUnitState?: string;
+            scannedEventId?: string | null;
+          }[];
+        }>(`/billing/products?q=${encodeURIComponent(code)}`);
+        const unit = result.items.find((item) => item.scannedSerialCode?.toUpperCase() === code);
+        if (!unit) {
+          setFeedback('No unique unit or event product matches this barcode.');
+          return;
+        }
+        if (unit.scannedUnitState !== 'reserved' || unit.scannedEventId !== eventId) {
+          setFeedback('This physical unit is not reserved for this event.');
+          return;
+        }
+        model = products.find((product) => product.product_id === unit.id);
+        serialCode = unit.scannedSerialCode || '';
+        if (serialCode && Object.values(serials).some((codes) => codes.includes(serialCode))) {
+          setFeedback('This physical unit is already on the bill.');
+          return;
+        }
+      } catch (reason) {
+        setFeedback((reason as Error).message);
+        return;
+      }
+    }
     const quantity = model && input.form?.elements.namedItem(model.product_id);
     if (!model || !(quantity instanceof HTMLInputElement)) {
       setFeedback(
@@ -201,6 +280,11 @@ function EventSaleItems({ products }: { products: EventDetail['stock'] }) {
       return;
     }
     quantity.stepUp();
+    if (serialCode)
+      setSerials((current) => ({
+        ...current,
+        [model!.product_id]: [...(current[model!.product_id] || []), serialCode],
+      }));
     input.value = '';
     input.focus();
     setFeedback(`${model.name} · ${quantity.value} on this bill`);
@@ -216,12 +300,12 @@ function EventSaleItems({ products }: { products: EventDetail['stock'] }) {
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault();
-              addScannedModel();
+              void addScannedModel();
             }
           }}
         />
       </label>
-      <button type="button" className="btn btn-ghost" onClick={addScannedModel}>
+      <button type="button" className="btn btn-ghost" onClick={() => void addScannedModel()}>
         Add scanned item
       </button>
       {feedback && <p role="status">{feedback}</p>}
@@ -232,10 +316,18 @@ function EventSaleItems({ products }: { products: EventDetail['stock'] }) {
             <input
               name={row.product_id}
               type="number"
-              min="0"
+              min={serials[row.product_id]?.length || 0}
               max={Math.min(100, row.taken - row.sold)}
               placeholder="0"
             />
+            <input
+              type="hidden"
+              name={`serialCodes:${row.product_id}`}
+              value={JSON.stringify(serials[row.product_id] || [])}
+            />
+            {!!serials[row.product_id]?.length && (
+              <small>{serials[row.product_id].length} exact serial(s) scanned</small>
+            )}
           </label>
         ))}
       </div>
@@ -246,7 +338,8 @@ function EventSaleItems({ products }: { products: EventDetail['stock'] }) {
 export function EventsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { csrfToken } = useRole();
+  const { csrfToken, superAdmin } = useRole();
+  const [editing, setEditing] = useState(false);
   const list = useResource<{ items: EventRecord[] }>(id ? null : '/admin/events');
   const detail = useResource<EventDetail>(id ? `/admin/events/${id}` : null);
   const resource = id ? detail : list;
@@ -320,8 +413,62 @@ export function EventsPage() {
         <Link className="btn btn-ghost" to="/admin/events">
           All events
         </Link>
+        {superAdmin && (
+          <button className="btn btn-ghost" onClick={() => setEditing((value) => !value)}>
+            Edit event
+          </button>
+        )}
       </PageHeading>
       <div className="billing-page">
+        {editing && (
+          <EntryForm
+            title="Edit event settings"
+            button="Save audited changes"
+            save={async (fields) => {
+              await send(
+                'PATCH',
+                `/admin/events/${event.id}`,
+                {
+                  name: value(fields, 'name'),
+                  eventDate: value(fields, 'date'),
+                  cashFloatPaise: rupeesToPaise(fields.get('float')),
+                },
+                csrfToken,
+              );
+              setEditing(false);
+              detail.reload();
+            }}
+          >
+            <label>
+              Event name
+              <input name="name" required minLength={2} maxLength={120} defaultValue={event.name} />
+            </label>
+            <label>
+              Event date
+              <input
+                name="date"
+                type="date"
+                required
+                defaultValue={event.event_date.slice(0, 10)}
+              />
+            </label>
+            <label>
+              Opening cash float (₹)
+              <input
+                name="float"
+                type="number"
+                min="0"
+                max="1000000"
+                step="0.01"
+                required
+                defaultValue={(event.cash_float_paise / 100).toFixed(2)}
+              />
+            </label>
+            <p className="muted">
+              Every change is retained in the audit log. Issued invoices remain unchanged.
+            </p>
+          </EntryForm>
+        )}
         <section className="panel billing-form">
           <h2>Event reconciliation</h2>
           <p>
@@ -379,6 +526,7 @@ export function EventsPage() {
                     kind: 'stock',
                     productId: value(fields, 'productId'),
                     quantity: Number(fields.get('quantity')),
+                    serialCodes: JSON.parse(value(fields, 'serialCodes') || '[]') as string[],
                   },
                   key,
                 )
@@ -395,6 +543,9 @@ export function EventsPage() {
                     .map((row) => ({
                       productId: row.product_id,
                       quantity: Number(fields.get(row.product_id)),
+                      serialCodes: JSON.parse(
+                        value(fields, `serialCodes:${row.product_id}`) || '[]',
+                      ) as string[],
                     }))
                     .filter((row) => row.quantity > 0);
                   if (!items.length) throw new Error('Enter the quantity of at least one product.');
@@ -422,7 +573,7 @@ export function EventsPage() {
                   Scan each model or enter quantities directly. Choose the payment method for this
                   bill.
                 </p>
-                <EventSaleItems key={id} products={available} />
+                <EventSaleItems key={id} products={available} eventId={id} />
                 <p>Current catalogue prices and configured billing tax apply.</p>
               </EntryForm>
             )}

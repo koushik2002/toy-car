@@ -27,6 +27,8 @@ const migrations = [
   new URL('./billing/002_seller_portal.sql', import.meta.url),
   new URL('./billing/003_test_payment_snapshot.sql', import.meta.url),
   new URL('./billing/004_events.sql', import.meta.url),
+  new URL('./catalogue/006_unit_serials.sql', import.meta.url),
+  new URL('./catalogue/007_reserved_unit_serials.sql', import.meta.url),
 ];
 
 export async function migrate(pool: pg.Pool) {

@@ -433,6 +433,11 @@ export function CheckoutPage() {
                   onChange={(event) => set('postalCode', event.target.value.replace(/\D/g, ''))}
                 />
               </label>
+              <label>
+                Country
+                <input value="India" readOnly aria-readonly="true" />
+                <small>Delivery outside India is not available.</small>
+              </label>
             </div>
             {selected === 'new' && (
               <label className="check-row">
