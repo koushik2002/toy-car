@@ -230,3 +230,86 @@
     font-size: 26px;
   }
 }
+.home-header .header-main {
+  height: 100px;
+}
+.home-header .brand img {
+  width: 104px;
+  height: 84px;
+}
+.garage-hero {
+  position: relative;
+  background: #0c1218;
+  color: #fff;
+}
+.garage-hero-art {
+  /* Show the garage between the mockup's navigation and its illustrated button. */
+  aspect-ratio: 1600 / 712;
+  overflow: hidden;
+}
+.garage-hero-art img {
+  display: block;
+  width: 100%;
+  height: auto;
+  transform: translateY(-8.1%);
+}
+.garage-hero-actions {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 10px 16px 22px;
+}
+.garage-hero-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.garage-shop-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px clamp(22px, 4vw, 52px);
+  border: 1px solid #ff9c44;
+  border-radius: 999px;
+  background: #ba3d00;
+  color: #fff;
+  box-shadow: 0 0 18px #fb680046;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+.garage-shop-link:hover {
+  background: #a33100;
+}
+.garage-shop-link:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 4px;
+}
+@media (max-width: 640px) {
+  .home-header .header-main {
+    height: 134px;
+  }
+  .home-header .brand img {
+    width: 80px;
+    height: 64px;
+  }
+  .garage-hero-actions {
+    padding-top: 14px;
+  }
+  .garage-hero-title {
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+    white-space: normal;
+    font:
+      800 clamp(1.6rem, 6.2vw, 2.6rem) / 1.05 'Barlow Condensed',
+      sans-serif;
+    text-align: center;
+    text-transform: uppercase;
+  }
+}

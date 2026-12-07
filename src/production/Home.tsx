@@ -8,7 +8,7 @@ import {
   PackageCheck,
   ShieldCheck,
   Sparkles,
-  Star,
+  ShoppingCart,
   Truck,
 } from 'lucide-react';
 import { money, request, type CatalogueProduct, type CatalogueResult } from './api';
@@ -99,9 +99,7 @@ export function HomePage() {
   const [offset, setOffset] = useState(0);
   const featured = useProducts(browsable ? `${tabs[tab].query}&limit=4` : null);
   const rare = useProducts(browsable ? 'rare=true&limit=12' : null);
-  const spotlightList = useProducts(browsable ? 'sort=popular&limit=1' : null);
   const offerName = useOffers()[0] || '';
-  const spotlight = spotlightList?.[0];
   const shop = (path: string) => (browsable ? path : '/account/login');
 
   const rareItems = rare ?? [];
@@ -109,94 +107,24 @@ export function HomePage() {
 
   return (
     <>
-      <section className="hero">
-        <img
-          className="hero-image"
-          src={`${import.meta.env.BASE_URL}assets/hero.webp`}
-          srcSet={`${import.meta.env.BASE_URL}assets/hero-mobile.webp 1100w, ${import.meta.env.BASE_URL}assets/hero.webp 1600w`}
-          sizes="(max-width: 640px) 145vw, 100vw"
-          alt="Cherry-red miniature muscle car with black racing stripes under studio lights"
-          fetchPriority="high"
-          width="1774"
-          height="887"
-        />
-        <div className="hero-shade" />
-        <img
-          className="hero-mascot"
-          src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
-          alt=""
-          aria-hidden="true"
-          width="720"
-          height="1080"
-          fetchPriority="high"
-        />
-        <div className="container hero-inner">
-          <div className="hero-copy">
-            <div className="eyebrow">
-              <span className="live-dot" /> FOR THE LOVE OF THE LITTLE THINGS
-            </div>
-            <h1>
-              SMALL CARS.
-              <br />
-              <em>BIG OBSESSION.</em>
-            </h1>
-            <p>
-              Some see a toy. You see the details.
-              <br />
-              Discover diecast icons, rare finds, and the next
-              <br className="desktop-break" /> story for your collection.
-            </p>
-            <div className="hero-cta">
-              <Link className="btn btn-primary" to={shop('/shop')}>
-                {browsable ? 'Find your next collectible' : 'Sign in to your garage'}{' '}
-                <ArrowUpRight size={20} />
-              </Link>
-              {browsable ? (
-                <Link className="hero-secondary" to="/shop?rare=true">
-                  Explore rare finds <ArrowRight size={17} />
-                </Link>
-              ) : (
-                <Link className="hero-secondary" to="/account/register">
-                  New collector? Create an account <ArrowRight size={17} />
-                </Link>
-              )}
-            </div>
-            <div className="collector-proof">
-              <div className="avatar-stack" aria-hidden="true">
-                <span>AM</span>
-                <span>PS</span>
-                <span>KR</span>
-                <span>+</span>
-              </div>
-              <div>
-                <div className="stars" aria-hidden="true">
-                  {[1, 2, 3, 4, 5].map((i) => (
-                    <Star key={i} size={12} fill="currentColor" />
-                  ))}
-                </div>
-                <small>For collectors. By collectors.</small>
-              </div>
-            </div>
-          </div>
-          {spotlight && (
-            <Link className="hero-model" to={`/product/${spotlight.id}`}>
-              <span className="model-label">IN THE SPOTLIGHT</span>
-              <strong>{spotlight.name}</strong>
-              <span>
-                {spotlight.scale} scale · {spotlight.brand} <ArrowUpRight size={17} />
-              </span>
-            </Link>
-          )}
-          <div className="hero-bottom">
-            <span>
-              01 <i /> THE COLLECTOR EDIT
-            </span>
-            <div>
-              <span>METAL BODIES</span>
-              <span>ICONIC DETAILS</span>
-              <span>ENDLESS STORIES</span>
-            </div>
-          </div>
+      <section className="garage-hero" aria-labelledby="garage-hero-title">
+        <div className="garage-hero-art">
+          <img
+            src={`${import.meta.env.BASE_URL}assets/tiny-kars-garage.webp`}
+            alt="Sprint D in a racing garage with diecast cars from Bburago, Majorette, Hot Wheels, Mini GT, Jada and Tomica"
+            fetchPriority="high"
+            width="1600"
+            height="900"
+          />
+        </div>
+        <div className="garage-hero-actions">
+          <h1 id="garage-hero-title" className="garage-hero-title">
+            Welcome to Tiny Kars
+          </h1>
+          <Link className="garage-shop-link" to="/shop">
+            <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
+            <ArrowRight size={18} aria-hidden="true" />
+          </Link>
         </div>
       </section>
       <div className="promise-strip">

@@ -45,13 +45,15 @@ test.describe('guest', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(
-      page.getByRole('heading', { name: /SMALL CARS\.\s*BIG OBSESSION\./ }),
-    ).toBeVisible();
-    await expect(page.getByRole('link', { name: /Sign in to your garage/ })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Welcome to Tiny Kars' })).toBeVisible();
+    const artwork = page.getByRole('img', { name: /Sprint D in a racing garage/ });
+    await expect(artwork).toBeVisible();
+    await expect
+      .poll(() => artwork.evaluate((image: HTMLImageElement) => image.naturalWidth))
+      .toBe(1600);
     await expect(page.getByText('Sign in to see the full collection.').first()).toBeVisible();
 
-    await page.goto('/shop');
+    await page.getByRole('link', { name: 'Shop Now', exact: true }).click();
     await expect(page).toHaveURL(/\/account\/login\?next=%2Fshop/);
     await page.getByLabel('Email address').fill('collector@tinykars.local');
     await page.getByLabel('Password').fill('TinyKarsLocal!2026');

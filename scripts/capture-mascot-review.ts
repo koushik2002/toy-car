@@ -36,7 +36,7 @@ async function capture(name: string, viewport: { width: number; height: number }
   const publicContext = await browser.newContext({ viewport });
   const home = await publicContext.newPage();
   await home.goto(baseUrl, { waitUntil: 'networkidle' });
-  await verify(home, '.hero-mascot', `${output}/home-${name}.png`);
+  await verify(home, '.garage-hero-art img', `${output}/home-${name}.png`);
   await publicContext.close();
 
   const customerContext: BrowserContext = await browser.newContext({ viewport });

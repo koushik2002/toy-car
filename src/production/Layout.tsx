@@ -201,7 +201,7 @@ export function Layout({ children }: { children: ReactNode }) {
             : 'PAN-INDIA DELIVERY 🇮🇳'}
         </span>
       </div>
-      <header className="site-header">
+      <header className={location.pathname === '/' ? 'site-header home-header' : 'site-header'}>
         <div className="container header-main">
           <Logo />
           <div className="header-search">
