@@ -33,6 +33,26 @@ export class TinyKarsContainer extends DurableObject {
 
   async ready() {
     const container = this.ctx.container;
+    const image = container.images.base;
+    // Deploying a named image does not replace an already-running container.
+    if (container.running) {
+      const current = await container.inspect();
+      if (current?.image && current.image !== image) {
+        container.signal(15);
+        let drainTimer;
+        try {
+          await Promise.race([
+            container.monitor().catch((error) => console.error('Container stopped', error)),
+            new Promise((resolve) => {
+              drainTimer = setTimeout(resolve, 8000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(drainTimer);
+        }
+        if (container.running) await container.destroy();
+      }
+    }
     if (!container.running) {
       const missing = required.filter((key) => !this.env[key]);
       if (missing.length) throw new Error(`Missing Cloudflare bindings: ${missing.join(', ')}`);
@@ -42,7 +62,7 @@ export class TinyKarsContainer extends DurableObject {
           .map((key) => [key, this.env[key]]),
       );
       container.start({
-        image: container.images.base,
+        image,
         instance: 'basic',
         enableInternet: true,
         env: { ...env, NODE_ENV: 'production', PAYMENT_TEST_MODE: '0' },
