@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Barcode,
+  ChevronDown,
   Download,
   Plus,
   Printer,
@@ -10,6 +11,7 @@ import {
   Save,
   Search,
   Settings2,
+  ShoppingBasket,
   Trash2,
 } from 'lucide-react';
 import { dateTime, money, mutate, request, apiBase, type Invoice } from '../api';
@@ -85,6 +87,11 @@ const payments = [
   ['bank_transfer', 'Bank transfer'],
 ] as const;
 
+function lineTotal(line: Line) {
+  const unitPrice = line.custom ? rupeesToPaise(line.price) : (line.product?.pricePaise ?? 0);
+  return unitPrice * (Number.isFinite(line.quantity) ? line.quantity : 0);
+}
+
 export function BillingPage() {
   const ui = useUI();
   const navigate = useNavigate();
@@ -135,10 +142,7 @@ export function BillingPage() {
   }
   const taxBps = active.data?.settings?.defaultTaxBps ?? null;
   const totals = useMemo(() => {
-    const subtotal = lines.reduce((sum, line) => {
-      const unit = line.custom ? rupeesToPaise(line.price) : line.product?.pricePaise || 0;
-      return sum + unit * (Number.isFinite(line.quantity) ? line.quantity : 0);
-    }, 0);
+    const subtotal = lines.reduce((sum, line) => sum + lineTotal(line), 0);
     const discountPaise = manager ? Math.min(rupeesToPaise(discount), subtotal) : 0;
     const shippingPaise = rupeesToPaise(shipping);
     const tax = taxBps === null ? 0 : Math.floor(((subtotal - discountPaise) * taxBps) / 10000);
@@ -295,7 +299,7 @@ export function BillingPage() {
         <div className="billing-actions" role="group" aria-label="Billing views">
           <button
             type="button"
-            className={view === 'counter' ? 'btn btn-primary' : 'btn'}
+            className="btn"
             aria-pressed={view === 'counter'}
             onClick={() => setView('counter')}
           >
@@ -303,7 +307,7 @@ export function BillingPage() {
           </button>
           <button
             type="button"
-            className={view === 'history' ? 'btn btn-primary' : 'btn'}
+            className="btn"
             aria-pressed={view === 'history'}
             onClick={() => setView('history')}
           >
@@ -312,7 +316,7 @@ export function BillingPage() {
           {superAdmin && (
             <button
               type="button"
-              className={view === 'settings' ? 'btn btn-primary' : 'btn'}
+              className="btn"
               aria-pressed={view === 'settings'}
               onClick={() => setView('settings')}
             >
@@ -321,14 +325,15 @@ export function BillingPage() {
           )}
         </div>
         {view === 'counter' && (
-          <>
-            <section className="panel">
-              <form className="cr-inline-form counter-scan" onSubmit={scanUnit}>
-                <label>
-                  Scan barcode
-                  <span className="search-input">
-                    <Barcode size={16} />
+          <div className="counter-workspace">
+            <section className="counter-entry" aria-label="Add products">
+              <form className="counter-scan" onSubmit={scanUnit}>
+                <label htmlFor="counter-serial">Scan barcode</label>
+                <div className="counter-scan-controls">
+                  <div className="counter-scan-field">
+                    <Barcode size={22} aria-hidden="true" />
                     <input
+                      id="counter-serial"
                       ref={scanner}
                       maxLength={80}
                       autoComplete="off"
@@ -338,17 +343,19 @@ export function BillingPage() {
                       readOnly={busy}
                       placeholder="Scan or type serial"
                     />
-                  </span>
-                </label>
-                <button className="btn" disabled={busy}>
-                  Add barcode
-                </button>
+                  </div>
+                  <button className="btn counter-add" disabled={busy}>
+                    Add barcode
+                  </button>
+                </div>
               </form>
               <p
                 className={cart.failed ? 'form-error counter-feedback' : 'muted counter-feedback'}
                 role="status"
               >
-                {pending ? `Adding ${pending === 1 ? 'item' : `${pending} items`}…` : cart.message}
+                {pending
+                  ? `Adding ${pending === 1 ? 'item' : `${pending} items`}…`
+                  : cart.message || 'Press Enter to add a typed barcode.'}
               </p>
               <FindBillingProduct
                 disabled={busy}
@@ -358,199 +365,204 @@ export function BillingPage() {
                 }}
               />
             </section>
-            <form onSubmit={generate}>
-              <div className="billing-workspace">
-                <section className="panel billing-form">
-                  <h2>Cart</h2>
-                  {!lines.length && (
-                    <p className="muted">Scan a barcode or find a product to start.</p>
-                  )}
-                  <div className="billing-lines">
-                    {lines.map((line, index) => (
-                      <BillLine
-                        key={line.key}
-                        line={line}
-                        index={index}
-                        onChange={(value) => update(line.key, value)}
-                        onRemove={() =>
-                          setLines((current) => current.filter((item) => item.key !== line.key))
-                        }
-                      />
-                    ))}
+            <form className="counter-bill-form" onSubmit={generate}>
+              <section className="billing-form counter-cart" aria-labelledby="counter-cart-title">
+                <div className="counter-cart-heading">
+                  <h2 id="counter-cart-title">Cart</h2>
+                  <span>
+                    {lines.length} {lines.length === 1 ? 'product' : 'products'}
+                  </span>
+                </div>
+                {!lines.length && (
+                  <div className="counter-empty">
+                    <ShoppingBasket size={24} aria-hidden="true" />
+                    <strong>Cart is empty</strong>
+                    <p>Scan a barcode or find a product to start.</p>
                   </div>
-                  {manager && (
-                    <div className="cr-editor-actions">
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() => setLines((current) => [...current, blankLine(true)])}
-                      >
-                        <Plus size={16} /> Add custom item
-                      </button>
-                    </div>
-                  )}
-                  <details
-                    className="counter-options"
-                    onInvalidCapture={(event) => {
-                      event.currentTarget.open = true;
-                    }}
-                  >
-                    <summary>Customer details (optional)</summary>
-                    <div className="billing-field-grid">
-                      <label>
-                        Customer name
-                        <input
-                          minLength={2}
-                          maxLength={200}
-                          value={customer.name}
-                          onChange={(e) => setCustomer({ ...customer, name: e.target.value })}
-                          placeholder="Walk-in customer"
-                        />
-                      </label>
-                      <label>
-                        Phone (optional)
-                        <input
-                          type="tel"
-                          inputMode="tel"
-                          maxLength={30}
-                          value={customer.phone}
-                          onChange={(e) => setCustomer({ ...customer, phone: e.target.value })}
-                          placeholder="10-digit mobile (optional)"
-                        />
-                      </label>
-                    </div>
+                )}
+                <div className="billing-lines">
+                  {lines.map((line, index) => (
+                    <BillLine
+                      key={line.key}
+                      line={line}
+                      index={index}
+                      onChange={(value) => update(line.key, value)}
+                      onRemove={() =>
+                        setLines((current) => current.filter((item) => item.key !== line.key))
+                      }
+                    />
+                  ))}
+                </div>
+                {manager && (
+                  <div className="cr-editor-actions">
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => setLines((current) => [...current, blankLine(true)])}
+                    >
+                      <Plus size={16} /> Add custom item
+                    </button>
+                  </div>
+                )}
+                <details
+                  className="counter-options"
+                  onInvalidCapture={(event) => {
+                    event.currentTarget.open = true;
+                  }}
+                >
+                  <summary>Customer details (optional)</summary>
+                  <div className="billing-field-grid">
                     <label>
-                      Customer email (optional)
+                      Customer name
                       <input
-                        type="email"
-                        maxLength={320}
-                        value={customer.email}
-                        onChange={(e) => setCustomer({ ...customer, email: e.target.value })}
+                        minLength={2}
+                        maxLength={200}
+                        value={customer.name}
+                        onChange={(e) => setCustomer({ ...customer, name: e.target.value })}
+                        placeholder="Walk-in customer"
                       />
                     </label>
                     <label>
-                      Customer address (optional)
-                      <textarea
-                        maxLength={500}
-                        value={customer.address}
-                        onChange={(e) => setCustomer({ ...customer, address: e.target.value })}
-                        placeholder="Delivery or billing address"
+                      Phone (optional)
+                      <input
+                        type="tel"
+                        inputMode="tel"
+                        maxLength={30}
+                        value={customer.phone}
+                        onChange={(e) => setCustomer({ ...customer, phone: e.target.value })}
+                        placeholder="10-digit mobile (optional)"
                       />
                     </label>
-                  </details>
-                  <details
-                    className="counter-options"
-                    onInvalidCapture={(event) => {
-                      event.currentTarget.open = true;
-                    }}
-                  >
-                    <summary>Bill options</summary>
-                    <div className="billing-field-grid">
+                  </div>
+                  <label>
+                    Customer email (optional)
+                    <input
+                      type="email"
+                      maxLength={320}
+                      value={customer.email}
+                      onChange={(e) => setCustomer({ ...customer, email: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    Customer address (optional)
+                    <textarea
+                      maxLength={500}
+                      value={customer.address}
+                      onChange={(e) => setCustomer({ ...customer, address: e.target.value })}
+                      placeholder="Delivery or billing address"
+                    />
+                  </label>
+                </details>
+                <details
+                  className="counter-options"
+                  onInvalidCapture={(event) => {
+                    event.currentTarget.open = true;
+                  }}
+                >
+                  <summary>Bill options</summary>
+                  <div className="billing-field-grid">
+                    <label>
+                      Bill shipping (₹)
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={shipping}
+                        onChange={(e) => setShipping(e.target.value)}
+                      />
+                    </label>
+                    {manager && (
                       <label>
-                        Bill shipping (₹)
+                        Bill discount (₹)
                         <input
                           type="number"
                           min="0"
                           step="0.01"
-                          value={shipping}
-                          onChange={(e) => setShipping(e.target.value)}
+                          value={discount}
+                          onChange={(e) => setDiscount(e.target.value)}
                         />
                       </label>
-                      {manager && (
-                        <label>
-                          Bill discount (₹)
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            value={discount}
-                            onChange={(e) => setDiscount(e.target.value)}
-                          />
-                        </label>
-                      )}
-                    </div>
-                    <label>
-                      Bill note
-                      <textarea
-                        maxLength={500}
-                        value={note}
-                        onChange={(e) => setNote(e.target.value)}
-                      />
-                    </label>
-                  </details>
-                </section>
-                <aside className="summary-card billing-summary">
-                  <h2>Payment</h2>
-                  <label>
-                    Payment received by
-                    <select value={payment} onChange={(e) => setPayment(e.target.value)}>
-                      {payments.map(([value, label]) => (
-                        <option key={value} value={value}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="totals">
-                    {(totals.discountPaise > 0 || totals.shippingPaise > 0 || totals.tax > 0) && (
-                      <p>
-                        <span>Subtotal</span>
-                        <b>{money(totals.subtotal)}</b>
-                      </p>
                     )}
-                    {totals.discountPaise > 0 && (
-                      <p>
-                        <span>Discount</span>
-                        <b>−{money(totals.discountPaise)}</b>
-                      </p>
-                    )}
-                    {totals.shippingPaise > 0 && (
-                      <p>
-                        <span>Shipping</span>
-                        <b>{money(totals.shippingPaise)}</b>
-                      </p>
-                    )}
-                    {taxBps ? (
-                      <p>
-                        <span>Tax ({taxBps / 100}%)</span>
-                        <b>{money(totals.tax)}</b>
-                      </p>
-                    ) : null}
-                    <p className="total">
-                      <strong>Total</strong>
-                      <strong>{money(totals.total)}</strong>
-                    </p>
                   </div>
-                  {active.data?.settings === null && (
-                    <p className="form-error" role="alert">
-                      Billing settings must be activated before issuing a bill.
+                  <label>
+                    Bill note
+                    <textarea
+                      maxLength={500}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                    />
+                  </label>
+                </details>
+              </section>
+              <aside className="counter-payment" aria-label="Payment summary">
+                <h2>Payment</h2>
+                <label>
+                  Payment received by
+                  <select value={payment} onChange={(e) => setPayment(e.target.value)}>
+                    {payments.map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="totals">
+                  {(totals.discountPaise > 0 || totals.shippingPaise > 0 || totals.tax > 0) && (
+                    <p>
+                      <span>Subtotal</span>
+                      <b>{money(totals.subtotal)}</b>
                     </p>
                   )}
-                  {error && (
-                    <p className="form-error" role="alert">
-                      {error}
+                  {totals.discountPaise > 0 && (
+                    <p>
+                      <span>Discount</span>
+                      <b>−{money(totals.discountPaise)}</b>
                     </p>
                   )}
-                  <button
-                    className="btn btn-primary full"
-                    disabled={
-                      busy || pending > 0 || !lines.length || active.data?.settings === null
-                    }
-                  >
-                    <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
-                  </button>
-                  <button
-                    className="btn btn-small counter-clear"
-                    type="button"
-                    onClick={reset}
-                    disabled={busy || pending > 0}
-                  >
-                    Clear bill
-                  </button>
-                </aside>
-              </div>
+                  {totals.shippingPaise > 0 && (
+                    <p>
+                      <span>Shipping</span>
+                      <b>{money(totals.shippingPaise)}</b>
+                    </p>
+                  )}
+                  {taxBps ? (
+                    <p>
+                      <span>Tax ({taxBps / 100}%)</span>
+                      <b>{money(totals.tax)}</b>
+                    </p>
+                  ) : null}
+                  <p className="total">
+                    <strong>Total</strong>
+                    <strong>{money(totals.total)}</strong>
+                  </p>
+                </div>
+                {active.data?.settings === null && (
+                  <p className="form-error" role="alert">
+                    Billing settings must be activated before issuing a bill.
+                  </p>
+                )}
+                {error && (
+                  <p className="form-error" role="alert">
+                    {error}
+                  </p>
+                )}
+                <button
+                  className="btn btn-primary full"
+                  disabled={busy || pending > 0 || !lines.length || active.data?.settings === null}
+                >
+                  <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
+                </button>
+                <button
+                  className="btn counter-clear"
+                  type="button"
+                  onClick={reset}
+                  disabled={busy || pending > 0}
+                >
+                  Clear bill
+                </button>
+              </aside>
             </form>
-          </>
+          </div>
         )}
         {view === 'history' && (
           <>
@@ -683,7 +695,9 @@ function FindBillingProduct({
   return (
     <details ref={details} className="counter-find">
       <summary>
-        <Search size={16} /> Find product
+        <Search size={16} aria-hidden="true" />
+        Find product
+        <ChevronDown size={14} aria-hidden="true" />
       </summary>
       <form
         onSubmit={(event) => {
@@ -743,19 +757,17 @@ function BillLine({
 }) {
   return (
     <div className="billing-line">
-      <div className="billing-line-heading">
-        <b>{line.custom ? 'Custom item' : line.product?.name}</b>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label={`Remove bill item ${index + 1}`}
-          onClick={onRemove}
-        >
-          <Trash2 size={16} />
-        </button>
+      <div className="counter-line-name">
+        <strong>{line.custom ? 'Custom item' : line.product?.name}</strong>
+        {!line.custom && (
+          <small>
+            {line.product?.sku} · {money(line.product?.pricePaise ?? 0)} each
+            {line.serialCodes.length ? ` · ${line.serialCodes.length} scanned` : ''}
+          </small>
+        )}
       </div>
-      {line.custom ? (
-        <div className="billing-field-grid">
+      {line.custom && (
+        <div className="billing-field-grid counter-line-custom">
           <label>
             Item name
             <input
@@ -780,47 +792,49 @@ function BillLine({
             />
           </label>
         </div>
-      ) : (
-        <small className="muted">
-          {line.product?.sku} · {money(line.product?.pricePaise ?? 0)} each
-          {line.serialCodes.length ? ` · ${line.serialCodes.length} scanned` : ''}
-        </small>
       )}
-      <div className="billing-field-grid">
+      <label className="counter-line-quantity">
+        Quantity
+        <input
+          aria-label={`Item quantity ${index + 1}`}
+          type="number"
+          min={Math.max(1, line.serialCodes.length)}
+          max={line.product ? Math.min(100, line.product.available) : 100}
+          step="1"
+          required
+          value={Number.isFinite(line.quantity) ? line.quantity : ''}
+          onChange={(e) => onChange({ quantity: e.target.valueAsNumber })}
+        />
+      </label>
+      <strong className="counter-line-total">{money(lineTotal(line))}</strong>
+      <button
+        type="button"
+        className="icon-btn counter-line-remove"
+        aria-label={`Remove bill item ${index + 1}`}
+        onClick={onRemove}
+      >
+        <Trash2 size={16} />
+      </button>
+      <details
+        className="counter-hsn"
+        onInvalidCapture={(event) => {
+          event.currentTarget.open = true;
+        }}
+      >
+        <summary>{line.hsn ? `HSN: ${line.hsn}` : 'Add HSN code'}</summary>
         <label>
-          Quantity
+          HSN code (optional)
           <input
-            aria-label={`Item quantity ${index + 1}`}
-            type="number"
-            min={Math.max(1, line.serialCodes.length)}
-            max={line.product ? Math.min(100, line.product.available) : 100}
-            step="1"
-            required
-            value={Number.isFinite(line.quantity) ? line.quantity : ''}
-            onChange={(e) => onChange({ quantity: e.target.valueAsNumber })}
+            aria-label={`Item HSN ${index + 1}`}
+            inputMode="numeric"
+            pattern="[0-9]{4,8}"
+            maxLength={8}
+            value={line.hsn}
+            onChange={(e) => onChange({ hsn: e.target.value.replace(/\D/g, '') })}
+            placeholder="e.g. 9503"
           />
         </label>
-        <details
-          className="counter-hsn"
-          onInvalidCapture={(event) => {
-            event.currentTarget.open = true;
-          }}
-        >
-          <summary>{line.hsn ? `HSN: ${line.hsn}` : 'Add HSN code'}</summary>
-          <label>
-            HSN code (optional)
-            <input
-              aria-label={`Item HSN ${index + 1}`}
-              inputMode="numeric"
-              pattern="[0-9]{4,8}"
-              maxLength={8}
-              value={line.hsn}
-              onChange={(e) => onChange({ hsn: e.target.value.replace(/\D/g, '') })}
-              placeholder="e.g. 9503"
-            />
-          </label>
-        </details>
-      </div>
+      </details>
     </div>
   );
 }

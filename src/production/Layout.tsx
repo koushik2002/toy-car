@@ -160,6 +160,32 @@ export function Layout({ children }: { children: ReactNode }) {
     };
   }, [query, browsable]);
 
+  if (team && location.pathname === '/admin/billing') {
+    return (
+      <>
+        <a className="skip-link" href="#main-content">
+          Skip to content
+        </a>
+        <header className="counter-header">
+          <div className="container">
+            <Logo />
+            <nav aria-label="Billing shortcuts">
+              <Link to="/shop">
+                Customer view <ArrowUpRight size={15} />
+              </Link>
+              <Link to="/account">
+                <UserRound size={17} /> Account
+              </Link>
+            </nav>
+          </div>
+        </header>
+        <main id="main-content" tabIndex={-1}>
+          {children}
+        </main>
+      </>
+    );
+  }
+
   const brands = overview?.brands ?? [];
   const freeAbove = cart.freeShippingAbovePaise;
 
@@ -201,13 +227,7 @@ export function Layout({ children }: { children: ReactNode }) {
             : 'PAN-INDIA DELIVERY 🇮🇳'}
         </span>
       </div>
-      <header
-        className={
-          ['/', '/admin/billing'].includes(location.pathname)
-            ? 'site-header compact-header'
-            : 'site-header'
-        }
-      >
+      <header className={location.pathname === '/' ? 'site-header compact-header' : 'site-header'}>
         <div className="container header-main">
           <Logo />
           <div className="header-search">

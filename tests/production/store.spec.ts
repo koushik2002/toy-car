@@ -556,8 +556,17 @@ test.describe('seller billing desk', () => {
     await page.goto('/admin');
     await expect(page).toHaveURL(/\/admin\/billing$/);
     await expect(page.getByRole('heading', { name: 'Billing desk', exact: true })).toBeVisible();
-    const nav = page.getByRole('navigation', { name: 'Control room navigation' });
-    await expect(nav.getByRole('link')).toHaveCount(1);
+    const nav = page.getByRole('navigation', { name: 'Billing shortcuts' });
+    await expect(nav.getByRole('link', { name: 'Customer view' })).toHaveAttribute('href', '/shop');
+    await expect(nav.getByRole('link', { name: 'Account' })).toHaveAttribute('href', '/account');
+    await expect(
+      page.getByRole('status').getByText('Press Enter to add a typed barcode.'),
+    ).toBeVisible();
+    await expect(page.getByText('Cart is empty')).toBeVisible();
+    if (testInfo.project.name === 'desktop') {
+      await expect(page.getByLabel('Scan barcode')).toBeInViewport();
+      await expect(page.getByRole('button', { name: 'Generate bill' })).toBeInViewport();
+    }
     await expect(page.getByLabel(/discount/i)).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Add custom item/ })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Billing settings' })).toHaveCount(0);
@@ -637,6 +646,14 @@ test.describe('seller billing desk', () => {
       await picker.press('Enter');
     }
     await expect(page.getByText(/₹1,299 each/)).toBeVisible();
+    await expect(page.getByRole('complementary', { name: 'Payment summary' })).toContainText(
+      scannedSerials.length ? '₹2,598' : '₹1,299',
+    );
+    await expectNoHorizontalScroll(page);
+    await page.screenshot({
+      path: `artifacts/final-qa/seller-cart-${testInfo.project.name}.png`,
+      fullPage: true,
+    });
     await page.getByLabel('Payment received by').selectOption('upi');
     await page.getByRole('button', { name: /Generate bill/ }).click();
     await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);

@@ -84,10 +84,11 @@ export function AdminLayout() {
   const current = sections.find(([path]) => path === section);
   if (current && !current[3].includes(teamRole)) return <Navigate replace to={homeFor[teamRole]} />;
   const visible = sections.filter(([, , , roles]) => roles.includes(teamRole));
+  const sellerCounter = teamRole === 'seller' && location.pathname === '/admin/billing';
 
   return (
-    <div className="container admin-layout">
-      <aside className="admin-sidebar">
+    <div className={`container admin-layout${sellerCounter ? ' seller-counter-layout' : ''}`}>
+      <aside className="admin-sidebar" hidden={sellerCounter}>
         <div className="admin-sidebar-title">
           <CircleDot size={23} />
           <div>
