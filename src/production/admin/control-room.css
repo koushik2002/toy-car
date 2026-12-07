@@ -445,6 +445,117 @@
 .cr-needs ul li {
   list-style: disc;
 }
+.event-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.event-steps button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+.event-steps button:hover,
+.event-steps button[aria-pressed='true'] {
+  border-color: var(--yellow);
+}
+.event-steps svg {
+  flex: none;
+  color: var(--yellow);
+}
+.event-steps span {
+  display: grid;
+  gap: 2px;
+}
+.event-steps small {
+  color: var(--muted);
+}
+.event-workspace .panel p {
+  font-size: 14px;
+  margin-bottom: 12px;
+}
+.event-entry-fields {
+  min-width: 0;
+  padding: 0;
+  margin: 0 0 15px;
+  border: 0;
+}
+.event-manual {
+  margin: -10px 0 20px 12px;
+}
+.event-money > summary,
+.event-manual > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding-block: 8px;
+}
+.event-scan {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  padding: 14px;
+  margin-bottom: 16px;
+  background: #171e29;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.event-scan label {
+  margin: 0;
+  color: var(--text);
+  font-weight: 700;
+  font-size: 14px;
+}
+.event-scan input,
+.event-scan > button {
+  min-height: 44px;
+  min-width: 0;
+}
+.event-scan > button {
+  padding-inline: 10px;
+}
+.event-scan > p[role='status'] {
+  grid-column: 1 / -1;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.event-scan > p.form-error {
+  color: #ff9ba2;
+}
+.event-stock-group,
+.event-return-item {
+  border-top: 1px solid var(--line);
+  padding-block: 10px;
+  min-width: 0;
+}
+.event-stock-group ul {
+  padding: 0;
+  margin: 0;
+}
+.event-stock-group li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .event-workspace .billing-field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .event-scan > button svg {
+    display: none;
+  }
+}
 .counter-header {
   background: var(--surface);
   border-bottom: 1px solid var(--line);

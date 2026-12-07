@@ -160,7 +160,9 @@ export function Layout({ children }: { children: ReactNode }) {
     };
   }, [query, browsable]);
 
-  if (team && location.pathname === '/admin/billing') {
+  const billingDesk = location.pathname === '/admin/billing';
+  const eventsDesk = /^\/admin\/events(?:\/|$)/.test(location.pathname);
+  if (team && (billingDesk || eventsDesk)) {
     return (
       <>
         <a className="skip-link" href="#main-content">
@@ -169,7 +171,7 @@ export function Layout({ children }: { children: ReactNode }) {
         <header className="counter-header">
           <div className="container">
             <Logo />
-            <nav aria-label="Billing shortcuts">
+            <nav aria-label={billingDesk ? 'Billing shortcuts' : 'Event shortcuts'}>
               <Link to="/shop">
                 Customer view <ArrowUpRight size={15} />
               </Link>

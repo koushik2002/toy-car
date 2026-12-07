@@ -1,5 +1,6 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ArrowDownToLine, Barcode, PackageCheck, ShoppingBasket, X } from 'lucide-react';
 import { apiBase, money, mutate, request, send } from '../api';
 import { ErrorPanel, PageLoading } from '../ui';
 import { useResource } from '../useResource';
@@ -44,19 +45,60 @@ type Product = {
   pricePaise: number;
   scannedSerialCode?: string;
   scannedUnitState?: string;
+  scannedEventId?: string | null;
 };
 const value = (form: FormData, field: string) => String(form.get(field) ?? '').trim();
+
+async function findUnit(code: string) {
+  const result = await request<{ items: Product[] }>(
+    `/billing/products?q=${encodeURIComponent(code)}`,
+  );
+  const product = result.items.find((item) => item.scannedSerialCode?.toUpperCase() === code);
+  if (!product?.scannedSerialCode)
+    throw new Error(`No car matches ${code}. Check its label and try again.`);
+  return { ...product, serial: product.scannedSerialCode };
+}
+
+function useEventScanner(handle: (code: string) => Promise<void>) {
+  const input = useRef<HTMLInputElement>(null);
+  const queue = useRef(Promise.resolve());
+  const [pending, setPending] = useState(0);
+  const [error, setError] = useState('');
+
+  function scan() {
+    const field = input.current;
+    const code = field?.value.trim().toUpperCase();
+    if (!field || !code || field.matches(':disabled')) return;
+    field.value = '';
+    field.focus();
+    setPending((count) => count + 1);
+    queue.current = queue.current.then(async () => {
+      setError('');
+      try {
+        await handle(code);
+      } catch (reason) {
+        setError((reason as Error).message);
+      } finally {
+        setPending((count) => count - 1);
+      }
+    });
+  }
+
+  return { input, pending, error, scan };
+}
 
 function EntryForm({
   title,
   button,
   children,
   save,
+  disabled = false,
 }: {
   title: string;
   button: string;
   children: ReactNode;
   save: (fields: FormData, key: string) => Promise<unknown>;
+  disabled?: boolean;
 }) {
   const inFlight = useRef(false);
   const submission = useRef<{ fingerprint: string; key: string } | null>(null);
@@ -65,7 +107,7 @@ function EntryForm({
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (inFlight.current) return;
+    if (inFlight.current || disabled) return;
     const form = e.currentTarget;
     const fields = new FormData(form);
     const fingerprint = JSON.stringify([...fields]);
@@ -88,13 +130,15 @@ function EntryForm({
   return (
     <form className="panel billing-form" onSubmit={(e) => void submit(e)}>
       <h2>{title}</h2>
-      {children}
+      <fieldset className="event-entry-fields" disabled={busy}>
+        {children}
+      </fieldset>
       {error && (
         <p role="alert" className="form-error">
           {error}
         </p>
       )}
-      <button className="btn btn-primary" disabled={busy}>
+      <button className="btn btn-primary" disabled={busy || disabled}>
         {busy ? 'Saving…' : button}
       </button>
     </form>
@@ -119,6 +163,123 @@ function Payment() {
         <option value="upi">UPI</option>
       </select>
     </label>
+  );
+}
+
+function EventScanInput({
+  scanner,
+  label,
+}: {
+  scanner: ReturnType<typeof useEventScanner>;
+  label: string;
+}) {
+  return (
+    <div className="event-scan">
+      <label>
+        {label}
+        <input
+          ref={scanner.input}
+          maxLength={80}
+          placeholder="Scan or type the serial"
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              scanner.scan();
+            }
+          }}
+        />
+      </label>
+      <button className="btn" type="button" onClick={scanner.scan}>
+        <Barcode size={17} aria-hidden="true" /> Add barcode
+      </button>
+      <p className={scanner.error ? 'form-error' : 'muted'} role="status">
+        {scanner.error ||
+          (scanner.pending ? `Checking ${scanner.pending}…` : 'Press Enter after typing a serial.')}
+      </p>
+    </div>
+  );
+}
+
+type ScannedUnit = Awaited<ReturnType<typeof findUnit>>;
+
+function EventStockBatch({
+  save,
+}: {
+  save: (fields: Record<string, unknown>, key: string) => Promise<void>;
+}) {
+  const selected = useRef(new Map<string, ScannedUnit>());
+  const [units, setUnits] = useState<ScannedUnit[]>([]);
+  const scanner = useEventScanner(async (code) => {
+    if (selected.current.has(code)) throw new Error(`${code} is already on this packing list.`);
+    const unit = await findUnit(code);
+    if (unit.scannedUnitState !== 'available')
+      throw new Error(
+        `${unit.name} (${code}) is ${unit.scannedUnitState || 'unavailable'} and cannot be taken.`,
+      );
+    selected.current.set(code, unit);
+    setUnits([...selected.current.values()]);
+  });
+  const groups = new Map<string, { name: string; serialCodes: string[] }>();
+  for (const unit of units) {
+    const group = groups.get(unit.id) || { name: unit.name, serialCodes: [] };
+    group.serialCodes.push(unit.serial);
+    groups.set(unit.id, group);
+  }
+  const items = [...groups].map(([productId, group]) => ({
+    productId,
+    quantity: group.serialCodes.length,
+    serialCodes: group.serialCodes,
+  }));
+
+  return (
+    <EntryForm
+      title="Take stock"
+      button="Confirm stock"
+      disabled={!units.length || scanner.pending > 0}
+      save={(fields, key) =>
+        save({ kind: 'stock-batch', items: JSON.parse(value(fields, 'batch')) as unknown }, key)
+      }
+    >
+      <p>
+        Scan each car as you pack it. Check the list, then confirm to set those cars aside for this
+        event.
+      </p>
+      <EventScanInput scanner={scanner} label="Scan a car to take" />
+      <h3>
+        {units.length
+          ? `${units.length} ${units.length === 1 ? 'car' : 'cars'} to take`
+          : 'No cars scanned yet'}
+      </h3>
+      {[...groups].map(([id, group]) => (
+        <div className="event-stock-group" key={id}>
+          <strong>
+            {group.name} · {group.serialCodes.length}
+          </strong>
+          <ul>
+            {group.serialCodes.map((serial) => (
+              <li key={serial}>
+                <span>{serial}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={`Remove ${serial}`}
+                  onClick={() => {
+                    selected.current.delete(serial.toUpperCase());
+                    setUnits([...selected.current.values()]);
+                  }}
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      <input type="hidden" name="batch" value={JSON.stringify(items)} />
+    </EntryForm>
   );
 }
 
@@ -228,86 +389,42 @@ function EventSaleItems({
   products: EventDetail['stock'];
   eventId: string;
 }) {
-  const scanner = useRef<HTMLInputElement>(null);
   const [feedback, setFeedback] = useState('');
   const [serials, setSerials] = useState<Record<string, string[]>>({});
-
-  async function addScannedModel() {
-    const input = scanner.current;
-    const code = input?.value.trim().toUpperCase();
-    if (!input || !code) return;
+  const scanned = useRef(new Map<string, string>());
+  const scanner = useEventScanner(async (code) => {
+    setFeedback('');
+    if (scanned.current.has(code)) throw new Error('This car is already on the bill.');
     let model = products.find((product) => product.sku.toUpperCase() === code);
     let serialCode = '';
     if (!model) {
-      try {
-        const result = await request<{
-          items: {
-            id: string;
-            scannedSerialCode?: string;
-            scannedUnitState?: string;
-            scannedEventId?: string | null;
-          }[];
-        }>(`/billing/products?q=${encodeURIComponent(code)}`);
-        const unit = result.items.find((item) => item.scannedSerialCode?.toUpperCase() === code);
-        if (!unit) {
-          setFeedback('No unique unit or event product matches this barcode.');
-          return;
-        }
-        if (unit.scannedUnitState !== 'reserved' || unit.scannedEventId !== eventId) {
-          setFeedback('This physical unit is not reserved for this event.');
-          return;
-        }
-        model = products.find((product) => product.product_id === unit.id);
-        serialCode = unit.scannedSerialCode || '';
-        if (serialCode && Object.values(serials).some((codes) => codes.includes(serialCode))) {
-          setFeedback('This physical unit is already on the bill.');
-          return;
-        }
-      } catch (reason) {
-        setFeedback((reason as Error).message);
-        return;
-      }
+      const unit = await findUnit(code);
+      if (unit.scannedUnitState !== 'reserved' || unit.scannedEventId !== eventId)
+        throw new Error(`${unit.name} is not in this event’s available stock.`);
+      model = products.find((product) => product.product_id === unit.id);
+      serialCode = unit.serial;
     }
-    const quantity = model && input.form?.elements.namedItem(model.product_id);
-    if (!model || !(quantity instanceof HTMLInputElement)) {
-      setFeedback(
-        'This SKU has no stock available at this event. Check the code or reserve stock first.',
-      );
-      return;
-    }
-    if (Number(quantity.value) >= Number(quantity.max)) {
-      setFeedback(`All available ${model.name} units are already on this bill.`);
-      return;
-    }
+    if (!model) throw new Error('This car is not in the event’s available stock.');
+    const productId = model.product_id;
+    const quantity = scanner.input.current?.form?.elements.namedItem(productId);
+    if (!(quantity instanceof HTMLInputElement)) return;
+    if (Number(quantity.value) >= Number(quantity.max))
+      throw new Error(`All available ${model.name} cars are already on this bill.`);
     quantity.stepUp();
-    if (serialCode)
+    if (serialCode) {
+      scanned.current.set(code, serialCode);
       setSerials((current) => ({
         ...current,
-        [model!.product_id]: [...(current[model!.product_id] || []), serialCode],
+        [productId]: [...(current[productId] || []), serialCode],
       }));
-    input.value = '';
-    input.focus();
+    }
     setFeedback(`${model.name} · ${quantity.value} on this bill`);
-  }
+  });
 
   return (
     <>
-      <label>
-        Scan or type event SKU
-        <input
-          ref={scanner}
-          maxLength={80}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              event.preventDefault();
-              void addScannedModel();
-            }
-          }}
-        />
-      </label>
-      <button type="button" className="btn btn-ghost" onClick={() => void addScannedModel()}>
-        Add scanned item
-      </button>
+      <EventScanInput scanner={scanner} label="Scan a car to sell" />
+      <input type="hidden" name="pendingScans" value={scanner.pending} />
       {feedback && <p role="status">{feedback}</p>}
       <div className="billing-field-grid">
         {products.map((row) => (
@@ -335,11 +452,83 @@ function EventSaleItems({
   );
 }
 
+function EventReturns({ stock, eventId }: { stock: EventDetail['stock']; eventId: string }) {
+  const chosen = useRef(new Map<string, ScannedUnit>());
+  const [counts, setCounts] = useState<Record<string, string>>({});
+  const [returns, setReturns] = useState<ScannedUnit[]>([]);
+  const scanner = useEventScanner(async (code) => {
+    if (chosen.current.has(code)) throw new Error('This car has already been counted.');
+    const unit = await findUnit(code);
+    if (unit.scannedUnitState !== 'reserved' || unit.scannedEventId !== eventId)
+      throw new Error(`${unit.name} is not an unsold car from this event.`);
+    chosen.current.set(code, unit);
+    setReturns([...chosen.current.values()]);
+  });
+  const serials: Record<string, string[]> = {};
+  for (const unit of returns) (serials[unit.id] ??= []).push(unit.serial);
+
+  return (
+    <>
+      <p>Scan the unsold cars that came back, or enter the count by model.</p>
+      {stock.some((row) => row.taken > row.sold) && (
+        <EventScanInput scanner={scanner} label="Scan a car to return" />
+      )}
+      <input type="hidden" name="pendingScans" value={scanner.pending} />
+      <input type="hidden" name="returnedSerials" value={JSON.stringify(serials)} />
+      <div className="billing-field-grid">
+        {stock.map((row) => {
+          const expected = row.taken - row.sold;
+          const scanned = serials[row.product_id]?.length ?? 0;
+          const count = scanned || (counts[row.product_id] ?? (expected ? '' : '0'));
+          return (
+            <div key={row.product_id} className="event-return-item">
+              <label>
+                Counted returns · {row.name} ({row.sku})
+                <input
+                  name={row.product_id}
+                  type="number"
+                  min="0"
+                  step="1"
+                  max={expected}
+                  required
+                  readOnly={scanned > 0}
+                  value={count}
+                  onChange={(event) =>
+                    setCounts({ ...counts, [row.product_id]: event.target.value })
+                  }
+                />
+              </label>
+              <p>
+                Expected {expected} · Scanned {scanned} · Left to count{' '}
+                {Math.max(0, expected - Number(count))}
+              </p>
+              {scanned > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={() => {
+                    for (const serial of serials[row.product_id])
+                      chosen.current.delete(serial.toUpperCase());
+                    setReturns([...chosen.current.values()]);
+                  }}
+                >
+                  Clear scans for {row.name}
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
 export function EventsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { csrfToken, superAdmin } = useRole();
   const [editing, setEditing] = useState(false);
+  const [task, setTask] = useState<'take' | 'sell' | 'return'>('take');
   const list = useResource<{ items: EventRecord[] }>(id ? null : '/admin/events');
   const detail = useResource<EventDetail>(id ? `/admin/events/${id}` : null);
   const resource = id ? detail : list;
@@ -419,7 +608,60 @@ export function EventsPage() {
           </button>
         )}
       </PageHeading>
-      <div className="billing-page">
+      <div className="billing-page event-workspace" key={event.id}>
+        {!event.closed_at && (
+          <div className="event-steps" role="group" aria-label="Event tasks">
+            <button
+              type="button"
+              aria-label="Take stock"
+              aria-pressed={task === 'take'}
+              aria-controls="event-take"
+              onClick={() => setTask('take')}
+            >
+              <PackageCheck size={21} aria-hidden="true" />
+              <span>
+                <strong>Take stock</strong>
+                <small>Scan cars as you pack them</small>
+              </span>
+            </button>
+            <button
+              type="button"
+              aria-label="Make a sale"
+              aria-pressed={task === 'sell'}
+              aria-controls="event-sell"
+              onClick={() => setTask('sell')}
+            >
+              <ShoppingBasket size={21} aria-hidden="true" />
+              <span>
+                <strong>Make a sale</strong>
+                <small>Scan cars and issue a bill</small>
+              </span>
+            </button>
+            <button
+              type="button"
+              aria-label="Return unsold cars"
+              aria-pressed={task === 'return'}
+              aria-controls="event-return"
+              onClick={() => setTask('return')}
+            >
+              <ArrowDownToLine size={21} aria-hidden="true" />
+              <span>
+                <strong>Return unsold cars</strong>
+                <small>Count what came back and close</small>
+              </span>
+            </button>
+          </div>
+        )}
+        {!event.closed_at && (
+          <details className="event-manual">
+            <summary>Using a barcode scanner</summary>
+            <p>
+              Plug in the USB cable or pair the scanner in your laptop’s Bluetooth settings. Set it
+              to keyboard mode with Enter after each scan. Click the scan box, then aim at the car’s
+              Tiny Kars label.
+            </p>
+          </details>
+        )}
         {editing && (
           <EntryForm
             title="Edit event settings"
@@ -469,8 +711,8 @@ export function EventsPage() {
             </p>
           </EntryForm>
         )}
-        <section className="panel billing-form">
-          <h2>Event reconciliation</h2>
+        <details className="panel billing-form event-money" open={!!event.closed_at || undefined}>
+          <summary>Cash and UPI summary</summary>
           <p>
             {event.event_date.slice(0, 10)} · {event.closed_at ? 'Closed' : 'Open'}
           </p>
@@ -499,7 +741,7 @@ export function EventsPage() {
               {event.closing.note && ` · ${event.closing.note}`}
             </p>
           )}
-        </section>
+        </details>
         <section className="panel billing-form">
           <h2>Event stock</h2>
           {stock.length ? (
@@ -517,88 +759,103 @@ export function EventsPage() {
         </section>
         {!event.closed_at && (
           <>
-            <EntryForm
-              title="Take stock"
-              button="Reserve event stock"
-              save={(fields, key) =>
-                addEntry(
-                  {
-                    kind: 'stock',
-                    productId: value(fields, 'productId'),
-                    quantity: Number(fields.get('quantity')),
-                    serialCodes: JSON.parse(value(fields, 'serialCodes') || '[]') as string[],
-                  },
-                  key,
-                )
-              }
-            >
-              <StockPicker />
-            </EntryForm>
-            {available.length > 0 && (
+            <section id="event-take" hidden={task !== 'take'}>
+              <EventStockBatch save={addEntry} />
+              <details className="event-manual">
+                <summary>Enter stock quantity manually</summary>
+                <EntryForm
+                  title="Add stock by model"
+                  button="Reserve event stock"
+                  save={(fields, key) =>
+                    addEntry(
+                      {
+                        kind: 'stock',
+                        productId: value(fields, 'productId'),
+                        quantity: Number(fields.get('quantity')),
+                        serialCodes: JSON.parse(value(fields, 'serialCodes') || '[]') as string[],
+                      },
+                      key,
+                    )
+                  }
+                >
+                  <StockPicker />
+                </EntryForm>
+              </details>
+            </section>
+            <section id="event-sell" hidden={task !== 'sell'}>
+              {available.length > 0 ? (
+                <EntryForm
+                  title="Make a sale"
+                  button="Issue event invoice"
+                  save={async (fields, key) => {
+                    if (Number(fields.get('pendingScans')))
+                      throw new Error('Wait for the scanner to finish.');
+                    const items = available
+                      .map((row) => ({
+                        productId: row.product_id,
+                        quantity: Number(fields.get(row.product_id)),
+                        serialCodes: JSON.parse(
+                          value(fields, `serialCodes:${row.product_id}`) || '[]',
+                        ) as string[],
+                      }))
+                      .filter((row) => row.quantity > 0);
+                    if (!items.length)
+                      throw new Error('Enter the quantity of at least one product.');
+                    await mutate(
+                      '/billing/invoices',
+                      {
+                        channel: 'offline',
+                        eventId: id,
+                        customerName: value(fields, 'customer') || 'Walk-in customer',
+                        paymentMethod: value(fields, 'method'),
+                        items,
+                        idempotencyKey: key,
+                      },
+                      csrfToken,
+                    );
+                    detail.reload();
+                  }}
+                >
+                  <p>Scan the cars the customer is buying, or enter quantities by model.</p>
+                  <EventSaleItems key={id} products={available} eventId={id} />
+                  <label>
+                    Customer name (optional)
+                    <input name="customer" minLength={2} maxLength={200} />
+                  </label>
+                  <Payment />
+                </EntryForm>
+              ) : (
+                <div className="panel">
+                  <h2>Make a sale</h2>
+                  <p>Add cars to this event before making a sale.</p>
+                </div>
+              )}
+            </section>
+            <details className="event-manual">
+              <summary>Record an expense</summary>
               <EntryForm
-                title="Record a customer sale"
-                button="Issue event invoice"
-                save={async (fields, key) => {
-                  const items = available
-                    .map((row) => ({
-                      productId: row.product_id,
-                      quantity: Number(fields.get(row.product_id)),
-                      serialCodes: JSON.parse(
-                        value(fields, `serialCodes:${row.product_id}`) || '[]',
-                      ) as string[],
-                    }))
-                    .filter((row) => row.quantity > 0);
-                  if (!items.length) throw new Error('Enter the quantity of at least one product.');
-                  await mutate(
-                    '/billing/invoices',
+                title="Add an expense"
+                button="Save expense"
+                save={(fields, key) =>
+                  addEntry(
                     {
-                      channel: 'offline',
-                      eventId: id,
-                      customerName: value(fields, 'customer') || 'Walk-in customer',
-                      paymentMethod: value(fields, 'method'),
-                      items,
-                      idempotencyKey: key,
+                      kind: 'expense',
+                      description: value(fields, 'description'),
+                      amountPaise: rupeesToPaise(fields.get('expense')),
+                      method: value(fields, 'method'),
                     },
-                    csrfToken,
-                  );
-                  detail.reload();
-                }}
+                    key,
+                  )
+                }
               >
                 <label>
-                  Customer name (optional)
-                  <input name="customer" minLength={2} maxLength={200} />
+                  Description
+                  <input name="description" required minLength={2} maxLength={200} />
                 </label>
+                <Amount name="expense" label="Expense (₹)" minimum={0.01} />
                 <Payment />
-                <p>
-                  Scan each model or enter quantities directly. Choose the payment method for this
-                  bill.
-                </p>
-                <EventSaleItems key={id} products={available} eventId={id} />
-                <p>Current catalogue prices and configured billing tax apply.</p>
               </EntryForm>
-            )}
-            <EntryForm
-              title="Record an expense"
-              button="Save expense"
-              save={(fields, key) =>
-                addEntry(
-                  {
-                    kind: 'expense',
-                    description: value(fields, 'description'),
-                    amountPaise: rupeesToPaise(fields.get('expense')),
-                    method: value(fields, 'method'),
-                  },
-                  key,
-                )
-              }
-            >
-              <label>
-                Description
-                <input name="description" required minLength={2} maxLength={200} />
-              </label>
-              <Amount name="expense" label="Expense (₹)" minimum={0.01} />
-              <Payment />
-            </EntryForm>
+            </details>
           </>
         )}
         <section className="panel billing-form">
@@ -633,54 +890,41 @@ export function EventsPage() {
           </ul>
         </section>
         {!event.closed_at && (
-          <EntryForm
-            title="Close event"
-            button="Close and return unsold stock"
-            save={(fields, key) =>
-              addEntry(
-                {
-                  kind: 'close',
-                  cashPaise: rupeesToPaise(fields.get('cash')),
-                  upiPaise: rupeesToPaise(fields.get('upi')),
-                  note: value(fields, 'note'),
-                  countedStock: Object.fromEntries(
-                    stock.map((row) => [row.product_id, Number(fields.get(row.product_id))]),
-                  ),
-                },
-                key,
-              )
-            }
-          >
-            <p>
-              Count the physical returns. Closing locks the event and returns the reconciled units
-              to shop inventory.
-            </p>
-            <div className="billing-field-grid">
-              {stock.map((row) => (
-                <label key={row.product_id}>
-                  Counted returns · {row.name} ({row.sku})
-                  <input
-                    name={row.product_id}
-                    type="number"
-                    min="0"
-                    step="1"
-                    max={row.taken}
-                    required
-                  />
-                </label>
-              ))}
-            </div>
-            <Amount name="cash" label="Counted closing cash (₹)" />
-            <Amount name="upi" label="Actual net UPI (₹)" minimum={-1000000} />
-            <label>
-              Reconciliation note
-              <textarea
-                name="note"
-                maxLength={500}
-                placeholder="Required if the payment totals differ"
-              />
-            </label>
-          </EntryForm>
+          <section id="event-return" hidden={task !== 'return'}>
+            <EntryForm
+              title="Return unsold cars and close"
+              button="Close and return unsold stock"
+              save={(fields, key) => {
+                if (Number(fields.get('pendingScans')))
+                  throw new Error('Wait for the scanner to finish.');
+                return addEntry(
+                  {
+                    kind: 'close',
+                    cashPaise: rupeesToPaise(fields.get('cash')),
+                    upiPaise: rupeesToPaise(fields.get('upi')),
+                    note: value(fields, 'note'),
+                    countedStock: Object.fromEntries(
+                      stock.map((row) => [row.product_id, Number(fields.get(row.product_id))]),
+                    ),
+                    returnedSerials: JSON.parse(value(fields, 'returnedSerials')) as unknown,
+                  },
+                  key,
+                );
+              }}
+            >
+              <EventReturns stock={stock} eventId={event.id} />
+              <Amount name="cash" label="Counted closing cash (₹)" />
+              <Amount name="upi" label="Actual net UPI (₹)" minimum={-1000000} />
+              <label>
+                Reconciliation note
+                <textarea
+                  name="note"
+                  maxLength={500}
+                  placeholder="Required if the payment totals differ"
+                />
+              </label>
+            </EntryForm>
+          </section>
         )}
       </div>
     </>

@@ -49,8 +49,10 @@ type SaleItem = {
   unit_price_paise: number;
   line_total_paise: number;
 };
+type StockEntry = { productId: string; quantity: number; serialCodes?: string[] };
 type Action =
-  | { kind: 'stock'; productId: string; quantity: number; serialCodes?: string[] }
+  | ({ kind: 'stock' } & StockEntry)
+  | { kind: 'stock-batch'; items: StockEntry[] }
   | { kind: 'expense'; description: string; amountPaise: number; method: 'cash' | 'upi' }
   | {
       kind: 'close';
@@ -58,11 +60,19 @@ type Action =
       upiPaise: number;
       note: string;
       countedStock: Record<string, number>;
+      returnedSerials?: Record<string, string[]>;
     };
 
 function conflict(message: string): never {
   throw Object.assign(new Error(message), { statusCode: 409 });
 }
+
+const serialCodesSchema = {
+  type: 'array',
+  maxItems: 10000,
+  uniqueItems: true,
+  items: { type: 'string', minLength: 1, maxLength: 80 },
+};
 
 export async function lockOpenEvent(client: PoolClient, id: string) {
   const result = await client.query<Event>('SELECT * FROM billing_events WHERE id=$1 FOR UPDATE', [
@@ -186,6 +196,8 @@ async function moveStock(
     )
   ).rows[0];
   if (!product) conflict('The product does not have enough stock to take to the event.');
+  if (serialCodes.length && !product.serial_tracking)
+    conflict('This product does not have individual serial labels.');
   if (product.serial_tracking) {
     if (delta < 0 && serialCodes.length > -delta)
       conflict('There are more scanned serials than the event quantity.');
@@ -393,15 +405,20 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
                 entryId: uuid,
                 productId: uuid,
                 quantity,
-                serialCodes: {
-                  type: 'array',
-                  maxItems: 10000,
-                  uniqueItems: true,
-                  items: { type: 'string', minLength: 1, maxLength: 80 },
-                },
+                serialCodes: serialCodesSchema,
               },
               ['kind', 'entryId', 'productId', 'quantity'],
             ),
+            shape({
+              kind: { const: 'stock-batch' },
+              entryId: uuid,
+              items: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 100,
+                items: shape({ productId: uuid, quantity, serialCodes: serialCodesSchema }),
+              },
+            }),
             shape({
               kind: { const: 'expense' },
               entryId: uuid,
@@ -409,17 +426,21 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
               amountPaise: { ...amount, minimum: 1 },
               method: { enum: ['cash', 'upi'] },
             }),
-            shape({
-              kind: { const: 'close' },
-              entryId: uuid,
-              cashPaise: amount,
-              upiPaise: { ...amount, minimum: -amount.maximum },
-              note: string(0, 500),
-              countedStock: {
-                type: 'object',
-                additionalProperties: { type: 'integer', minimum: 0, maximum: 2147483647 },
+            shape(
+              {
+                kind: { const: 'close' },
+                entryId: uuid,
+                cashPaise: amount,
+                upiPaise: { ...amount, minimum: -amount.maximum },
+                note: string(0, 500),
+                countedStock: {
+                  type: 'object',
+                  additionalProperties: { type: 'integer', minimum: 0, maximum: 2147483647 },
+                },
+                returnedSerials: { type: 'object', additionalProperties: serialCodesSchema },
               },
-            }),
+              ['kind', 'entryId', 'cashPaise', 'upiPaise', 'note', 'countedStock'],
+            ),
           ],
         },
       },
@@ -444,13 +465,25 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         );
         if (prior.rowCount) return { saved: true };
         const event = await lockOpenEvent(client, id);
-        if (b.kind === 'stock') {
-          await moveStock(client, id, b.productId, -b.quantity, actorId, b.serialCodes || []);
-          await client.query(
-            `INSERT INTO billing_event_stock(event_id,product_id,taken) VALUES($1,$2,$3)
-             ON CONFLICT(event_id,product_id) DO UPDATE SET taken=billing_event_stock.taken+excluded.taken`,
-            [id, b.productId, b.quantity],
-          );
+        if (b.kind === 'stock' || b.kind === 'stock-batch') {
+          const items = b.kind === 'stock' ? [b] : b.items;
+          for (const item of [...items].sort((a, b) => a.productId.localeCompare(b.productId))) {
+            if (b.kind === 'stock-batch' && item.serialCodes?.length !== item.quantity)
+              conflict('Scan one unique serial for each car in the batch.');
+            await moveStock(
+              client,
+              id,
+              item.productId,
+              -item.quantity,
+              actorId,
+              item.serialCodes || [],
+            );
+            await client.query(
+              `INSERT INTO billing_event_stock(event_id,product_id,taken) VALUES($1,$2,$3)
+               ON CONFLICT(event_id,product_id) DO UPDATE SET taken=billing_event_stock.taken+excluded.taken`,
+              [id, item.productId, item.quantity],
+            );
+          }
         } else if (b.kind === 'expense') {
           if (b.description.trim().length < 2) conflict('Enter an expense description.');
           await client.query(
@@ -464,6 +497,18 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             stock.some((row) => b.countedStock[row.product_id] !== row.taken - row.sold)
           )
             conflict('Count and reconcile every unsold product before closing.');
+          for (const [productId, codes] of Object.entries(b.returnedSerials || {})) {
+            if (!codes.length || b.countedStock[productId] !== codes.length)
+              conflict('Scan every returned car for each model counted by barcode.');
+            const exact = await client.query(
+              `SELECT id FROM inventory_units
+               WHERE product_id::text=$1 AND sale_reference=$2 AND state='reserved'
+                 AND serial_code=ANY($3::text[])`,
+              [productId, id, codes],
+            );
+            if (exact.rowCount !== codes.length)
+              conflict('A scanned return is no longer reserved for this event.');
+          }
           const { cashSales, upiSales, cashExpenses, upiExpenses } = await eventLedger(client, id);
           const cashDifference = b.cashPaise - (event.cash_float_paise + cashSales - cashExpenses);
           const upiDifference = b.upiPaise - (upiSales - upiExpenses);
@@ -498,7 +543,11 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             id,
             request.id,
             JSON.stringify(
-              b.kind === 'stock' ? { productId: b.productId, quantity: b.quantity } : {},
+              b.kind === 'stock'
+                ? { productId: b.productId, quantity: b.quantity }
+                : b.kind === 'stock-batch'
+                  ? { items: b.items }
+                  : {},
             ),
           ],
         );

@@ -357,11 +357,21 @@ test.describe('control room (super admin)', () => {
     await expect(dialog.locator('input[type="file"]')).toHaveCount(5);
   });
 
-  test('scans multiple event items, reconciles a UPI sale and downloads the event PDF', async ({
+  test('packs, sells and returns exact event units, then downloads the event PDF', async ({
     page,
-  }) => {
+  }, testInfo) => {
     const product = await findProduct(page, 'Blue Sports Car');
     const second = await findProduct(page, 'Nissan Skyline GT-R (R34)');
+    async function states() {
+      const response = await page.request.get(`/api/admin/products/${product.id}/units`);
+      expect(response.ok()).toBeTruthy();
+      return (await response.json()).units as { serialCode: string; state: string }[];
+    }
+    const codes = (await states())
+      .filter((unit) => unit.state === 'available')
+      .slice(0, 3)
+      .map((unit) => unit.serialCode);
+    expect(codes).toHaveLength(3);
     const name = `Collectors Expo ${unique()}`;
     await page.goto('/admin/events');
     await page.getByLabel('Event name').fill(name);
@@ -369,43 +379,66 @@ test.describe('control room (super admin)', () => {
     await page.getByLabel('Opening cash float (₹)').fill('100');
     await page.getByRole('button', { name: 'Create event' }).click();
     await expect(page.getByRole('heading', { name })).toBeVisible();
-    for (const [model, stock] of [
-      [product, '3'],
-      [second, '2'],
-    ] as const) {
-      await page.getByLabel('Product name or SKU').fill(model.sku);
-      await page.getByRole('button', { name: 'Find product' }).click();
-      await page.getByLabel('Product to take').selectOption(model.id);
-      await page.getByLabel('Quantity to take').fill(stock);
-      await page.getByRole('button', { name: 'Reserve event stock' }).click();
-      await expect(
-        page.getByText(
-          `${model.name} (${model.sku}) · Taken ${stock} · Sold 0 · Remaining ${stock}`,
-        ),
-      ).toBeVisible();
+    const packing = page.getByLabel('Scan a car to take');
+    for (const code of [...codes, codes[0]]) {
+      await packing.fill(code);
+      await packing.press('Enter');
+      await expect(packing).toHaveValue('');
     }
+    await expect(page.getByText(/already on this packing list/)).toBeVisible();
+    await expect(page.getByRole('heading', { name: '3 cars to take' })).toBeVisible();
+    await page.screenshot({
+      path: `artifacts/final-qa/event-packing-${testInfo.project.name}.png`,
+      fullPage: true,
+    });
+    await page.getByRole('button', { name: 'Confirm stock' }).click();
+    await expect(page.getByText(/Taken 3 · Sold 0 · Remaining 3/)).toBeVisible();
+    expect(
+      (await states()).filter((unit) => codes.includes(unit.serialCode)).map((unit) => unit.state),
+    ).toEqual(['reserved', 'reserved', 'reserved']);
+
+    await page.getByText('Enter stock quantity manually', { exact: true }).click();
+    await page.getByLabel('Product name or SKU').fill(second.sku);
+    await page.getByRole('button', { name: 'Find product' }).click();
+    await page.getByLabel('Product to take').selectOption(second.id);
+    await page.getByLabel('Quantity to take').fill('2');
+    await page.getByRole('button', { name: 'Reserve event stock' }).click();
+    await expect(page.getByText(/Taken 2 · Sold 0 · Remaining 2/)).toBeVisible();
     await expectNoHorizontalScroll(page);
 
-    const sale = page.locator('form').filter({ hasText: 'Record a customer sale' });
+    await page.getByRole('button', { name: 'Make a sale', exact: true }).click();
+    await expect(packing).toBeHidden();
+    const sale = page.locator('#event-sell form');
     await sale.getByLabel('Customer name').fill('Event Collector');
     await sale.getByLabel('Payment method').selectOption('upi');
-    const scanner = sale.getByLabel('Scan or type event SKU');
-    for (const sku of [product.sku, product.sku, second.sku]) {
+    const scanner = sale.getByLabel('Scan a car to sell');
+    for (const sku of [codes[0], codes[1], codes[0]]) {
       await scanner.fill(sku);
       await scanner.press('Enter');
     }
+    await expect(sale.getByText('This car is already on the bill.')).toBeVisible();
+    await scanner.fill(second.sku);
+    await scanner.press('Enter');
     await expect(sale.getByLabel(product.name)).toHaveValue('2');
     await expect(sale.getByLabel(second.name)).toHaveValue('1');
     await sale.getByRole('button', { name: 'Issue event invoice' }).click();
     await expect(page.getByRole('link', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
     await expect(page.getByText(/Taken 2 · Sold 1 · Remaining 1/)).toBeVisible();
     await expect(page.getByText(new RegExp(`^2 × ${product.name}`))).toBeVisible();
+    await page.getByText('Record an expense', { exact: true }).click();
     await page.getByLabel('Description', { exact: true }).fill('Table fee');
     await page.getByLabel('Expense (₹)').fill('25');
     await page.getByRole('button', { name: 'Save expense' }).click();
     await expect(page.getByText(/Table fee · CASH/)).toBeVisible();
 
-    await page.getByLabel(`Counted returns · ${product.name}`).fill('1');
+    await page.getByRole('button', { name: 'Return unsold cars', exact: true }).click();
+    const returned = page.getByLabel('Scan a car to return');
+    await returned.fill(codes[0]);
+    await returned.press('Enter');
+    await expect(page.getByText(/not an unsold car from this event/)).toBeVisible();
+    await returned.fill(codes[2]);
+    await returned.press('Enter');
+    await expect(page.getByText('Expected 1 · Scanned 1 · Left to count 0')).toBeVisible();
     await page.getByLabel(`Counted returns · ${second.name}`).fill('1');
     await page.getByLabel('Counted closing cash (₹)').fill('75');
     await page
@@ -425,6 +458,8 @@ test.describe('control room (super admin)', () => {
     expect((await readFile(await report.path())).subarray(0, 5).toString()).toBe('%PDF-');
     await page.reload();
     await expect(page.getByText(/Taken 2 · Sold 1 · Returned 1/)).toBeVisible();
+    const finalStates = new Map((await states()).map((unit) => [unit.serialCode, unit.state]));
+    expect(codes.map((code) => finalStates.get(code))).toEqual(['sold', 'sold', 'available']);
   });
 
   test('downloads the CSV template and imports a new draft model', async ({ page }) => {
