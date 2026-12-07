@@ -16,7 +16,8 @@ try {
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.waitForURL('**/billing');
   await page.goto('http://127.0.0.1:5173/billing');
-  await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
+  await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
+  await page.getByText('Customer details (optional)', { exact: true }).click();
   await page.getByLabel('Customer name').fill('Production Walkthrough');
   const picker = page.getByLabel('Catalogue model 1');
   await picker.fill('482916-P000001');

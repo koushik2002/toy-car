@@ -445,3 +445,48 @@
 .cr-needs ul li {
   list-style: disc;
 }
+.counter-billing .billing-actions {
+  margin-bottom: 12px;
+}
+.counter-billing .billing-workspace {
+  gap: 16px;
+}
+.counter-scan label {
+  min-width: 0;
+  flex: 1;
+}
+.counter-scan .search-input {
+  width: 100%;
+}
+.counter-scan .search-input input {
+  min-width: 0;
+  width: 100%;
+}
+.counter-billing .billing-line {
+  padding: 12px;
+}
+.counter-options {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+}
+.counter-options summary,
+.counter-hsn summary {
+  cursor: pointer;
+  padding-block: 10px;
+  font-weight: 600;
+}
+.counter-hsn {
+  align-self: center;
+}
+.counter-billing .counter-clear {
+  margin-top: 8px;
+}
+@media (max-width: 520px) {
+  .counter-scan {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .counter-scan > button {
+    align-self: flex-start;
+  }
+}

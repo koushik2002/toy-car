@@ -552,26 +552,56 @@ test.describe('delivery staff', () => {
 test.describe('seller billing desk', () => {
   test.use({ storageState: authFile('seller') });
 
-  test('issues a UPI counter bill without discount powers', async ({ page }, testInfo) => {
+  test('issues a UPI counter bill without discount powers', async ({ page, browser }, testInfo) => {
     await page.goto('/admin');
     await expect(page).toHaveURL(/\/admin\/billing$/);
-    await expect(page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Billing desk', exact: true })).toBeVisible();
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
     await expect(nav.getByRole('link')).toHaveCount(1);
     await expect(page.getByLabel(/discount/i)).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Add custom item/ })).toHaveCount(0);
-    await expect(page.getByRole('heading', { name: /INVOICE A PAID ONLINE ORDER/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Billing settings' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Invoice a paid online order' })).toHaveCount(0);
     await page.screenshot({
       path: `artifacts/final-qa/seller-billing-${testInfo.project.name}.png`,
       fullPage: true,
     });
 
-    await page.getByLabel('Customer name').fill(`Walk-in ${unique()}`);
-    const picker = page.getByLabel('Catalogue model 1');
-    await picker.click();
-    await picker.fill('482916-P000001');
-    await expect(page.getByRole('option', { name: /Blue Sports Car/ })).toBeVisible();
-    await picker.press('Enter');
+    await expect(page.getByLabel('Customer name')).toBeHidden();
+    const customerName =
+      testInfo.project.name === 'mobile' ? 'Walk-in customer' : `Walk-in ${unique()}`;
+    if (testInfo.project.name !== 'mobile') {
+      await page.getByText('Customer details (optional)', { exact: true }).click();
+      await page.getByLabel('Customer name').fill(customerName);
+    }
+    let serialCode: string | undefined;
+    if (testInfo.project.name === 'mobile') {
+      const admin = await browser.newContext({
+        baseURL: new URL(page.url()).origin,
+        storageState: authFile('superadmin'),
+      });
+      try {
+        const product = await findProduct(await admin.newPage(), 'Blue Sports Car');
+        const response = await admin.request.get(`/api/admin/products/${product.id}/units`);
+        expect(response.ok()).toBeTruthy();
+        const { units } = (await response.json()) as {
+          units: { state: string; serialCode: string }[];
+        };
+        serialCode = units.find((unit) => unit.state === 'available')?.serialCode;
+      } finally {
+        await admin.close();
+      }
+      if (!serialCode) throw new Error('No available serial for the sample car.');
+      const scanner = page.getByLabel('Scan barcode');
+      await scanner.fill(serialCode);
+      await scanner.press('Enter');
+      await expect(page.getByText(/1 exact serial/)).toBeVisible();
+    } else {
+      const picker = page.getByLabel('Catalogue model 1');
+      await picker.fill('482916-P000001');
+      await expect(page.getByRole('option', { name: /Blue Sports Car/ })).toBeVisible();
+      await picker.press('Enter');
+    }
     await expect(page.getByText(/₹1,299 each/)).toBeVisible();
     await page.getByLabel('Payment received by').selectOption('upi');
     await page.getByRole('button', { name: /Generate bill/ }).click();
@@ -586,6 +616,18 @@ test.describe('seller billing desk', () => {
     await page.getByRole('link', { name: /Download invoice/ }).click();
     expect((await download).suggestedFilename()).toMatch(/^TK-\d{4}-\d{6}\.html$/);
     await expect(page.getByText('UPI')).toBeVisible();
+    await expect(page.getByText(customerName, { exact: true })).toBeVisible();
+    if (serialCode) {
+      const invoiceId = new URL(page.url()).pathname.split('/').at(-1);
+      const response = await page.request.get(`/api/billing/invoices/${invoiceId}`);
+      expect(response.ok()).toBeTruthy();
+      expect((await response.json()).invoice.items[0].serial_codes).toEqual([serialCode]);
+    }
+    await page.goto('/admin/billing');
+    await page.getByRole('button', { name: 'Bill history' }).click();
+    await expect(page.getByRole('heading', { name: 'Issued bills' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Invoice a paid online order' })).toHaveCount(0);
+    await expect(page.getByRole('row').filter({ hasText: customerName }).first()).toBeVisible();
   });
 });
 
@@ -613,7 +655,7 @@ test.describe('phone layout for the billing desk', () => {
   test('billing fits a phone screen', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'mobile', 'Phone-width checks.');
     await page.goto('/admin/billing');
-    await expect(page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Billing desk', exact: true })).toBeVisible();
     await expectNoHorizontalScroll(page);
   });
 });

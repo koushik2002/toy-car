@@ -122,13 +122,14 @@ page.on('console', (message) => {
 
 try {
   await login(page, 'seller@tinykars.local', /\/admin\/billing$/);
-  await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
+  await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
   await caption(page, 'SELLER VIEW — secure billing-only access');
 
   const sellerNav = page.getByRole('navigation', { name: 'Control room navigation' });
   await focus(page, sellerNav);
   await caption(page, 'Seller permissions: one billing desk, no admin controls');
 
+  await page.getByText('Customer details (optional)', { exact: true }).click();
   const customer = page.getByLabel('Customer name');
   await focus(page, customer);
   await customer.pressSequentially('Walk-in Collector', { delay: 40 });
@@ -164,7 +165,8 @@ try {
 
   await page.getByRole('link', { name: 'Billing desk' }).first().click();
   await page.waitForURL('**/admin/billing');
-  const issuedBills = page.getByRole('heading', { name: 'ISSUED BILLS' });
+  await page.getByRole('button', { name: 'Bill history' }).click();
+  const issuedBills = page.getByRole('heading', { name: 'Issued bills' });
   await issuedBills.scrollIntoViewIfNeeded();
   await caption(page, 'SAVED BILLS — every issued invoice stays in history');
   const latestInvoiceLink = page.getByRole('link', { name: invoiceNumber }).last();
@@ -181,8 +183,9 @@ try {
   await caption(page, 'Dashboard separates online revenue and counter billing');
 
   await page.getByRole('link', { name: 'Billing desk' }).click();
-  await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
-  await page.getByRole('heading', { name: 'ISSUED BILLS' }).scrollIntoViewIfNeeded();
+  await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Bill history' }).click();
+  await page.getByRole('heading', { name: 'Issued bills' }).scrollIntoViewIfNeeded();
   await caption(page, 'Admin billing history — online and counter invoices together');
   await focus(page, page.getByRole('link', { name: invoiceNumber }).last());
 

@@ -23,7 +23,9 @@ async function login(page: Page, email: string) {
 async function verify(page: Page, selector: string, path: string) {
   const mascot = page.locator(selector);
   await mascot.waitFor();
-  const loaded = await mascot.evaluate((image: HTMLImageElement) => image.naturalWidth > 0);
+  const loaded = await mascot.evaluate(
+    (element) => !(element instanceof HTMLImageElement) || element.naturalWidth > 0,
+  );
   if (!loaded) throw new Error(`${selector} did not load.`);
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,
@@ -50,7 +52,7 @@ async function capture(name: string, viewport: { width: number; height: number }
   const billing = await sellerContext.newPage();
   await login(billing, 'seller@tinykars.local');
   await billing.goto(`${baseUrl}/admin/billing`, { waitUntil: 'networkidle' });
-  await verify(billing, '.billing-mascot', `${output}/billing-${name}.png`);
+  await verify(billing, '.counter-scan', `${output}/billing-${name}.png`);
   await sellerContext.close();
 }
 

@@ -230,10 +230,10 @@
     font-size: 26px;
   }
 }
-.home-header .header-main {
+.compact-header .header-main {
   height: 100px;
 }
-.home-header .brand img {
+.compact-header .brand img {
   width: 104px;
   height: 84px;
 }
@@ -290,10 +290,10 @@
   outline-offset: 4px;
 }
 @media (max-width: 640px) {
-  .home-header .header-main {
+  .compact-header .header-main {
     height: 134px;
   }
-  .home-header .brand img {
+  .compact-header .brand img {
     width: 80px;
     height: 64px;
   }

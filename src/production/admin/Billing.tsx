@@ -89,9 +89,12 @@ export function BillingPage() {
   const ui = useUI();
   const navigate = useNavigate();
   const { csrfToken, manager, superAdmin } = useRole();
-  const invoices = useResource<{ items: InvoiceSummary[] }>('/billing/invoices');
+  const [view, setView] = useState<'counter' | 'history' | 'settings'>('counter');
+  const invoices = useResource<{ items: InvoiceSummary[] }>(
+    view === 'history' ? '/billing/invoices' : null,
+  );
   const eligible = useResource<{ items: EligibleOrder[] }>(
-    manager ? '/billing/eligible-orders' : null,
+    manager && view === 'history' ? '/billing/eligible-orders' : null,
   );
   const active = useResource<{ settings: BillingSettings | null }>('/billing/settings/active');
   const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '' });
@@ -112,6 +115,8 @@ export function BillingPage() {
     setPayment('cash');
     setShipping('0');
     setDiscount('0');
+    setNote('Thank you for collecting with Tiny Kars!');
+    setScan('');
     setError('');
     setBillKey(newKey());
   }
@@ -219,7 +224,7 @@ export function BillingPage() {
         '/billing/invoices',
         {
           channel: 'offline',
-          customerName: customer.name.trim(),
+          customerName: customer.name.trim() || 'Walk-in customer',
           customerPhone: customer.phone.trim(),
           customerEmail: customer.email.trim(),
           customerAddress: customer.address.trim(),
@@ -273,320 +278,334 @@ export function BillingPage() {
 
   return (
     <>
-      <PageHeading title="BILLS, MADE SIMPLE." />
-      <div className="billing-page">
-        <div className="billing-intro">
-          <div>
-            <span className="eyebrow">TINY KARS / BILLING DESK</span>
-            <h2>From your garage to their shelf.</h2>
-            <p>
-              {manager
-                ? 'Create a bill for a counter sale or a paid online order.'
-                : 'Create a bill for a counter sale using current catalogue prices and stock.'}{' '}
-              Issued bills get the next invoice number and can’t be edited; print or save them as
-              PDF.
-            </p>
-          </div>
-          <img
-            className="billing-mascot"
-            src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
-            alt=""
-            aria-hidden="true"
-            width="720"
-            height="1080"
-            loading="lazy"
-          />
-          <span className={`billing-tax-state ${taxBps ? 'enabled' : ''}`}>
-            {active.data?.settings === null
-              ? 'Billing not set up yet'
-              : taxBps === null
-                ? 'Tax added at the active rate'
-                : taxBps
-                  ? `Tax ${taxBps / 100}% · ${active.data!.settings!.invoicePrefix}`
-                  : `No tax charged · ${active.data!.settings!.invoicePrefix}`}
-          </span>
-        </div>
-        <div className="billing-actions">
-          <button className="btn" type="button" onClick={reset}>
-            <Plus size={16} /> New bill
+      <PageHeading title="Billing desk" />
+      <div className="billing-page counter-billing">
+        <div className="billing-actions" role="group" aria-label="Billing views">
+          <button
+            type="button"
+            className={view === 'counter' ? 'btn btn-primary' : 'btn'}
+            aria-pressed={view === 'counter'}
+            onClick={() => setView('counter')}
+          >
+            New bill
           </button>
-          <label>
-            Saved bills
-            <select
-              aria-label="Saved bills"
-              value=""
-              onChange={(event) =>
-                event.target.value && navigate(`/admin/billing/invoices/${event.target.value}`)
-              }
+          <button
+            type="button"
+            className={view === 'history' ? 'btn btn-primary' : 'btn'}
+            aria-pressed={view === 'history'}
+            onClick={() => setView('history')}
+          >
+            Bill history
+          </button>
+          {superAdmin && (
+            <button
+              type="button"
+              className={view === 'settings' ? 'btn btn-primary' : 'btn'}
+              aria-pressed={view === 'settings'}
+              onClick={() => setView('settings')}
             >
-              <option value="">Open an issued bill…</option>
-              {invoices.data?.items.map((invoice) => (
-                <option key={invoice.id} value={invoice.id}>
-                  {invoice.invoice_number} · {invoice.customer_name} · {money(invoice.total_paise)}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <form className="panel cr-inline-form" onSubmit={scanUnit}>
-          <label>
-            Scan unique serial
-            <span className="search-input">
-              <Barcode size={16} />
-              <input
-                autoComplete="off"
-                value={scan}
-                onChange={(event) => setScan(event.target.value)}
-                placeholder="Scan the physical car label"
-              />
-            </span>
-          </label>
-          <button className="btn btn-primary" disabled={!scan.trim()}>
-            Add scanned unit
-          </button>
-        </form>
-        <form onSubmit={generate}>
-          <div className="billing-workspace">
-            <section className="panel billing-form">
-              <h2>01 CUSTOMER DETAILS</h2>
-              <div className="billing-field-grid">
-                <label>
-                  Customer name
-                  <input
-                    required
-                    minLength={2}
-                    maxLength={200}
-                    value={customer.name}
-                    onChange={(e) => setCustomer({ ...customer, name: e.target.value })}
-                    placeholder="Walk-in customer"
-                  />
-                </label>
-                <label>
-                  Customer phone
-                  <input
-                    type="tel"
-                    inputMode="tel"
-                    maxLength={30}
-                    value={customer.phone}
-                    onChange={(e) => setCustomer({ ...customer, phone: e.target.value })}
-                    placeholder="10-digit mobile (optional)"
-                  />
-                </label>
-              </div>
-              <label>
-                Customer email (optional)
-                <input
-                  type="email"
-                  maxLength={320}
-                  value={customer.email}
-                  onChange={(e) => setCustomer({ ...customer, email: e.target.value })}
-                />
-              </label>
-              <label>
-                Customer address (optional)
-                <textarea
-                  maxLength={500}
-                  value={customer.address}
-                  onChange={(e) => setCustomer({ ...customer, address: e.target.value })}
-                  placeholder="Delivery or billing address"
-                />
-              </label>
-              <h2>02 COLLECTIBLES</h2>
-              <div className="billing-lines">
-                {lines.map((line, index) => (
-                  <BillLine
-                    key={line.key}
-                    line={line}
-                    index={index}
-                    canRemove={lines.length > 1}
-                    onChange={(value) => update(line.key, value)}
-                    onRemove={() =>
-                      setLines((current) => current.filter((item) => item.key !== line.key))
-                    }
-                  />
-                ))}
-              </div>
-              <div className="cr-editor-actions">
-                <button
-                  className="btn"
-                  type="button"
-                  onClick={() => setLines([...lines, blankLine()])}
-                >
-                  <Plus size={16} /> Add catalogue item
-                </button>
-                {manager && (
-                  <button
-                    className="btn"
-                    type="button"
-                    onClick={() => setLines([...lines, blankLine(true)])}
-                  >
-                    <Plus size={16} /> Add custom item
-                  </button>
-                )}
-              </div>
-              <h2>03 FINAL DETAILS</h2>
-              <div className="billing-field-grid">
-                <label>
-                  Payment received by
-                  <select value={payment} onChange={(e) => setPayment(e.target.value)}>
-                    {payments.map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Bill shipping (₹)
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={shipping}
-                    onChange={(e) => setShipping(e.target.value)}
-                  />
-                </label>
-                {manager && (
-                  <label>
-                    Bill discount (₹)
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={discount}
-                      onChange={(e) => setDiscount(e.target.value)}
-                    />
-                  </label>
-                )}
-              </div>
-              <label>
-                Bill note
-                <textarea maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
-              </label>
-            </section>
-            <aside className="summary-card billing-summary">
-              <span className="eyebrow red">BILL SUMMARY</span>
-              <h2>READY FOR THE RECORD.</h2>
-              <div className="totals">
-                <p>
-                  <span>Items</span>
-                  <b>
-                    {lines.reduce(
-                      (sum, line) => sum + (line.product || line.custom ? line.quantity || 0 : 0),
-                      0,
-                    )}
-                  </b>
-                </p>
-                <p>
-                  <span>Subtotal</span>
-                  <b>{money(totals.subtotal)}</b>
-                </p>
-                {manager && (
-                  <p>
-                    <span>Discount</span>
-                    <b>{totals.discountPaise ? `−${money(totals.discountPaise)}` : money(0)}</b>
-                  </p>
-                )}
-                <p>
-                  <span>Shipping</span>
-                  <b>{totals.shippingPaise ? money(totals.shippingPaise) : 'FREE'}</b>
-                </p>
-                <p>
-                  <span>{taxBps ? `Tax (${taxBps / 100}%)` : 'Tax'}</span>
-                  <b>
-                    {taxBps === null
-                      ? 'At active rate'
-                      : taxBps
-                        ? money(totals.tax)
-                        : 'Not charged'}
-                  </b>
-                </p>
-                <p className="total">
-                  <strong>Total</strong>
-                  <strong>{money(totals.total)}</strong>
-                </p>
-              </div>
-              {error && (
-                <p className="form-error" role="alert">
-                  {error}
-                </p>
-              )}
-              <button className="btn btn-primary full" disabled={busy}>
-                <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
-              </button>
-              <p className="muted">
-                Catalogue items reduce website stock when the bill is issued. Issued bills are sent
-                to Tally once the connector is set up.
-              </p>
-            </aside>
-          </div>
-        </form>
-        {manager && (
-          <div className="panel">
-            <h2>INVOICE A PAID ONLINE ORDER</h2>
-            {eligible.data?.items.length ? (
-              <form className="cr-inline-form" onSubmit={invoiceOnline}>
-                <label>
-                  Order
-                  <select name="orderId" required>
-                    {eligible.data.items.map((order) => (
-                      <option key={order.id} value={order.id}>
-                        {order.customer_name} · {money(order.total_paise)} ·{' '}
-                        {dateTime(order.created_at)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button className="btn btn-primary" disabled={busy}>
-                  Issue online invoice
-                </button>
-              </form>
-            ) : (
-              <p className="muted">Every paid online order already has an invoice.</p>
-            )}
-          </div>
-        )}
-        <div className="panel table-panel">
-          <h2>ISSUED BILLS</h2>
-          {invoices.data?.items.length ? (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Invoice</th>
-                    <th>Customer</th>
-                    <th>Sale</th>
-                    <th>Total</th>
-                    <th>Issued (IST)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {invoices.data.items.map((invoice) => (
-                    <tr key={invoice.id}>
-                      <td>
-                        <Link to={`/admin/billing/invoices/${invoice.id}`}>
-                          {invoice.invoice_number}
-                        </Link>
-                      </td>
-                      <td>{invoice.customer_name}</td>
-                      <td>
-                        <Badge
-                          status={invoice.channel === 'online' ? 'shipped' : 'confirmed'}
-                          label={invoice.channel === 'online' ? 'Online' : 'Counter'}
-                        />
-                      </td>
-                      <td>{money(invoice.total_paise)}</td>
-                      <td>{dateTime(invoice.created_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <Empty title="No bills issued yet" />
+              Billing settings
+            </button>
           )}
         </div>
-        {superAdmin && <BillingSettingsPanel onActivated={active.reload} />}
+        {view === 'counter' && (
+          <>
+            <form className="panel cr-inline-form counter-scan" onSubmit={scanUnit}>
+              <label>
+                Scan barcode
+                <span className="search-input">
+                  <Barcode size={16} />
+                  <input
+                    autoComplete="off"
+                    value={scan}
+                    onChange={(event) => setScan(event.target.value)}
+                    placeholder="Scan or enter serial"
+                  />
+                </span>
+              </label>
+              <button className="btn btn-primary" disabled={!scan.trim()}>
+                Add item
+              </button>
+            </form>
+            <form onSubmit={generate}>
+              <div className="billing-workspace">
+                <section className="panel billing-form">
+                  <h2>Items</h2>
+                  <div className="billing-lines">
+                    {lines.map((line, index) => (
+                      <BillLine
+                        key={line.key}
+                        line={line}
+                        index={index}
+                        canRemove={lines.length > 1 || Boolean(line.product || line.custom)}
+                        onChange={(value) => update(line.key, value)}
+                        onRemove={() =>
+                          setLines((current) =>
+                            current.length === 1
+                              ? [blankLine()]
+                              : current.filter((item) => item.key !== line.key),
+                          )
+                        }
+                      />
+                    ))}
+                  </div>
+                  <div className="cr-editor-actions">
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => setLines([...lines, blankLine()])}
+                    >
+                      <Plus size={16} /> Add catalogue item
+                    </button>
+                    {manager && (
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => setLines([...lines, blankLine(true)])}
+                      >
+                        <Plus size={16} /> Add custom item
+                      </button>
+                    )}
+                  </div>
+                  <details
+                    className="counter-options"
+                    onInvalidCapture={(event) => {
+                      event.currentTarget.open = true;
+                    }}
+                  >
+                    <summary>Customer details (optional)</summary>
+                    <div className="billing-field-grid">
+                      <label>
+                        Customer name
+                        <input
+                          minLength={2}
+                          maxLength={200}
+                          value={customer.name}
+                          onChange={(e) => setCustomer({ ...customer, name: e.target.value })}
+                          placeholder="Walk-in customer"
+                        />
+                      </label>
+                      <label>
+                        Phone (optional)
+                        <input
+                          type="tel"
+                          inputMode="tel"
+                          maxLength={30}
+                          value={customer.phone}
+                          onChange={(e) => setCustomer({ ...customer, phone: e.target.value })}
+                          placeholder="10-digit mobile (optional)"
+                        />
+                      </label>
+                    </div>
+                    <label>
+                      Customer email (optional)
+                      <input
+                        type="email"
+                        maxLength={320}
+                        value={customer.email}
+                        onChange={(e) => setCustomer({ ...customer, email: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Customer address (optional)
+                      <textarea
+                        maxLength={500}
+                        value={customer.address}
+                        onChange={(e) => setCustomer({ ...customer, address: e.target.value })}
+                        placeholder="Delivery or billing address"
+                      />
+                    </label>
+                  </details>
+                  <details
+                    className="counter-options"
+                    onInvalidCapture={(event) => {
+                      event.currentTarget.open = true;
+                    }}
+                  >
+                    <summary>Bill options</summary>
+                    <div className="billing-field-grid">
+                      <label>
+                        Bill shipping (₹)
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={shipping}
+                          onChange={(e) => setShipping(e.target.value)}
+                        />
+                      </label>
+                      {manager && (
+                        <label>
+                          Bill discount (₹)
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={discount}
+                            onChange={(e) => setDiscount(e.target.value)}
+                          />
+                        </label>
+                      )}
+                    </div>
+                    <label>
+                      Bill note
+                      <textarea
+                        maxLength={500}
+                        value={note}
+                        onChange={(e) => setNote(e.target.value)}
+                      />
+                    </label>
+                  </details>
+                </section>
+                <aside className="summary-card billing-summary">
+                  <h2>Payment</h2>
+                  <label>
+                    Payment received by
+                    <select value={payment} onChange={(e) => setPayment(e.target.value)}>
+                      {payments.map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="totals">
+                    {(totals.discountPaise > 0 || totals.shippingPaise > 0 || totals.tax > 0) && (
+                      <p>
+                        <span>Subtotal</span>
+                        <b>{money(totals.subtotal)}</b>
+                      </p>
+                    )}
+                    {totals.discountPaise > 0 && (
+                      <p>
+                        <span>Discount</span>
+                        <b>−{money(totals.discountPaise)}</b>
+                      </p>
+                    )}
+                    {totals.shippingPaise > 0 && (
+                      <p>
+                        <span>Shipping</span>
+                        <b>{money(totals.shippingPaise)}</b>
+                      </p>
+                    )}
+                    {taxBps ? (
+                      <p>
+                        <span>Tax ({taxBps / 100}%)</span>
+                        <b>{money(totals.tax)}</b>
+                      </p>
+                    ) : null}
+                    <p className="total">
+                      <strong>Total</strong>
+                      <strong>{money(totals.total)}</strong>
+                    </p>
+                  </div>
+                  {active.data?.settings === null && (
+                    <p className="form-error" role="alert">
+                      Billing settings must be activated before issuing a bill.
+                    </p>
+                  )}
+                  {error && (
+                    <p className="form-error" role="alert">
+                      {error}
+                    </p>
+                  )}
+                  <button
+                    className="btn btn-primary full"
+                    disabled={busy || active.data?.settings === null}
+                  >
+                    <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
+                  </button>
+                  <button
+                    className="btn btn-small counter-clear"
+                    type="button"
+                    onClick={reset}
+                    disabled={busy}
+                  >
+                    Clear bill
+                  </button>
+                </aside>
+              </div>
+            </form>
+          </>
+        )}
+        {view === 'history' && (
+          <>
+            {manager && (
+              <div className="panel">
+                <h2>Invoice a paid online order</h2>
+                {eligible.error ? (
+                  <ErrorPanel error={eligible.error} retry={eligible.reload} />
+                ) : eligible.loading ? (
+                  <p role="status">Loading paid orders…</p>
+                ) : eligible.data?.items.length ? (
+                  <form className="cr-inline-form" onSubmit={invoiceOnline}>
+                    <label>
+                      Order
+                      <select name="orderId" required>
+                        {eligible.data.items.map((order) => (
+                          <option key={order.id} value={order.id}>
+                            {order.customer_name} · {money(order.total_paise)} ·{' '}
+                            {dateTime(order.created_at)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button className="btn btn-primary" disabled={busy}>
+                      Issue online invoice
+                    </button>
+                  </form>
+                ) : (
+                  <p className="muted">Every paid online order already has an invoice.</p>
+                )}
+              </div>
+            )}
+            <div className="panel table-panel">
+              <h2>Issued bills</h2>
+              {invoices.error ? (
+                <ErrorPanel error={invoices.error} retry={invoices.reload} />
+              ) : invoices.loading ? (
+                <p role="status">Loading bills…</p>
+              ) : invoices.data?.items.length ? (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Invoice</th>
+                        <th>Customer</th>
+                        <th>Sale</th>
+                        <th>Total</th>
+                        <th>Issued (IST)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {invoices.data.items.map((invoice) => (
+                        <tr key={invoice.id}>
+                          <td>
+                            <Link to={`/admin/billing/invoices/${invoice.id}`}>
+                              {invoice.invoice_number}
+                            </Link>
+                          </td>
+                          <td>{invoice.customer_name}</td>
+                          <td>
+                            <Badge
+                              status={invoice.channel === 'online' ? 'shipped' : 'confirmed'}
+                              label={invoice.channel === 'online' ? 'Online' : 'Counter'}
+                            />
+                          </td>
+                          <td>{money(invoice.total_paise)}</td>
+                          <td>{dateTime(invoice.created_at)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <Empty title="No bills issued yet" />
+              )}
+            </div>
+          </>
+        )}
+        {view === 'settings' && superAdmin && <BillingSettingsPanel onActivated={active.reload} />}
       </div>
     </>
   );
@@ -624,14 +643,10 @@ function BillLine({
     }, 250);
     return () => clearTimeout(id);
   }, [q, open, line.custom]);
-  const number = String(index + 1).padStart(2, '0');
   return (
     <div className="billing-line">
       <div className="billing-line-heading">
-        <b>
-          ITEM {number}
-          {line.custom ? ' · CUSTOM' : ''}
-        </b>
+        <b>{line.custom ? 'Custom item' : `Item ${index + 1}`}</b>
         <button
           type="button"
           className="icon-btn"
@@ -676,7 +691,7 @@ function BillLine({
               <Search size={16} />
               <input
                 aria-label={`Catalogue model ${index + 1}`}
-                placeholder="Type a name or scan a code"
+                placeholder="Search by name or SKU"
                 value={open ? q : line.product ? `${line.product.name} · ${line.product.sku}` : q}
                 onFocus={() => {
                   setOpen(true);
@@ -757,18 +772,26 @@ function BillLine({
             onChange={(e) => onChange({ quantity: e.target.valueAsNumber })}
           />
         </label>
-        <label>
-          HSN code (optional)
-          <input
-            aria-label={`Item HSN ${index + 1}`}
-            inputMode="numeric"
-            pattern="[0-9]{4,8}"
-            maxLength={8}
-            value={line.hsn}
-            onChange={(e) => onChange({ hsn: e.target.value.replace(/\D/g, '') })}
-            placeholder="e.g. 9503"
-          />
-        </label>
+        <details
+          className="counter-hsn"
+          onInvalidCapture={(event) => {
+            event.currentTarget.open = true;
+          }}
+        >
+          <summary>{line.hsn ? `HSN: ${line.hsn}` : 'Add HSN code'}</summary>
+          <label>
+            HSN code (optional)
+            <input
+              aria-label={`Item HSN ${index + 1}`}
+              inputMode="numeric"
+              pattern="[0-9]{4,8}"
+              maxLength={8}
+              value={line.hsn}
+              onChange={(e) => onChange({ hsn: e.target.value.replace(/\D/g, '') })}
+              placeholder="e.g. 9503"
+            />
+          </label>
+        </details>
       </div>
       {line.product && (
         <small className="muted">
