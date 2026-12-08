@@ -38,7 +38,7 @@ const stageHelp: Record<(typeof stages)[number], string> = {
   delivered: 'Safely on your shelf.',
 };
 
-function useOrder(id: string | undefined) {
+function useOrder(id: string | undefined, watchCheckout: boolean) {
   const [order, setOrder] = useState<OrderDetail>();
   const [error, setError] = useState<Error>();
   const [attempt, setAttempt] = useState(0);
@@ -54,6 +54,37 @@ function useOrder(id: string | undefined) {
       live = false;
     };
   }, [id, attempt]);
+  const preparingInvoice =
+    !!order?.paidAt &&
+    !order.invoice &&
+    ['paid', 'processing', 'shipped', 'out_for_delivery', 'delivered'].includes(order.status);
+  const waiting =
+    watchCheckout &&
+    !!order &&
+    order.id === id &&
+    (order.status === 'pending_payment' || preparingInvoice);
+  useEffect(() => {
+    if (!waiting || !id) return;
+    const controller = new AbortController();
+    let timer: number;
+    let tries = 0;
+    const refresh = async () => {
+      try {
+        const result = await request<{ order: OrderDetail }>(`/orders/${id}`, {
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) setOrder(result.order);
+      } finally {
+        if (!controller.signal.aborted && ++tries < 20)
+          timer = window.setTimeout(() => void refresh().catch(() => {}), 3000);
+      }
+    };
+    timer = window.setTimeout(() => void refresh().catch(() => {}), 3000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [id, waiting]);
   return { order, setOrder, error, reload: () => setAttempt((value) => value + 1) };
 }
 
@@ -64,7 +95,9 @@ export function CustomerOrderDetail() {
   const ui = useUI();
   const cart = useCart();
   const { csrfToken } = useSession();
-  const { order, setOrder, error, reload } = useOrder(id);
+  const paymentState = new URLSearchParams(location.search).get('payment');
+  const submitted = paymentState === 'submitted' || paymentState === 'confirmed';
+  const { order, setOrder, error, reload } = useOrder(id, submitted);
   const [requestKind, setRequestKind] = useState<'cancel' | 'return' | null>(null);
   const [reason, setReason] = useState('');
   const [refundPreference, setRefundPreference] = useState<'source' | 'store_credit'>('source');
@@ -87,8 +120,6 @@ export function CustomerOrderDetail() {
     );
   if (!order) return <PageLoading label="Loading your order…" />;
 
-  const paymentState = new URLSearchParams(location.search).get('payment');
-  const submitted = paymentState === 'submitted' || paymentState === 'confirmed';
   const reached = (stage: string) => order.timeline.find((event) => event.status === stage);
   const extras = order.timeline.filter(
     (event) =>
@@ -180,7 +211,12 @@ export function CustomerOrderDetail() {
           </p>
         </div>
       )}
-      {submitted && order.status !== 'pending_payment' && order.paidAt && (
+      {submitted && order.status === 'paid' && !order.invoice && (
+        <p className="notice" role="status">
+          Payment received. We’re preparing your invoice and order confirmation.
+        </p>
+      )}
+      {submitted && order.paidAt && order.invoice && (
         <div className="order-success">
           <div>
             <Check size={32} />
@@ -191,7 +227,7 @@ export function CustomerOrderDetail() {
             <br />
             GREAT COLLECTION.
           </h1>
-          <p>Thank you! We’ve emailed your confirmation and will start packing your models.</p>
+          <p>Thank you! Your order is confirmed and your invoice is ready.</p>
         </div>
       )}
       <div className="section-top order-detail-heading">

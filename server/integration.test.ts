@@ -13,6 +13,7 @@ import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
 import { registerRazorpayWebhook } from './commerce/webhook.js';
 import { sendOrderConfirmations } from './commerce/notification-worker.js';
+import { runOnlineInvoiceJobs } from './billing/online-invoices.js';
 import { expirePendingCheckouts } from './commerce/checkout.js';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -2334,6 +2335,12 @@ suite('production catalogue and identity against PostgreSQL', () => {
        VALUES($1,$2,'whatsapp_payment_confirmed')`,
       [randomUUID(), orderId],
     );
+    await pool.query(
+      `INSERT INTO billing_invoices(id,idempotency_key,invoice_number,order_id,customer_id,channel,
+        customer_name,subtotal_paise,shipping_paise,tax_paise,total_paise,settings_snapshot,created_by)
+       VALUES($1,$2,$3,$4,$5,'online','WhatsApp Customer',12000,500,0,12500,'{}',$5)`,
+      [randomUUID(), randomUUID(), `WHATSAPP-${orderId}`, orderId, customer.rows[0].id],
+    );
     const calls: { url: string; body: Record<string, unknown> }[] = [];
     const transport = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
@@ -2375,8 +2382,9 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toEqual({ status: 'sent', provider_id: 'wamid.test-1' });
   });
 
-  it('sends email and opted-in WhatsApp once after a verified Razorpay capture', async () => {
+  it('issues one invoice after verified Razorpay capture before sending email and WhatsApp', async () => {
     await pool.query('DELETE FROM commerce_notification_outbox');
+    await pool.query('DELETE FROM billing_online_invoice_jobs');
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',
       [email],
@@ -2389,6 +2397,24 @@ suite('production catalogue and identity against PostgreSQL', () => {
        shipping_paise,tax_paise,discount_paise,total_paise,gateway_order_id,address_snapshot,whatsapp_opt_in)
        VALUES($1,$2,'online','pending_payment',12000,500,0,0,12500,$3,$4,true)`,
       [orderId, customer.rows[0].id, gatewayOrderId, JSON.stringify({ phone: '+91 98765 43210' })],
+    );
+    const productId = randomUUID();
+    const sku = `CHECKOUT-${productId}`;
+    const serial = `CHECKOUT-UNIT-${productId}`;
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,serial_tracking)
+       VALUES($1,$2,'Checkout car','Tiny Kars','Checkout',12000,12000,0,true)`,
+      [productId, sku],
+    );
+    await pool.query(
+      `INSERT INTO commerce_order_items(id,order_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise)
+       VALUES($1,$2,$3,$4,'Checkout car',1,12000,12000)`,
+      [randomUUID(), orderId, productId, sku],
+    );
+    await pool.query(
+      `INSERT INTO inventory_units(id,product_id,serial_code,state,sale_reference)
+       VALUES($1,$2,$3,'reserved',$4)`,
+      [randomUUID(), productId, serial, orderId],
     );
     let amount = 12500;
     let providerFails = false;
@@ -2465,6 +2491,10 @@ suite('production catalogue and identity against PostgreSQL', () => {
           ])
         ).rowCount,
       ).toBe(0);
+      expect(
+        (await pool.query('SELECT 1 FROM billing_online_invoice_jobs WHERE order_id=$1', [orderId]))
+          .rowCount,
+      ).toBe(0);
       // A later valid provider event can still settle the order after the mismatch is resolved.
       amount = 12500;
       const retryEvent = JSON.stringify({ ...JSON.parse(event), created_at: Date.now() });
@@ -2526,8 +2556,40 @@ suite('production catalogue and identity against PostgreSQL', () => {
         expect(mail.to).toEqual([email]);
         expect(mail.text).toContain(orderId);
         expect(mail.text).toContain('₹125.00');
+        expect(mail.text).toContain(`/account/orders/${orderId}/invoice`);
         return new Response(JSON.stringify({ id: 'email_provider_1' }), { status: 200 });
       }) as unknown as typeof fetch;
+      expect(await sendOrderConfirmations(pool, webhookConfig, notificationTransport)).toBe(0);
+      expect(notificationTransport).not.toHaveBeenCalled();
+      const {
+        rows: [activeSetting],
+      } = await pool.query<{ id: string }>(
+        'UPDATE billing_settings SET active=false WHERE active=true RETURNING id',
+      );
+      try {
+        await runOnlineInvoiceJobs(pool);
+        expect(
+          (
+            await pool.query('SELECT 1 FROM billing_online_invoice_jobs WHERE order_id=$1', [
+              orderId,
+            ])
+          ).rowCount,
+        ).toBe(1);
+      } finally {
+        await pool.query('UPDATE billing_settings SET active=true WHERE id=$1', [activeSetting.id]);
+      }
+      await runOnlineInvoiceJobs(pool);
+      await runOnlineInvoiceJobs(pool);
+      const invoice = await pool.query(
+        `SELECT i.invoice_number,i.total_paise,iu.serial_code
+           FROM billing_invoices i JOIN billing_invoice_items item ON item.invoice_id=i.id
+           JOIN billing_invoice_item_units iu ON iu.invoice_item_id=item.id
+           WHERE i.order_id=$1`,
+        [orderId],
+      );
+      expect(invoice.rows).toEqual([
+        { invoice_number: expect.stringMatching(/^TK-/), total_paise: 12500, serial_code: serial },
+      ]);
       expect(await sendOrderConfirmations(pool, webhookConfig, notificationTransport)).toBe(2);
       expect(await sendOrderConfirmations(pool, webhookConfig, notificationTransport)).toBe(0);
       expect(notificationTransport).toHaveBeenCalledTimes(2);

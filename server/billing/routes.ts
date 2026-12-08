@@ -5,17 +5,12 @@ import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import type { ServerConfig } from '../config.js';
 import { lockOpenEvent } from './events.js';
-
-type SettingsRow = {
-  id: string;
-  legal_name: string;
-  gstin: string | null;
-  invoice_prefix: string;
-  default_tax_bps: number;
-  active: boolean;
-  created_at: Date;
-  activated_at: Date | null;
-};
+import {
+  exposeSettings,
+  issueOnlineInvoice,
+  reserveInvoiceNumber,
+  type SettingsRow,
+} from './online-invoices.js';
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
@@ -26,19 +21,6 @@ function connectorAllowed(authorization: string | undefined, secret: string | un
   const received = Buffer.from(authorization.slice(7));
   const expected = Buffer.from(secret);
   return received.length === expected.length && timingSafeEqual(received, expected);
-}
-
-function exposeSettings(row: SettingsRow) {
-  return {
-    id: row.id,
-    legalName: row.legal_name,
-    gstin: row.gstin,
-    invoicePrefix: row.invoice_prefix,
-    defaultTaxBps: row.default_tax_bps,
-    active: row.active,
-    createdAt: row.created_at,
-    activatedAt: row.activated_at,
-  };
 }
 
 const idParams = {
@@ -682,6 +664,18 @@ export async function registerBillingRoutes(
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        if (b.channel === 'online') {
+          const invoice = await issueOnlineInvoice(client, b.orderId!, {
+            idempotencyKey: b.idempotencyKey,
+            actorId: session.user.id,
+            requestId: request.id,
+            note: b.note?.trim(),
+          });
+          await client.query('COMMIT');
+          return reply
+            .code(invoice.created ? 201 : 200)
+            .send({ invoice: await invoiceDetail(client, invoice.id) });
+        }
         if (b.eventId) await lockOpenEvent(client, b.eventId);
         const settings = await client.query<SettingsRow>(
           'SELECT * FROM billing_settings WHERE active=true FOR SHARE',
@@ -692,26 +686,19 @@ export async function registerBillingRoutes(
             publicCode: 'BILLING_NOT_CONFIGURED',
           });
         const rule = settings.rows[0];
-        const number = await client.query<{ value: string }>(
-          `SELECT $1 || '-' || EXTRACT(YEAR FROM now())::integer || '-' ||
-            lpad(nextval('billing_invoice_number_seq')::text,6,'0') AS value`,
-          [rule.invoice_prefix],
-        );
+        const number = await reserveInvoiceNumber(client, rule.invoice_prefix);
         const invoiceId = randomUUID();
-        let orderId: string | null = null;
-        let customerId: string | null = null;
-        let customerName = b.customerName?.trim() || '';
-        let customerEmail = b.customerEmail?.trim() || '';
-        let customerPhone = b.customerPhone?.trim() || '';
-        let customerAddress = b.customerAddress?.trim() || '';
+        const customerName = b.customerName?.trim() || '';
+        const customerEmail = b.customerEmail?.trim() || '';
+        const customerPhone = b.customerPhone?.trim() || '';
+        const customerAddress = b.customerAddress?.trim() || '';
         let subtotalPaise = 0;
         let shippingPaise = 0;
         let discountPaise = 0;
         let taxPaise = 0;
         let totalPaise = 0;
-        let paymentMethod = b.paymentMethod || '';
+        const paymentMethod = b.paymentMethod || '';
         const lines: {
-          orderItemId?: string;
           productId: string | null;
           sku: string;
           name: string;
@@ -720,209 +707,152 @@ export async function registerBillingRoutes(
           hsn?: string;
           units?: { id: string; serialCode: string }[];
         }[] = [];
-        if (b.channel === 'online') {
-          const order = await client.query<Record<string, unknown>>(
-            `SELECT o.*,u.name AS customer_name,u.email AS customer_email
-               FROM commerce_orders o JOIN identity_users u ON u.id=o.customer_id
-              WHERE o.id=$1 AND o.channel='online' AND o.status IN
-                ('paid','processing','shipped','out_for_delivery','delivered','refunded') FOR SHARE OF o`,
-            [b.orderId],
-          );
-          if (!order.rowCount)
-            throw Object.assign(new Error('Paid online order not found.'), {
-              httpStatus: 404,
-              publicCode: 'ORDER_NOT_FOUND',
-            });
-          const row = order.rows[0];
-          orderId = String(row.id);
-          customerId = String(row.customer_id);
-          customerName = String(row.customer_name);
-          customerEmail = String(row.customer_email);
-          const address = row.address_snapshot as Record<string, unknown>;
-          customerPhone = String(address?.phone || '');
-          customerAddress = [
-            address?.line1,
-            address?.line2,
-            address?.city,
-            address?.state,
-            address?.postalCode,
-          ]
-            .filter(Boolean)
-            .join(', ');
-          subtotalPaise = Number(row.subtotal_paise);
-          shippingPaise = Number(row.shipping_paise);
-          discountPaise = Number(row.discount_paise);
-          taxPaise = Number(row.tax_paise);
-          totalPaise = Number(row.total_paise);
-          paymentMethod = String(row.gateway_payment_id || '').startsWith('test_pay_')
-            ? 'test'
-            : 'online';
-          const orderItems = await client.query<{
-            id: string;
-            product_id: string;
-            sku: string;
-            name: string;
-            quantity: number;
-            unit_price_paise: number;
-          }>('SELECT * FROM commerce_order_items WHERE order_id=$1 ORDER BY id', [orderId]);
-          lines.push(
-            ...orderItems.rows.map((item) => ({
-              orderItemId: item.id,
-              productId: item.product_id,
-              sku: item.sku,
-              name: item.name,
-              quantity: item.quantity,
-              unitPricePaise: item.unit_price_paise,
-            })),
-          );
-        } else {
-          const ids = catalogueItems.map((item) => item.productId!);
-          const products = await client.query<{
-            id: string;
-            sku: string;
-            name: string;
-            price_paise: number;
-            available: number;
-            serial_tracking: boolean;
-          }>(
-            `SELECT id,sku,name,price_paise,available,serial_tracking
+        const ids = catalogueItems.map((item) => item.productId!);
+        const products = await client.query<{
+          id: string;
+          sku: string;
+          name: string;
+          price_paise: number;
+          available: number;
+          serial_tracking: boolean;
+        }>(
+          `SELECT id,sku,name,price_paise,available,serial_tracking
                FROM catalogue_products WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
-            [ids],
-          );
-          if (products.rowCount !== ids.length)
-            throw Object.assign(new Error('An offline product was not found.'), {
-              httpStatus: 409,
-              publicCode: 'PRODUCT_UNAVAILABLE',
-            });
-          const byId = new Map(products.rows.map((product) => [product.id, product]));
-          for (const item of catalogueItems) {
-            const product = byId.get(item.productId!)!;
-            if (b.eventId) {
-              const updated = await client.query(
-                `UPDATE billing_event_stock SET sold=sold+$3
+          [ids],
+        );
+        if (products.rowCount !== ids.length)
+          throw Object.assign(new Error('An offline product was not found.'), {
+            httpStatus: 409,
+            publicCode: 'PRODUCT_UNAVAILABLE',
+          });
+        const byId = new Map(products.rows.map((product) => [product.id, product]));
+        for (const item of catalogueItems) {
+          const product = byId.get(item.productId!)!;
+          if (b.eventId) {
+            const updated = await client.query(
+              `UPDATE billing_event_stock SET sold=sold+$3
                  WHERE event_id=$1 AND product_id=$2 AND taken-sold >= $3`,
-                [b.eventId, product.id, item.quantity],
-              );
-              if (!updated.rowCount)
-                throw Object.assign(
-                  new Error(`${product.name} does not have enough event stock.`),
-                  { httpStatus: 409, publicCode: 'INSUFFICIENT_EVENT_STOCK' },
-                );
-            } else if (product.available < item.quantity)
-              throw Object.assign(new Error(`${product.name} does not have enough stock.`), {
+              [b.eventId, product.id, item.quantity],
+            );
+            if (!updated.rowCount)
+              throw Object.assign(new Error(`${product.name} does not have enough event stock.`), {
                 httpStatus: 409,
-                publicCode: 'INSUFFICIENT_STOCK',
+                publicCode: 'INSUFFICIENT_EVENT_STOCK',
               });
-            lines.push({
-              productId: product.id,
-              sku: product.sku,
-              name: product.name,
-              quantity: item.quantity,
-              unitPricePaise: product.price_paise,
-              hsn: item.hsn || '',
-              units: [],
+          } else if (product.available < item.quantity)
+            throw Object.assign(new Error(`${product.name} does not have enough stock.`), {
+              httpStatus: 409,
+              publicCode: 'INSUFFICIENT_STOCK',
             });
-            subtotalPaise += product.price_paise * item.quantity;
-            if (!b.eventId) {
-              const updated = await client.query<{ available: number }>(
-                'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
-                [product.id, item.quantity],
-              );
-              await client.query(
-                `INSERT INTO inventory_movements
+          lines.push({
+            productId: product.id,
+            sku: product.sku,
+            name: product.name,
+            quantity: item.quantity,
+            unitPricePaise: product.price_paise,
+            hsn: item.hsn || '',
+            units: [],
+          });
+          subtotalPaise += product.price_paise * item.quantity;
+          if (!b.eventId) {
+            const updated = await client.query<{ available: number }>(
+              'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
+              [product.id, item.quantity],
+            );
+            await client.query(
+              `INSERT INTO inventory_movements
                 (id,product_id,delta,after_available,reason,source_key,actor_id)
                VALUES($1,$2,$3,$4,'Offline invoice sale',$5,$6)`,
-                [
-                  randomUUID(),
-                  product.id,
-                  -item.quantity,
-                  updated.rows[0].available,
-                  `invoice:${invoiceId}:${product.id}`,
-                  session.user.id,
-                ],
+              [
+                randomUUID(),
+                product.id,
+                -item.quantity,
+                updated.rows[0].available,
+                `invoice:${invoiceId}:${product.id}`,
+                session.user.id,
+              ],
+            );
+          }
+          if (product.serial_tracking) {
+            const requestedCodes = item.serialCodes || [];
+            if (requestedCodes.length > item.quantity)
+              throw Object.assign(
+                new Error(`${product.name} has more scanned serials than the billed quantity.`),
+                { httpStatus: 400, publicCode: 'SERIAL_QUANTITY_MISMATCH' },
               );
-            }
-            if (product.serial_tracking) {
-              const requestedCodes = item.serialCodes || [];
-              if (requestedCodes.length > item.quantity)
-                throw Object.assign(
-                  new Error(`${product.name} has more scanned serials than the billed quantity.`),
-                  { httpStatus: 400, publicCode: 'SERIAL_QUANTITY_MISMATCH' },
-                );
-              const exact = requestedCodes.length
-                ? await client.query<{ id: string; serial_code: string }>(
-                    `SELECT id,serial_code FROM inventory_units WHERE product_id=$1
+            const exact = requestedCodes.length
+              ? await client.query<{ id: string; serial_code: string }>(
+                  `SELECT id,serial_code FROM inventory_units WHERE product_id=$1
                        AND serial_code=ANY($2::text[])
                        AND (($3::text IS NULL AND state='available') OR
                             ($3::text IS NOT NULL AND state='reserved' AND sale_reference=$3))
                      ORDER BY id FOR UPDATE`,
-                    [product.id, requestedCodes, b.eventId ?? null],
-                  )
-                : { rows: [], rowCount: 0 };
-              if (exact.rowCount !== requestedCodes.length)
-                throw Object.assign(
-                  new Error(
-                    `${product.name} has a scanned serial that is unavailable, frozen, sold, or assigned elsewhere.`,
-                  ),
-                  { httpStatus: 409, publicCode: 'SERIAL_UNAVAILABLE' },
-                );
-              const exactIds = exact.rows.map((unit) => unit.id);
-              if (exactIds.length)
-                await client.query(
-                  `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
+                  [product.id, requestedCodes, b.eventId ?? null],
+                )
+              : { rows: [], rowCount: 0 };
+            if (exact.rowCount !== requestedCodes.length)
+              throw Object.assign(
+                new Error(
+                  `${product.name} has a scanned serial that is unavailable, frozen, sold, or assigned elsewhere.`,
+                ),
+                { httpStatus: 409, publicCode: 'SERIAL_UNAVAILABLE' },
+              );
+            const exactIds = exact.rows.map((unit) => unit.id);
+            if (exactIds.length)
+              await client.query(
+                `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
                    WHERE id=ANY($1::uuid[])`,
-                  [exactIds, number.rows[0].value],
-                );
-              const remaining = item.quantity - exactIds.length;
-              const automatic = remaining
-                ? await client.query<{ id: string; serial_code: string }>(
-                    `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
+                [exactIds, number],
+              );
+            const remaining = item.quantity - exactIds.length;
+            const automatic = remaining
+              ? await client.query<{ id: string; serial_code: string }>(
+                  `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
                       WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1
                         AND (($4::text IS NULL AND state='available') OR
                              (state='reserved' AND sale_reference=$4))
                         AND NOT (id=ANY($5::uuid[]))
                         ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3)
                       RETURNING id,serial_code`,
-                    [product.id, number.rows[0].value, remaining, b.eventId ?? null, exactIds],
-                  )
-                : { rows: [], rowCount: 0 };
-              const sold = [...exact.rows, ...automatic.rows];
-              if (sold.length !== item.quantity)
-                throw Object.assign(
-                  new Error(`${product.name} serial inventory needs reconciliation.`),
-                  {
-                    httpStatus: 409,
-                    publicCode: 'SERIAL_STOCK_MISMATCH',
-                  },
-                );
-              lines[lines.length - 1].units = sold.map((unit) => ({
-                id: unit.id,
-                serialCode: unit.serial_code,
-              }));
-            }
+                  [product.id, number, remaining, b.eventId ?? null, exactIds],
+                )
+              : { rows: [], rowCount: 0 };
+            const sold = [...exact.rows, ...automatic.rows];
+            if (sold.length !== item.quantity)
+              throw Object.assign(
+                new Error(`${product.name} serial inventory needs reconciliation.`),
+                {
+                  httpStatus: 409,
+                  publicCode: 'SERIAL_STOCK_MISMATCH',
+                },
+              );
+            lines[lines.length - 1].units = sold.map((unit) => ({
+              id: unit.id,
+              serialCode: unit.serial_code,
+            }));
           }
-          for (const item of customItems) {
-            lines.push({
-              productId: null,
-              sku: 'CUSTOM',
-              name: item.name!.trim(),
-              quantity: item.quantity,
-              unitPricePaise: item.unitPricePaise!,
-              hsn: item.hsn || '',
-            });
-            subtotalPaise += item.unitPricePaise! * item.quantity;
-          }
-          shippingPaise = b.shippingPaise ?? 0;
-          discountPaise = b.discountPaise ?? 0;
-          if (discountPaise > subtotalPaise)
-            throw Object.assign(new Error('The discount cannot be more than the items total.'), {
-              httpStatus: 400,
-              publicCode: 'DISCOUNT_TOO_LARGE',
-            });
-          // Tax applies to the discounted goods value; shipping is not taxed here.
-          taxPaise = Math.floor(((subtotalPaise - discountPaise) * rule.default_tax_bps) / 10000);
-          totalPaise = subtotalPaise + shippingPaise + taxPaise - discountPaise;
         }
+        for (const item of customItems) {
+          lines.push({
+            productId: null,
+            sku: 'CUSTOM',
+            name: item.name!.trim(),
+            quantity: item.quantity,
+            unitPricePaise: item.unitPricePaise!,
+            hsn: item.hsn || '',
+          });
+          subtotalPaise += item.unitPricePaise! * item.quantity;
+        }
+        shippingPaise = b.shippingPaise ?? 0;
+        discountPaise = b.discountPaise ?? 0;
+        if (discountPaise > subtotalPaise)
+          throw Object.assign(new Error('The discount cannot be more than the items total.'), {
+            httpStatus: 400,
+            publicCode: 'DISCOUNT_TOO_LARGE',
+          });
+        // Tax applies to the discounted goods value; shipping is not taxed here.
+        taxPaise = Math.floor(((subtotalPaise - discountPaise) * rule.default_tax_bps) / 10000);
+        totalPaise = subtotalPaise + shippingPaise + taxPaise - discountPaise;
         await client.query(
           `INSERT INTO billing_invoices
             (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
@@ -932,9 +862,9 @@ export async function registerBillingRoutes(
           [
             invoiceId,
             b.idempotencyKey,
-            number.rows[0].value,
-            orderId,
-            customerId,
+            number,
+            null,
+            null,
             b.channel,
             customerName,
             customerEmail,
@@ -970,12 +900,6 @@ export async function registerBillingRoutes(
               line.hsn || '',
             ],
           );
-          if (line.orderItemId)
-            await client.query(
-              `INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code)
-               SELECT $1,unit_id,serial_code FROM commerce_order_item_units WHERE order_item_id=$2`,
-              [invoiceItemId, line.orderItemId],
-            );
           for (const unit of line.units || [])
             await client.query(
               'INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code) VALUES($1,$2,$3)',

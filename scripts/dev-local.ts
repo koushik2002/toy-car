@@ -11,6 +11,7 @@ import { migrate } from '../server/migrate.js';
 import { localReviewAccounts, localReviewPassword } from './local-review-accounts.js';
 import { sampleImagePrefix, seedSampleCatalogue, seedSampleOrders } from './sample-catalogue.js';
 import { nextUnitCodes } from '../server/catalogue/series-codes.js';
+import { runOnlineInvoiceJobs } from '../server/billing/online-invoices.js';
 
 if (process.env.NODE_ENV === 'production' || process.env.DATABASE_URL) {
   throw new Error(
@@ -158,6 +159,12 @@ const config = readConfig({
 });
 const app = await createApp(pool, config);
 await app.listen({ host: '127.0.0.1', port: apiPort });
+const invoiceTimer = setInterval(() => {
+  void runOnlineInvoiceJobs(pool, (error) =>
+    app.log.error({ err: error }, 'Invoice issuance will retry'),
+  ).catch((error) => app.log.error({ err: error }, 'Online invoice worker failed'));
+}, 1000);
+invoiceTimer.unref();
 
 const vite = spawn(
   process.execPath,
@@ -199,6 +206,7 @@ let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
+  clearInterval(invoiceTimer);
   vite.kill('SIGTERM');
   await app.close();
   await pool.end();

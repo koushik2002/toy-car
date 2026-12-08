@@ -22,7 +22,7 @@ type EmailOrder = {
   tracking_number: string;
 };
 
-function orderEmail(kind: Job['kind'], value: EmailOrder, link: string) {
+function orderEmail(kind: Job['kind'], value: EmailOrder, link: string, invoiceLink: string) {
   if (kind === 'order_shipped') {
     const tracking = [value.courier, value.tracking_number && `tracking ${value.tracking_number}`]
       .filter(Boolean)
@@ -39,7 +39,7 @@ function orderEmail(kind: Job['kind'], value: EmailOrder, link: string) {
     };
   return {
     subject: `Tiny Kars payment confirmed — ${value.order_number}`,
-    text: `Hello ${value.name},\n\nWe received your payment of ${rupees(value.total_paise)}. Your order number is ${value.order_number}.\n\nView your order: ${link}\n\nThank you,\nTiny Kars`,
+    text: `Hello ${value.name},\n\nWe received your payment of ${rupees(value.total_paise)}. Your order number is ${value.order_number}.\n\nView your invoice: ${invoiceLink}\nView your order: ${link}\n\nThank you,\nTiny Kars`,
   };
 }
 
@@ -63,9 +63,12 @@ export async function sendOrderConfirmations(
     `UPDATE commerce_notification_outbox SET status='processing',attempts=attempts+1,
        lease_until=now()+interval '2 minutes',lease_owner=$1
      WHERE id IN (
-       SELECT id FROM commerce_notification_outbox
+       SELECT ob.id FROM commerce_notification_outbox ob
        WHERE kind=ANY($2::text[]) AND ((status='pending' AND available_at<=now())
           OR (status='processing' AND lease_until<now()))
+         AND (kind NOT IN ('payment_confirmed','whatsapp_payment_confirmed') OR EXISTS (
+           SELECT 1 FROM billing_invoices i WHERE i.order_id=ob.order_id
+         ))
        ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 5
      ) RETURNING id,order_id,kind,attempts`,
     [leaseOwner, availableKinds],
@@ -100,6 +103,10 @@ export async function sendOrderConfirmations(
       }
       const value = order.rows[0];
       const link = new URL(`/account/orders/${value.id}`, config.publicWebUrl).toString();
+      const invoiceLink = new URL(
+        `/account/orders/${value.id}/invoice`,
+        config.publicWebUrl,
+      ).toString();
       const response =
         job.kind !== 'whatsapp_payment_confirmed'
           ? await transport('https://api.resend.com/emails', {
@@ -113,7 +120,7 @@ export async function sendOrderConfirmations(
               body: JSON.stringify({
                 from: config.emailFrom,
                 to: [value.email],
-                ...orderEmail(job.kind, value, link),
+                ...orderEmail(job.kind, value, link, invoiceLink),
               }),
             })
           : value.phone

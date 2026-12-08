@@ -83,6 +83,10 @@ export async function confirmPaidOrder(
      VALUES ($1,$2,'paid',$3,$4)`,
     [randomUUID(), order.id, note, sourceKey],
   );
+  await client.query(
+    'INSERT INTO billing_online_invoice_jobs(order_id) VALUES($1) ON CONFLICT(order_id) DO NOTHING',
+    [order.id],
+  );
   if (enqueueNotifications)
     await client.query(
       `INSERT INTO commerce_notification_outbox(id,order_id,kind)

@@ -5,6 +5,7 @@ import { migrate } from './migrate.js';
 import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import { sendOrderConfirmations } from './commerce/notification-worker.js';
 import { expirePendingCheckouts } from './commerce/checkout.js';
+import { runOnlineInvoiceJobs } from './billing/online-invoices.js';
 
 const config = readConfig();
 const pool = new pg.Pool({
@@ -21,6 +22,9 @@ const timer = setInterval(() => {
   void sendPendingEmails(pool, config).catch((error) =>
     app.log.error({ err: error }, 'Email worker failed'),
   );
+  void runOnlineInvoiceJobs(pool, (error) =>
+    app.log.error({ err: error }, 'Invoice issuance will retry'),
+  ).catch((error) => app.log.error({ err: error }, 'Online invoice worker failed'));
   void sendOrderConfirmations(pool, config).catch((error) =>
     app.log.error({ err: error }, 'Order confirmation worker failed'),
   );

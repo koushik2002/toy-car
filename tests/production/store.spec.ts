@@ -211,6 +211,8 @@ test.describe('shopper', () => {
     await expect(page).toHaveURL(/\/account\/orders\/.+payment=confirmed/);
     await expect(page.getByText('PAYMENT CONFIRMED', { exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: /^TK-\d{4}-\d+$/ })).toBeVisible();
+    await page.getByRole('link', { name: /View invoice TK-/ }).click();
+    await expect(page.getByRole('link', { name: 'Download invoice' })).toBeVisible();
   });
 
   test('saves a model to the wishlist and removes it', async ({ page }, testInfo) => {
