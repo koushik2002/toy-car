@@ -3,6 +3,7 @@
 // tests create uniquely named data and one-way order changes run on desktop only.
 import { readFile } from 'node:fs/promises';
 import AxeBuilder from '@axe-core/playwright';
+import PDFDocument from 'pdfkit';
 import { expect, test, type Page } from '@playwright/test';
 import {
   authFile,
@@ -478,6 +479,64 @@ test.describe('control room (super admin)', () => {
     await counterScanner.press('Enter');
     await expect(page.getByText('This unit is missing.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Generate bill' })).toBeDisabled();
+  });
+
+  test('receives a PDF as additional stock and prevents duplicate receipt', async ({ page }) => {
+    const before = await findProduct(page, 'Blue Sports Car');
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      const document = new PDFDocument();
+      const chunks: Buffer[] = [];
+      document.on('data', (chunk: Buffer) => chunks.push(chunk));
+      document.on('end', () => resolve(Buffer.concat(chunks)));
+      document.on('error', reject);
+      document.text(`Supplier invoice test ${unique()}`);
+      document.text('482916-P000001 Blue Sports Car Qty: 2');
+      document.end();
+    });
+    await page.goto('/admin/products');
+    const openReceipt = async () => {
+      await page.getByRole('button', { name: 'Receive PDF' }).click();
+      await page.getByLabel('Supplier invoice PDF').setInputFiles({
+        name: 'supplier-invoice.pdf',
+        mimeType: 'application/pdf',
+        buffer,
+      });
+      await expect(page.getByLabel('Tiny Kars SKU 1')).toHaveValue('482916-P000001');
+      await expect(page.getByLabel('Quantity received 1')).toHaveValue('2');
+    };
+    await openReceipt();
+    await expectNoHorizontalScroll(page);
+    const draftName = `Supplier Model ${unique()}`;
+    await page.getByRole('button', { name: 'Add another line' }).click();
+    await page.getByLabel('Model type 2').selectOption('new');
+    await page.getByLabel('Model name 2').fill(draftName);
+    await page.getByLabel('Brand 2').fill('Receipt Brand');
+    await page.getByLabel('Series 2').fill('Receipt Series');
+    await page.getByLabel('Selling price (₹) 2').fill('499');
+    await page.getByLabel('Quantity received 2').fill('1');
+    const submit = page.getByRole('button', { name: 'Receive stock', exact: true });
+    await expect(submit).toBeDisabled();
+    await page.getByLabel(/I checked these models and quantities/).check();
+    await submit.click();
+    await expect(
+      page.getByText('3 cars received. Their unique labels are ready to print.'),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Back to products' }).click();
+    const draftResponse = await page.request.get(
+      `/api/admin/products?q=${encodeURIComponent(draftName)}`,
+    );
+    expect(draftResponse.ok()).toBeTruthy();
+    const draft = (await draftResponse.json()).items.find(
+      (item: { name: string }) => item.name === draftName,
+    );
+    expect(draft).toMatchObject({ published: false, available: 1, pricePaise: 49900 });
+    const labels = await page.request.get(`/api/admin/products/${draft.id}/units`);
+    expect((await labels.json()).units).toHaveLength(1);
+    await openReceipt();
+    await page.getByLabel(/I checked these models and quantities/).check();
+    await submit.click();
+    await expect(page.getByText('This PDF has already been received.')).toBeVisible();
+    expect((await findProduct(page, 'Blue Sports Car')).available).toBe(before.available + 2);
   });
 
   test('downloads the CSV template and imports a new draft model', async ({ page }) => {

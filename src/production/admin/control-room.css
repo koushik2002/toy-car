@@ -548,6 +548,12 @@
   color: var(--text);
   font-size: 14px;
 }
+.supplier-pdf-text {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .event-stock-group ul {
   padding: 0;
   margin: 0;

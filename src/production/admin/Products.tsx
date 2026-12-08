@@ -15,6 +15,7 @@ import { apiBase, money, mutate, request, send, type CatalogueProduct } from '..
 import { Badge, Empty, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import { SupplierReceipt } from './SupplierReceipt';
 
 export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
 type ProductList = { items: AdminProduct[]; total: number; brands: string[] };
@@ -113,6 +114,7 @@ export function ProductsPage() {
   const [offset, setOffset] = useState(0);
   const [editing, setEditing] = useState<AdminProduct | 'new' | null>(null);
   const [importing, setImporting] = useState(false);
+  const [receiving, setReceiving] = useState(false);
   useEffect(() => {
     const id = setTimeout(() => {
       setSearch(q.trim());
@@ -205,6 +207,9 @@ export function ProductsPage() {
         </button>
         <button className="btn btn-small" onClick={() => setImporting(true)}>
           <Upload size={15} /> Import CSV
+        </button>
+        <button className="btn btn-small" onClick={() => setReceiving(true)}>
+          <Upload size={15} /> Receive PDF
         </button>
         <Link className="btn btn-small" to="/admin/labels">
           <Barcode size={15} /> Print labels
@@ -356,6 +361,9 @@ export function ProductsPage() {
           onClose={() => setEditing(null)}
           onSaved={list.reload}
         />
+      )}
+      {receiving && (
+        <SupplierReceipt onClose={() => setReceiving(false)} onDone={() => list.reload()} />
       )}
       {importing && (
         <ImportDialog

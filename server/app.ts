@@ -6,6 +6,7 @@ import swagger from '@fastify/swagger';
 import type { Pool } from 'pg';
 import { registerCatalogueRoutes } from './catalogue/routes.js';
 import { registerAdminCatalogueRoutes } from './catalogue/admin.js';
+import { registerSupplierReceipts } from './catalogue/receipts.js';
 import { registerImportRoutes } from './catalogue/import.js';
 import { registerMediaRoutes } from './catalogue/media.js';
 import { registerOrderRoutes } from './commerce/orders.js';
@@ -205,6 +206,7 @@ export async function createApp(
     outboxEncryptionKey: config.outboxEncryptionKey,
   };
   await registerStorefrontRoutes(app, pool, identity);
+  await registerSupplierReceipts(app, pool, identity);
   await registerCartRoutes(app, pool, identity);
   await registerTestPaymentRoutes(app, pool, identity, config);
   await registerOperationsRoutes(app, pool, identity);
