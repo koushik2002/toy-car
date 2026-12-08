@@ -357,7 +357,7 @@ test.describe('control room (super admin)', () => {
     await expect(dialog.locator('input[type="file"]')).toHaveCount(5);
   });
 
-  test('packs, sells and returns exact event units, then downloads the event PDF', async ({
+  test('packs, sells, returns and records missing event units, then downloads the PDF', async ({
     page,
   }, testInfo) => {
     const product = await findProduct(page, 'Blue Sports Car');
@@ -369,9 +369,9 @@ test.describe('control room (super admin)', () => {
     }
     const codes = (await states())
       .filter((unit) => unit.state === 'available')
-      .slice(0, 3)
+      .slice(0, 4)
       .map((unit) => unit.serialCode);
-    expect(codes).toHaveLength(3);
+    expect(codes).toHaveLength(4);
     const name = `Collectors Expo ${unique()}`;
     await page.goto('/admin/events');
     await page.getByLabel('Event name').fill(name);
@@ -386,16 +386,16 @@ test.describe('control room (super admin)', () => {
       await expect(packing).toHaveValue('');
     }
     await expect(page.getByText(/already on this packing list/)).toBeVisible();
-    await expect(page.getByRole('heading', { name: '3 cars to take' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '4 cars to take' })).toBeVisible();
     await page.screenshot({
       path: `artifacts/final-qa/event-packing-${testInfo.project.name}.png`,
       fullPage: true,
     });
     await page.getByRole('button', { name: 'Confirm stock' }).click();
-    await expect(page.getByText(/Taken 3 · Sold 0 · Remaining 3/)).toBeVisible();
+    await expect(page.getByText(/Taken 4 · Sold 0 · Remaining 4/)).toBeVisible();
     expect(
       (await states()).filter((unit) => codes.includes(unit.serialCode)).map((unit) => unit.state),
-    ).toEqual(['reserved', 'reserved', 'reserved']);
+    ).toEqual(['reserved', 'reserved', 'reserved', 'reserved']);
 
     await page.getByText('Enter stock quantity manually', { exact: true }).click();
     await page.getByLabel('Product name or SKU').fill(second.sku);
@@ -438,7 +438,11 @@ test.describe('control room (super admin)', () => {
     await expect(page.getByText(/not an unsold car from this event/)).toBeVisible();
     await returned.fill(codes[2]);
     await returned.press('Enter');
-    await expect(page.getByText('Expected 1 · Scanned 1 · Left to count 0')).toBeVisible();
+    await expect(page.getByText('Expected 2 · Scanned 1 · Left to count 1')).toBeVisible();
+    await page.getByText(`Serials still missing for ${product.name}`, { exact: true }).click();
+    await expect(page.getByText(codes[3], { exact: true })).toBeVisible();
+    await page.getByLabel('Mark 1 car as missing').check();
+    await page.getByLabel('Reason for missing cars').fill('Missing during the final count');
     await page.getByLabel(`Counted returns · ${second.name}`).fill('1');
     await page.getByLabel('Counted closing cash (₹)').fill('75');
     await page
@@ -449,6 +453,7 @@ test.describe('control room (super admin)', () => {
     await expect(
       page.getByText(/Cash difference ₹0 · Actual net UPI .* · UPI difference ₹0$/),
     ).toBeVisible();
+    await expect(page.getByText(`Missing 1 · ${codes[3]}`)).toBeVisible();
     await expect(page.getByRole('button', { name: 'Issue event invoice' })).toHaveCount(0);
     const [report] = await Promise.all([
       page.waitForEvent('download'),
@@ -459,7 +464,18 @@ test.describe('control room (super admin)', () => {
     await page.reload();
     await expect(page.getByText(/Taken 2 · Sold 1 · Returned 1/)).toBeVisible();
     const finalStates = new Map((await states()).map((unit) => [unit.serialCode, unit.state]));
-    expect(codes.map((code) => finalStates.get(code))).toEqual(['sold', 'sold', 'available']);
+    expect(codes.map((code) => finalStates.get(code))).toEqual([
+      'sold',
+      'sold',
+      'available',
+      'missing',
+    ]);
+    await page.goto('/admin/billing');
+    const counterScanner = page.getByLabel('Scan barcode');
+    await counterScanner.fill(codes[3]);
+    await counterScanner.press('Enter');
+    await expect(page.getByText('This unit is missing.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Generate bill' })).toBeDisabled();
   });
 
   test('downloads the CSV template and imports a new draft model', async ({ page }) => {

@@ -18,11 +18,23 @@ type EventRecord = {
     cashDifference: number;
     upiDifference: number;
     note: string;
+    countedStock: Record<string, number>;
+    missingUnits?: EventUnit[];
+    missingReason?: string;
   } | null;
 };
+type EventUnit = { product_id: string; serial_code: string };
 type EventDetail = {
   event: EventRecord;
-  stock: { product_id: string; sku: string; name: string; taken: number; sold: number }[];
+  stock: {
+    product_id: string;
+    sku: string;
+    name: string;
+    taken: number;
+    sold: number;
+    serial_tracking: boolean;
+  }[];
+  expectedUnits: EventUnit[];
   sales: {
     id: string;
     invoice_number: string;
@@ -36,6 +48,8 @@ type EventDetail = {
   upiSales: number;
   cashExpenses: number;
   upiExpenses: number;
+  cashAdjustments: { id: string; delta_paise: number; reason: string }[];
+  cashAdjustmentPaise: number;
 };
 type Product = {
   id: string;
@@ -452,7 +466,17 @@ function EventSaleItems({
   );
 }
 
-function EventReturns({ stock, eventId }: { stock: EventDetail['stock']; eventId: string }) {
+function EventReturns({
+  stock,
+  eventId,
+  expectedUnits,
+  superAdmin,
+}: {
+  stock: EventDetail['stock'];
+  eventId: string;
+  expectedUnits: EventUnit[];
+  superAdmin: boolean;
+}) {
   const chosen = useRef(new Map<string, ScannedUnit>());
   const [counts, setCounts] = useState<Record<string, string>>({});
   const [returns, setReturns] = useState<ScannedUnit[]>([]);
@@ -466,59 +490,102 @@ function EventReturns({ stock, eventId }: { stock: EventDetail['stock']; eventId
   });
   const serials: Record<string, string[]> = {};
   for (const unit of returns) (serials[unit.id] ??= []).push(unit.serial);
+  const rows = stock.map((row) => {
+    const expected = row.taken - row.sold;
+    const codes = serials[row.product_id] ?? [];
+    const count = codes.length || (counts[row.product_id] ?? (expected ? '' : '0'));
+    const short = count !== '' && Number(count) < expected;
+    const needsScans = short && (!row.serial_tracking || Number(count) !== codes.length);
+    const missing =
+      short && !needsScans
+        ? expectedUnits.filter(
+            (unit) =>
+              unit.product_id === row.product_id &&
+              !chosen.current.has(unit.serial_code.toUpperCase()),
+          )
+        : [];
+    return { row, expected, count, scanned: codes.length, short, needsScans, missing };
+  });
+  const missing = rows.flatMap((row) => row.missing);
+  const missingJson = JSON.stringify(missing.map((unit) => unit.serial_code));
 
   return (
     <>
-      <p>Scan the unsold cars that came back, or enter the count by model.</p>
+      <p>
+        Scan the unsold cars that came back, or enter the count by model. Enter 0 if none came back.
+      </p>
       {stock.some((row) => row.taken > row.sold) && (
         <EventScanInput scanner={scanner} label="Scan a car to return" />
       )}
       <input type="hidden" name="pendingScans" value={scanner.pending} />
       <input type="hidden" name="returnedSerials" value={JSON.stringify(serials)} />
       <div className="billing-field-grid">
-        {stock.map((row) => {
-          const expected = row.taken - row.sold;
-          const scanned = serials[row.product_id]?.length ?? 0;
-          const count = scanned || (counts[row.product_id] ?? (expected ? '' : '0'));
-          return (
-            <div key={row.product_id} className="event-return-item">
-              <label>
-                Counted returns · {row.name} ({row.sku})
-                <input
-                  name={row.product_id}
-                  type="number"
-                  min="0"
-                  step="1"
-                  max={expected}
-                  required
-                  readOnly={scanned > 0}
-                  value={count}
-                  onChange={(event) =>
-                    setCounts({ ...counts, [row.product_id]: event.target.value })
-                  }
-                />
-              </label>
-              <p>
-                Expected {expected} · Scanned {scanned} · Left to count{' '}
-                {Math.max(0, expected - Number(count))}
-              </p>
-              {scanned > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => {
-                    for (const serial of serials[row.product_id])
-                      chosen.current.delete(serial.toUpperCase());
-                    setReturns([...chosen.current.values()]);
-                  }}
-                >
-                  Clear scans for {row.name}
-                </button>
-              )}
-            </div>
-          );
-        })}
+        {rows.map(({ row, expected, scanned, count, needsScans, missing: missingForModel }) => (
+          <div key={row.product_id} className="event-return-item">
+            <label>
+              Counted returns · {row.name} ({row.sku})
+              <input
+                name={row.product_id}
+                type="number"
+                min="0"
+                step="1"
+                max={expected}
+                required
+                readOnly={scanned > 0}
+                value={count}
+                onChange={(event) => setCounts({ ...counts, [row.product_id]: event.target.value })}
+              />
+            </label>
+            <p>
+              Expected {expected} · Scanned {scanned} · Left to count{' '}
+              {Math.max(0, expected - Number(count))}
+            </p>
+            {needsScans && <p>Scan the returned cars to identify which serials are missing.</p>}
+            {missingForModel.length > 0 && (
+              <details>
+                <summary>Serials still missing for {row.name}</summary>
+                <ul>
+                  {missingForModel.map((unit) => (
+                    <li key={unit.serial_code}>{unit.serial_code}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {scanned > 0 && (
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() => {
+                  for (const serial of serials[row.product_id])
+                    chosen.current.delete(serial.toUpperCase());
+                  setReturns([...chosen.current.values()]);
+                }}
+              >
+                Clear scans for {row.name}
+              </button>
+            )}
+          </div>
+        ))}
       </div>
+      {rows.some((row) => row.short) && !superAdmin && (
+        <p>Ask the super admin to review the missing cars before closing this event.</p>
+      )}
+      {superAdmin && missing.length > 0 && !rows.some((row) => row.needsScans) && (
+        <div className="event-missing" key={missingJson}>
+          <label className="check-row">
+            <input type="checkbox" name="confirmedMissing" value={missingJson} required />
+            Mark {missing.length} {missing.length === 1 ? 'car' : 'cars'} as missing
+          </label>
+          <label>
+            Reason for missing cars
+            <textarea name="missingReason" minLength={2} maxLength={500} required />
+          </label>
+          <p>
+            Missing cars will stay out of sale stock. Only the cars you counted as returned will go
+            back to inventory.
+          </p>
+        </div>
+      )}
     </>
   );
 }
@@ -587,7 +654,19 @@ export function EventsPage() {
     );
 
   const data = detail.data!;
-  const { event, stock, sales, expenses, cashSales, upiSales, cashExpenses, upiExpenses } = data;
+  const {
+    event,
+    stock,
+    sales,
+    expenses,
+    cashSales,
+    upiSales,
+    cashExpenses,
+    upiExpenses,
+    cashAdjustments,
+    cashAdjustmentPaise,
+    expectedUnits,
+  } = data;
   const addEntry = async (fields: Record<string, unknown>, key: string) => {
     await mutate(`/admin/events/${id}/entries`, { ...fields, entryId: key }, csrfToken);
     detail.reload();
@@ -725,8 +804,15 @@ export function EventsPage() {
               UPI sales {money(upiSales)} · UPI expenses {money(upiExpenses)}
             </li>
             <li>
-              Expected closing cash {money(event.cash_float_paise + cashSales - cashExpenses)}
+              Expected closing cash{' '}
+              {money(event.cash_float_paise + cashSales - cashExpenses + cashAdjustmentPaise)}
             </li>
+            {cashAdjustments.map((adjustment) => (
+              <li key={adjustment.id}>
+                {adjustment.delta_paise > 0 ? 'Cash added' : 'Cash removed'}{' '}
+                {money(Math.abs(adjustment.delta_paise))} · {adjustment.reason}
+              </li>
+            ))}
             <li>Expected net UPI {money(upiSales - upiExpenses)}</li>
             <li>
               Sales less event expenses {money(cashSales + upiSales - cashExpenses - upiExpenses)}
@@ -746,15 +832,33 @@ export function EventsPage() {
           <h2>Event stock</h2>
           {stock.length ? (
             <ul>
-              {stock.map((row) => (
-                <li key={row.product_id}>
-                  {row.name} ({row.sku}) · Taken {row.taken} · Sold {row.sold} ·{' '}
-                  {event.closed_at ? 'Returned' : 'Remaining'} {row.taken - row.sold}
-                </li>
-              ))}
+              {stock.map((row) => {
+                const missing =
+                  event.closing?.missingUnits?.filter(
+                    (unit) => unit.product_id === row.product_id,
+                  ) || [];
+                return (
+                  <li key={row.product_id}>
+                    {row.name} ({row.sku}) · Taken {row.taken} · Sold {row.sold} ·{' '}
+                    {event.closed_at ? 'Returned' : 'Remaining'}{' '}
+                    {event.closing?.countedStock?.[row.product_id] ?? row.taken - row.sold}
+                    {!!missing.length && (
+                      <ul>
+                        <li>
+                          Missing {missing.length} ·{' '}
+                          {missing.map((unit) => unit.serial_code).join(', ')}
+                        </li>
+                      </ul>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p>No stock taken yet.</p>
+          )}
+          {event.closing?.missingReason && (
+            <p>Reason for missing cars · {event.closing.missingReason}</p>
           )}
         </section>
         {!event.closed_at && (
@@ -856,6 +960,73 @@ export function EventsPage() {
                 <Payment />
               </EntryForm>
             </details>
+            {superAdmin && (
+              <details className="event-manual">
+                <summary>Correct event stock or cash</summary>
+                <EntryForm
+                  title="Return a car to shop stock"
+                  button="Remove car from event"
+                  save={(fields, key) =>
+                    addEntry(
+                      {
+                        kind: 'stock-release',
+                        serialCode: value(fields, 'serialCode'),
+                        reason: value(fields, 'reason'),
+                      },
+                      key,
+                    )
+                  }
+                >
+                  <p>Use this for an unsold car that was added to the event by mistake.</p>
+                  <label>
+                    Scan serial to remove from event
+                    <input
+                      name="serialCode"
+                      maxLength={80}
+                      required
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') e.preventDefault();
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Reason for stock correction
+                    <input name="reason" minLength={2} maxLength={500} required />
+                  </label>
+                </EntryForm>
+                <EntryForm
+                  title="Add or remove cash"
+                  button="Save cash adjustment"
+                  save={(fields, key) =>
+                    addEntry(
+                      {
+                        kind: 'cash-adjustment',
+                        direction: value(fields, 'direction'),
+                        amountPaise: rupeesToPaise(fields.get('amount')),
+                        reason: value(fields, 'reason'),
+                      },
+                      key,
+                    )
+                  }
+                >
+                  <p>
+                    Record money put into or taken out of the cash box outside a sale or expense.
+                  </p>
+                  <label>
+                    Cash movement
+                    <select name="direction">
+                      <option value="in">Cash added</option>
+                      <option value="out">Cash removed</option>
+                    </select>
+                  </label>
+                  <Amount name="amount" label="Cash adjustment (₹)" minimum={0.01} />
+                  <label>
+                    Reason for cash adjustment
+                    <input name="reason" minLength={2} maxLength={500} required />
+                  </label>
+                </EntryForm>
+              </details>
+            )}
           </>
         )}
         <section className="panel billing-form">
@@ -907,12 +1078,21 @@ export function EventsPage() {
                       stock.map((row) => [row.product_id, Number(fields.get(row.product_id))]),
                     ),
                     returnedSerials: JSON.parse(value(fields, 'returnedSerials')) as unknown,
+                    missingSerials: JSON.parse(
+                      value(fields, 'confirmedMissing') || '[]',
+                    ) as unknown,
+                    missingReason: value(fields, 'missingReason'),
                   },
                   key,
                 );
               }}
             >
-              <EventReturns stock={stock} eventId={event.id} />
+              <EventReturns
+                stock={stock}
+                eventId={event.id}
+                expectedUnits={expectedUnits}
+                superAdmin={superAdmin}
+              />
               <Amount name="cash" label="Counted closing cash (₹)" />
               <Amount name="upi" label="Actual net UPI (₹)" minimum={-1000000} />
               <label>

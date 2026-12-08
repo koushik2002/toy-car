@@ -1765,15 +1765,18 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const hash = await argon2.hash(password, { type: argon2.argon2id });
     const ownerId = randomUUID();
     const sellerId = randomUUID();
+    const managerId = randomUUID();
     const customerId = randomUUID();
     const ownerEmail = `billing-owner-${randomUUID()}@example.com`;
     const sellerEmail = `billing-seller-${randomUUID()}@example.com`;
+    const managerEmail = `billing-manager-${randomUUID()}@example.com`;
     const customerEmail = `billing-customer-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
        VALUES($1,'Billing Owner',$2,$5,'super_admin',now()),
-         ($3,'Billing Seller',$4,$5,'seller',now())`,
-      [ownerId, ownerEmail, sellerId, sellerEmail, hash],
+         ($3,'Billing Seller',$4,$5,'seller',now()),
+         ($6,'Billing Manager',$7,$5,'admin',now())`,
+      [ownerId, ownerEmail, sellerId, sellerEmail, hash, managerId, managerEmail],
     );
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
@@ -1795,6 +1798,12 @@ suite('production catalogue and identity against PostgreSQL', () => {
       headers: origin,
       payload: { email: sellerEmail, password },
     });
+    const managerLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: origin,
+      payload: { email: managerEmail, password },
+    });
     const customerLogin = await app.inject({
       method: 'POST',
       url: '/api/auth/login',
@@ -1811,6 +1820,11 @@ suite('production catalogue and identity against PostgreSQL', () => {
       ...origin,
       cookie: String(sellerLogin.headers['set-cookie']).split(';')[0],
       'x-csrf-token': sellerLogin.json().csrfToken,
+    };
+    const managerHeaders = {
+      ...origin,
+      cookie: String(managerLogin.headers['set-cookie']).split(';')[0],
+      'x-csrf-token': managerLogin.json().csrfToken,
     };
     const customerHeaders = {
       ...origin,
@@ -2110,11 +2124,11 @@ suite('production catalogue and identity against PostgreSQL', () => {
 
     const eventId = randomUUID();
     const eventPath = `/api/admin/events/${eventId}`;
-    const entry = (payload: Record<string, unknown>) =>
+    const entry = (payload: Record<string, unknown>, headers = ownerHeaders) =>
       app.inject({
         method: 'POST',
         url: `${eventPath}/entries`,
-        headers: ownerHeaders,
+        headers,
         payload: { entryId: randomUUID(), ...payload },
       });
     const created = await app.inject({
@@ -2137,10 +2151,10 @@ suite('production catalogue and identity against PostgreSQL', () => {
     await pool.query(
       `INSERT INTO catalogue_products
         (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
-       VALUES($1,$2,'Event Model','Acme','Billing',10000,10000,3,now(),true)`,
+       VALUES($1,$2,'Event Model','Acme','Billing',10000,10000,4,now(),true)`,
       [eventProduct, `EVENT-${eventProduct}`],
     );
-    for (let index = 0; index < 3; index++)
+    for (let index = 0; index < 4; index++)
       await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
         randomUUID(),
         eventProduct,
@@ -2150,11 +2164,34 @@ suite('production catalogue and identity against PostgreSQL', () => {
       entryId: randomUUID(),
       kind: 'stock',
       productId: eventProduct,
-      quantity: 3,
+      quantity: 4,
     };
     const reserved = await entry(stockEntry);
     expect(reserved.statusCode, reserved.body).toBe(200);
     expect((await entry(stockEntry)).statusCode).toBe(200);
+    const stockRelease = {
+      kind: 'stock-release',
+      serialCode: `${eventProduct}-3`,
+      reason: 'Packed by mistake',
+    };
+    expect((await entry(stockRelease, managerHeaders)).statusCode).toBe(403);
+    const released = await entry(stockRelease);
+    expect(released.statusCode, released.body).toBe(200);
+    const cashIn = {
+      kind: 'cash-adjustment',
+      direction: 'in',
+      amountPaise: 2000,
+      reason: 'Added change',
+    };
+    const cashOut = {
+      kind: 'cash-adjustment',
+      direction: 'out',
+      amountPaise: 500,
+      reason: 'Removed change',
+    };
+    expect((await entry(cashIn, managerHeaders)).statusCode).toBe(403);
+    expect((await entry(cashIn)).statusCode).toBe(200);
+    expect((await entry(cashOut)).statusCode).toBe(200);
     const secondProduct = randomUUID();
     const secondSku = `EVENT-SECOND-${secondProduct}`;
     await pool.query(
@@ -2169,7 +2206,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const stock = async () =>
       (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [eventProduct]))
         .rows[0].available;
-    expect(await stock()).toBe(0);
+    expect(await stock()).toBe(1);
     const sale = (method: string, headers = ownerHeaders, key = randomUUID(), quantity = 1) =>
       app.inject({
         method: 'POST',
@@ -2196,7 +2233,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(retry.json().invoice.id).toBe(cashSale.json().invoice.id);
     expect((await sale('upi')).statusCode).toBe(201);
     expect((await sale('cash', ownerHeaders, randomUUID(), 2)).statusCode).toBe(409);
-    expect(await stock()).toBe(0);
+    expect(await stock()).toBe(1);
     expect(
       (
         await entry({
@@ -2210,7 +2247,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const closing = {
       kind: 'close',
       countedStock: { [eventProduct]: 1, [secondProduct]: 1 },
-      cashPaise: 63000,
+      cashPaise: 64500,
       upiPaise: 11800,
       note: '',
     };
@@ -2221,7 +2258,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect((await entry({ ...closing, cashPaise: 15000 })).statusCode).toBe(409);
     const closed = await entry(closing);
     expect(closed.statusCode, closed.body).toBe(200);
-    expect(await stock()).toBe(1);
+    expect(await stock()).toBe(2);
     expect((await sale('cash')).statusCode).toBe(409);
     const detail = await app.inject({ method: 'GET', url: eventPath, headers: ownerHeaders });
     expect(detail.json()).toMatchObject({
@@ -2244,6 +2281,19 @@ suite('production catalogue and identity against PostgreSQL', () => {
       cashSales: 59000,
       upiSales: 11800,
       cashExpenses: 1000,
+      cashAdjustmentPaise: 1500,
+    });
+    const edit = await app.inject({
+      method: 'PATCH',
+      url: eventPath,
+      headers: ownerHeaders,
+      payload: { cashFloatPaise: 5100 },
+    });
+    expect(edit.statusCode, edit.body).toBe(200);
+    const afterEdit = await app.inject({ method: 'GET', url: eventPath, headers: ownerHeaders });
+    expect(afterEdit.json().event).toMatchObject({
+      cash_float_paise: 5100,
+      closing: { cashCounted: 64500, cashDifference: -100 },
     });
     const pdfPath = `${eventPath}/report.pdf`;
     const pdf = await app.inject({ method: 'GET', url: pdfPath, headers: ownerHeaders });

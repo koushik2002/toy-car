@@ -535,6 +535,18 @@
   border-top: 1px solid var(--line);
   padding-block: 10px;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+.event-missing {
+  margin-block: 12px;
+  padding: 14px;
+  background: #271c25;
+  border: 1px solid #71515d;
+  border-radius: 8px;
+}
+.event-missing .check-row {
+  color: var(--text);
+  font-size: 14px;
 }
 .event-stock-group ul {
   padding: 0;

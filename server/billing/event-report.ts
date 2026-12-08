@@ -14,7 +14,18 @@ const dateTime = new Intl.DateTimeFormat('en-IN', {
 const money = (paise: number) => currency.format(paise / 100).replace(/\s/g, ' ');
 
 export function renderEventReport(report: EventReport) {
-  const { event, stock, sales, expenses, cashSales, upiSales, cashExpenses, upiExpenses } = report;
+  const {
+    event,
+    stock,
+    sales,
+    expenses,
+    cashSales,
+    upiSales,
+    cashExpenses,
+    upiExpenses,
+    cashAdjustments,
+    cashAdjustmentPaise,
+  } = report;
   const doc = new PDFDocument({
     size: 'A4',
     margin: 48,
@@ -45,7 +56,14 @@ export function renderEventReport(report: EventReport) {
   doc.text(
     `Sales less event expenses: ${money(cashSales + upiSales - cashExpenses - upiExpenses)}`,
   );
-  doc.text(`Expected closing cash: ${money(event.cash_float_paise + cashSales - cashExpenses)}`);
+  doc.text(
+    `Expected closing cash: ${money(event.cash_float_paise + cashSales - cashExpenses + cashAdjustmentPaise)}`,
+  );
+  for (const row of cashAdjustments) {
+    doc.text(
+      `${row.delta_paise > 0 ? 'Cash added' : 'Cash removed'}: ${money(Math.abs(row.delta_paise))} - ${row.reason}`,
+    );
+  }
   doc.text(`Expected net UPI: ${money(upiSales - upiExpenses)}`);
   if (event.closing) {
     doc.text(
@@ -55,6 +73,8 @@ export function renderEventReport(report: EventReport) {
       `Actual net UPI: ${money(event.closing.upiCounted)}   |   UPI difference: ${money(event.closing.upiDifference)}`,
     );
     if (event.closing.note) doc.text(`Closing note: ${event.closing.note}`);
+    if (event.closing.missingReason)
+      doc.text(`Missing stock reason: ${event.closing.missingReason}`);
   }
 
   section('Stock by product');
@@ -65,6 +85,10 @@ export function renderEventReport(report: EventReport) {
     doc.text(
       `Taken: ${item.taken}   |   Sold: ${item.sold}   |   ${event.closed_at ? 'Returned' : 'Remaining'}: ${event.closing?.countedStock?.[item.product_id] ?? remaining}`,
     );
+    const missing =
+      event.closing?.missingUnits?.filter((unit) => unit.product_id === item.product_id) || [];
+    if (missing.length)
+      doc.text(`Missing ${missing.length}: ${missing.map((unit) => unit.serial_code).join(', ')}`);
   }
 
   section(`Sales and invoices (${sales.length})`);
