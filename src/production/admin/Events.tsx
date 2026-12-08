@@ -26,6 +26,7 @@ type EventRecord = {
 type EventUnit = { product_id: string; serial_code: string };
 type EventDetail = {
   event: EventRecord;
+  cashiers?: string[];
   stock: {
     product_id: string;
     sku: string;
@@ -422,11 +423,13 @@ function EventSaleItems({
     const productId = model.product_id;
     const quantity = scanner.input.current?.form?.elements.namedItem(productId);
     if (!(quantity instanceof HTMLInputElement)) return;
-    if (Number(quantity.value) >= Number(quantity.max))
+    const matched = [...scanned.current.values()].filter((id) => id === productId).length;
+    const fillsExisting = !!serialCode && Number(quantity.value) > matched;
+    if (!fillsExisting && Number(quantity.value) >= Number(quantity.max))
       throw new Error(`All available ${model.name} cars are already on this bill.`);
-    quantity.stepUp();
+    if (!fillsExisting) quantity.stepUp();
     if (serialCode) {
-      scanned.current.set(code, serialCode);
+      scanned.current.set(code, productId);
       setSerials((current) => ({
         ...current,
         [productId]: [...(current[productId] || []), serialCode],
@@ -512,7 +515,8 @@ function EventReturns({
   return (
     <>
       <p>
-        Scan the unsold cars that came back, or enter the count by model. Enter 0 if none came back.
+        Scan each numbered car that came back. Enter a count for cars without serial labels, or
+        enter 0 if none came back.
       </p>
       {stock.some((row) => row.taken > row.sold) && (
         <EventScanInput scanner={scanner} label="Scan a car to return" />
@@ -593,7 +597,7 @@ function EventReturns({
 export function EventsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { csrfToken, superAdmin } = useRole();
+  const { csrfToken, superAdmin, seller } = useRole();
   const [editing, setEditing] = useState(false);
   const [task, setTask] = useState<'take' | 'sell' | 'return'>('take');
   const list = useResource<{ items: EventRecord[] }>(id ? null : '/admin/events');
@@ -606,35 +610,37 @@ export function EventsPage() {
     return (
       <>
         <PageHeading title="EVENTS" />
-        <EntryForm
-          title="Create an event"
-          button="Create event"
-          save={async (fields, key) => {
-            await mutate(
-              '/admin/events',
-              {
-                id: key,
-                name: value(fields, 'name'),
-                eventDate: value(fields, 'date'),
-                cashFloatPaise: rupeesToPaise(fields.get('float')),
-              },
-              csrfToken,
-            );
-            navigate(`/admin/events/${key}`);
-          }}
-        >
-          <label>
-            Event name
-            <input name="name" required minLength={2} maxLength={120} />
-          </label>
-          <label>
-            Event date
-            <input name="date" type="date" required />
-          </label>
-          <Amount name="float" label="Opening cash float (₹)" />
-        </EntryForm>
+        {!seller && (
+          <EntryForm
+            title="Create an event"
+            button="Create event"
+            save={async (fields, key) => {
+              await mutate(
+                '/admin/events',
+                {
+                  id: key,
+                  name: value(fields, 'name'),
+                  eventDate: value(fields, 'date'),
+                  cashFloatPaise: rupeesToPaise(fields.get('float')),
+                },
+                csrfToken,
+              );
+              navigate(`/admin/events/${key}`);
+            }}
+          >
+            <label>
+              Event name
+              <input name="name" required minLength={2} maxLength={120} />
+            </label>
+            <label>
+              Event date
+              <input name="date" type="date" required />
+            </label>
+            <Amount name="float" label="Opening cash float (₹)" />
+          </EntryForm>
+        )}
         <section className="panel billing-form">
-          <h2>Event history</h2>
+          <h2>{seller ? 'Your assigned events' : 'Event history'}</h2>
           {list.data?.items.length ? (
             <ul>
               {list.data.items.map((event) => (
@@ -672,6 +678,82 @@ export function EventsPage() {
     detail.reload();
   };
   const available = stock.filter((row) => row.taken > row.sold);
+  const sale =
+    !event.closed_at && available.length > 0 ? (
+      <EntryForm
+        title="Make a sale"
+        button="Issue event invoice"
+        save={async (fields, key) => {
+          if (Number(fields.get('pendingScans')))
+            throw new Error('Wait for the scanner to finish.');
+          const items = available
+            .map((row) => ({
+              productId: row.product_id,
+              quantity: Number(fields.get(row.product_id)),
+              serialCodes: JSON.parse(
+                value(fields, `serialCodes:${row.product_id}`) || '[]',
+              ) as string[],
+              tracked: row.serial_tracking,
+              name: row.name,
+            }))
+            .filter((row) => row.quantity > 0);
+          if (!items.length) throw new Error('Add at least one car to the bill.');
+          const unscanned = items.find(
+            (row) => row.tracked && row.quantity !== row.serialCodes.length,
+          );
+          if (unscanned) throw new Error(`Scan each ${unscanned.name} on this bill.`);
+          const result = await mutate<{ invoice: { id: string } }>(
+            '/billing/invoices',
+            {
+              channel: 'offline',
+              eventId: id,
+              customerName: value(fields, 'customer') || 'Walk-in customer',
+              paymentMethod: value(fields, 'method'),
+              items: items.map(({ productId, quantity, serialCodes }) => ({
+                productId,
+                quantity,
+                serialCodes,
+              })),
+              idempotencyKey: key,
+            },
+            csrfToken,
+          );
+          if (seller) navigate(`/admin/billing/invoices/${result.invoice.id}`);
+          else detail.reload();
+        }}
+      >
+        <p>
+          Scan each numbered car the customer is buying. You can enter a quantity first, then scan
+          those cars.
+        </p>
+        <EventSaleItems key={id} products={available} eventId={id} />
+        <label>
+          Customer name (optional)
+          <input name="customer" minLength={2} maxLength={200} />
+        </label>
+        <Payment />
+      </EntryForm>
+    ) : (
+      <div className="panel">
+        <h2>Make a sale</h2>
+        <p>
+          {event.closed_at
+            ? 'This event is closed.'
+            : 'Add cars to this event before making a sale.'}
+        </p>
+      </div>
+    );
+  if (seller)
+    return (
+      <>
+        <PageHeading title={event.name}>
+          <Link className="btn" to="/admin/events">
+            Your events
+          </Link>
+        </PageHeading>
+        <div className="event-workspace">{sale}</div>
+      </>
+    );
   return (
     <>
       <PageHeading title={event.name}>
@@ -739,6 +821,44 @@ export function EventsPage() {
               to keyboard mode with Enter after each scan. Click the scan box, then aim at the car’s
               Tiny Kars label.
             </p>
+          </details>
+        )}
+        {superAdmin && !event.closed_at && (
+          <details className="event-manual">
+            <summary>Manage event cashiers</summary>
+            <p>
+              {data.cashiers?.length
+                ? `Assigned sellers · ${data.cashiers.join(', ')}`
+                : 'No sellers assigned yet.'}
+            </p>
+            <EntryForm
+              title="Assign a seller to this event"
+              button="Save cashier access"
+              save={async (fields) => {
+                await send(
+                  'PUT',
+                  `/admin/events/${event.id}/cashier`,
+                  {
+                    email: value(fields, 'cashier'),
+                    assigned: value(fields, 'access') === 'grant',
+                  },
+                  csrfToken,
+                );
+                detail.reload();
+              }}
+            >
+              <label>
+                Seller email
+                <input name="cashier" type="email" required maxLength={320} />
+              </label>
+              <label>
+                Event access
+                <select name="access">
+                  <option value="grant">Allow event billing</option>
+                  <option value="revoke">Remove access</option>
+                </select>
+              </label>
+            </EntryForm>
           </details>
         )}
         {editing && (
@@ -866,7 +986,7 @@ export function EventsPage() {
             <section id="event-take" hidden={task !== 'take'}>
               <EventStockBatch save={addEntry} />
               <details className="event-manual">
-                <summary>Enter stock quantity manually</summary>
+                <summary>Add stock without scanning</summary>
                 <EntryForm
                   title="Add stock by model"
                   button="Reserve event stock"
@@ -887,53 +1007,7 @@ export function EventsPage() {
               </details>
             </section>
             <section id="event-sell" hidden={task !== 'sell'}>
-              {available.length > 0 ? (
-                <EntryForm
-                  title="Make a sale"
-                  button="Issue event invoice"
-                  save={async (fields, key) => {
-                    if (Number(fields.get('pendingScans')))
-                      throw new Error('Wait for the scanner to finish.');
-                    const items = available
-                      .map((row) => ({
-                        productId: row.product_id,
-                        quantity: Number(fields.get(row.product_id)),
-                        serialCodes: JSON.parse(
-                          value(fields, `serialCodes:${row.product_id}`) || '[]',
-                        ) as string[],
-                      }))
-                      .filter((row) => row.quantity > 0);
-                    if (!items.length)
-                      throw new Error('Enter the quantity of at least one product.');
-                    await mutate(
-                      '/billing/invoices',
-                      {
-                        channel: 'offline',
-                        eventId: id,
-                        customerName: value(fields, 'customer') || 'Walk-in customer',
-                        paymentMethod: value(fields, 'method'),
-                        items,
-                        idempotencyKey: key,
-                      },
-                      csrfToken,
-                    );
-                    detail.reload();
-                  }}
-                >
-                  <p>Scan the cars the customer is buying, or enter quantities by model.</p>
-                  <EventSaleItems key={id} products={available} eventId={id} />
-                  <label>
-                    Customer name (optional)
-                    <input name="customer" minLength={2} maxLength={200} />
-                  </label>
-                  <Payment />
-                </EntryForm>
-              ) : (
-                <div className="panel">
-                  <h2>Make a sale</h2>
-                  <p>Add cars to this event before making a sale.</p>
-                </div>
-              )}
+              {sale}
             </section>
             <details className="event-manual">
               <summary>Record an expense</summary>

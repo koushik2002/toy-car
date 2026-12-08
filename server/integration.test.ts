@@ -2166,6 +2166,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
       kind: 'stock',
       productId: eventProduct,
       quantity: 4,
+      serialCodes: [0, 1, 2, 3].map((index) => `${eventProduct}-${index}`),
     };
     const reserved = await entry(stockEntry);
     expect(reserved.statusCode, reserved.body).toBe(200);
@@ -2220,7 +2221,11 @@ suite('production catalogue and identity against PostgreSQL', () => {
           idempotencyKey: key,
           customerName: 'Event collector',
           items: [
-            { productId: eventProduct, quantity },
+            {
+              productId: eventProduct,
+              quantity,
+              serialCodes: [`${eventProduct}-${method === 'cash' ? 0 : 1}`],
+            },
             ...(method === 'cash' ? [{ productId: secondProduct, quantity: 2 }] : []),
           ],
         },
@@ -2232,7 +2237,21 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(cashSale.statusCode, cashSale.body).toBe(201);
     const retry = await sale('cash', ownerHeaders, cashKey);
     expect(retry.json().invoice.id).toBe(cashSale.json().invoice.id);
-    expect((await sale('upi')).statusCode).toBe(201);
+    const cashierAccess = await app.inject({
+      method: 'PUT',
+      url: `${eventPath}/cashier`,
+      headers: ownerHeaders,
+      payload: { email: sellerEmail, assigned: true },
+    });
+    expect(cashierAccess.statusCode, cashierAccess.body).toBe(200);
+    const cashierEvent = await app.inject({
+      method: 'GET',
+      url: eventPath,
+      headers: sellerHeaders,
+    });
+    expect(cashierEvent.statusCode).toBe(200);
+    expect(cashierEvent.json()).not.toHaveProperty('cashSales');
+    expect((await sale('upi', sellerHeaders)).statusCode).toBe(201);
     expect((await sale('cash', ownerHeaders, randomUUID(), 2)).statusCode).toBe(409);
     expect(await stock()).toBe(1);
     expect(
@@ -2248,6 +2267,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const closing = {
       kind: 'close',
       countedStock: { [eventProduct]: 1, [secondProduct]: 1 },
+      returnedSerials: { [eventProduct]: [`${eventProduct}-2`] },
       cashPaise: 64500,
       upiPaise: 11800,
       note: '',

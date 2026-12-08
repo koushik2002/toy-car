@@ -107,6 +107,9 @@ export function BillingPage() {
   const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '' });
   const [cart, setCart] = useState({ lines: [] as Line[], message: '', failed: false });
   const { lines } = cart;
+  const serialsNeeded = lines.some(
+    (line) => line.product?.serialTracking && line.serialCodes.length !== line.quantity,
+  );
   const setLines = (updateLines: (lines: Line[]) => Line[]) =>
     setCart((current) => ({ ...current, lines: updateLines(current.lines) }));
   const [payment, setPayment] = useState('cash');
@@ -170,7 +173,10 @@ export function BillingPage() {
       if (serial && current.lines.some((line) => line.serialCodes.includes(serial)))
         return { ...current, message: 'This barcode is already in the cart.', failed: true };
       const existing = current.lines.find((line) => line.product?.id === product.id);
-      const quantity = Math.max(existing?.quantity || 0, existing?.serialCodes.length || 0) + 1;
+      const currentQuantity = existing?.quantity || 0;
+      const quantity = serial
+        ? Math.max(currentQuantity, (existing?.serialCodes.length || 0) + 1)
+        : currentQuantity + 1;
       if (quantity > Math.min(100, product.available))
         return {
           ...current,
@@ -227,7 +233,7 @@ export function BillingPage() {
 
   async function generate(event: FormEvent) {
     event.preventDefault();
-    if (pending || busy) return;
+    if (pending || busy || serialsNeeded) return;
     setError('');
     const ready = lines.filter((line) => line.product || (line.custom && line.name.trim()));
     if (!ready.length) {
@@ -546,9 +552,18 @@ export function BillingPage() {
                     {error}
                   </p>
                 )}
+                {serialsNeeded && (
+                  <p role="status">Scan each numbered car before generating the bill.</p>
+                )}
                 <button
                   className="btn btn-primary full"
-                  disabled={busy || pending > 0 || !lines.length || active.data?.settings === null}
+                  disabled={
+                    busy ||
+                    pending > 0 ||
+                    !lines.length ||
+                    serialsNeeded ||
+                    active.data?.settings === null
+                  }
                 >
                   <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
                 </button>

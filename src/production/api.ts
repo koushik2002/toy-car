@@ -128,6 +128,7 @@ export interface OrderRequest {
 }
 
 export interface OrderDetail extends OrderSummary {
+  packingSerials?: string[];
   address: Partial<{
     recipientName: string;
     phone: string;

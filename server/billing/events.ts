@@ -96,6 +96,14 @@ export async function lockOpenEvent(client: PoolClient, id: string) {
   return result.rows[0];
 }
 
+export async function isEventCashier(client: Pool | PoolClient, eventId: string, sellerId: string) {
+  const result = await client.query(
+    'SELECT 1 FROM billing_event_sellers WHERE event_id=$1 AND seller_id=$2',
+    [eventId, sellerId],
+  );
+  return Boolean(result.rowCount);
+}
+
 async function eventStock(client: PoolClient, id: string) {
   return (
     await client.query<Stock>(
@@ -237,42 +245,23 @@ async function moveStock(
   if (serialCodes.length && !product.serial_tracking)
     conflict('This product does not have individual serial labels.');
   if (product.serial_tracking) {
-    if (delta < 0 && serialCodes.length > -delta)
-      conflict('There are more scanned serials than the event quantity.');
-    let exactIds: string[] = [];
-    if (delta < 0 && serialCodes.length) {
-      const exact = await client.query<{ id: string }>(
-        `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
-          AND serial_code=ANY($2::text[]) ORDER BY id FOR UPDATE`,
-        [productId, serialCodes],
-      );
-      if (exact.rowCount !== serialCodes.length)
-        conflict('A scanned serial is frozen, sold, reserved, or belongs to another product.');
-      exactIds = exact.rows.map((unit) => unit.id);
-      await client.query(
-        "UPDATE inventory_units SET state='reserved',sale_reference=$2 WHERE id=ANY($1::uuid[])",
-        [exactIds, eventId],
-      );
-    }
-    const remaining = delta < 0 ? -delta - exactIds.length : 0;
+    if (delta < 0 && serialCodes.length !== -delta)
+      conflict('Scan every numbered car before taking it to the event.');
     const transfer =
       delta < 0
-        ? remaining
-          ? await client.query(
-              `UPDATE inventory_units SET state='reserved',sale_reference=$2
-               WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
-                 AND NOT(id=ANY($4::uuid[])) ORDER BY created_at,id LIMIT $3 FOR UPDATE)`,
-              [productId, eventId, remaining, exactIds],
-            )
-          : { rowCount: 0 }
+        ? await client.query(
+            `UPDATE inventory_units SET state='reserved',sale_reference=$2
+             WHERE product_id=$1 AND state='available' AND serial_code=ANY($3::text[])`,
+            [productId, eventId, serialCodes],
+          )
         : await client.query(
             `UPDATE inventory_units SET state='available',sale_reference=NULL
              WHERE product_id=$1 AND sale_reference=$2 AND state='reserved'
                AND ($3::text[] IS NULL OR serial_code=ANY($3::text[]))`,
             [productId, eventId, serialCodes.length ? serialCodes : null],
           );
-    if ((transfer.rowCount || 0) + exactIds.length !== Math.abs(delta))
-      conflict('Serial stock needs to be reconciled.');
+    if (transfer.rowCount !== Math.abs(delta))
+      conflict('A serial is unavailable or the physical stock needs to be reconciled.');
   }
   const id = randomUUID();
   await client.query(
@@ -285,7 +274,17 @@ async function moveStock(
 export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
   const roles = ['admin', 'super_admin'] as const;
   app.get('/api/admin/events', { schema: { tags } }, async (request, reply) => {
-    if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+    const session = await requireIdentityRole(pool, request, reply, auth, [...roles, 'seller']);
+    if (!session) return reply;
+    if (session.user.role === 'seller') {
+      const result = await pool.query(
+        `SELECT e.id,e.name,e.event_date::text,e.closed_at FROM billing_events e
+         JOIN billing_event_sellers a ON a.event_id=e.id WHERE a.seller_id=$1 AND e.closed_at IS NULL
+         ORDER BY e.event_date DESC,e.name`,
+        [session.user.id],
+      );
+      return { items: result.rows };
+    }
     const result = await pool.query(
       `SELECT ${eventColumns} FROM billing_events
        ORDER BY closed_at IS NULL DESC,event_date DESC,created_at DESC`,
@@ -335,10 +334,78 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
     '/api/admin/events/:id',
     { schema: { tags, params } },
     async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles, 'seller']);
+      if (!session) return reply;
+      const seller = session.user.role === 'seller';
+      if (seller && !(await isEventCashier(pool, request.params.id, session.user.id)))
+        return reply.code(403).send({ error: { message: 'You are not assigned to this event.' } });
       const report = await loadEvent(pool, request.params.id);
       if (!report) return reply.code(404).send({ error: { message: 'Event not found.' } });
-      return report;
+      if (seller) {
+        const { id, name, event_date, closed_at } = report.event;
+        return { event: { id, name, event_date, closed_at }, stock: report.stock };
+      }
+      const cashiers = await pool.query<{ email: string }>(
+        `SELECT u.email FROM billing_event_sellers a JOIN identity_users u ON u.id=a.seller_id
+         WHERE a.event_id=$1 AND u.role='seller' ORDER BY u.email`,
+        [request.params.id],
+      );
+      return { ...report, cashiers: cashiers.rows.map((row) => row.email) };
+    },
+  );
+  app.put<{ Params: { id: string }; Body: { email: string; assigned: boolean } }>(
+    '/api/admin/events/:id/cashier',
+    {
+      schema: {
+        params,
+        body: shape({
+          email: { type: 'string', format: 'email', maxLength: 320 },
+          assigned: { type: 'boolean' },
+        }),
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await lockOpenEvent(client, request.params.id);
+        const {
+          rows: [seller],
+        } = await client.query<{ id: string }>(
+          "SELECT id FROM identity_users WHERE lower(email)=lower($1) AND role='seller'",
+          [request.body.email],
+        );
+        if (!seller) conflict('Enter the email of an existing seller account.');
+        const values = [request.params.id, seller.id];
+        if (request.body.assigned)
+          await client.query(
+            'INSERT INTO billing_event_sellers(event_id,seller_id) VALUES($1,$2) ON CONFLICT DO NOTHING',
+            values,
+          );
+        else
+          await client.query(
+            'DELETE FROM billing_event_sellers WHERE event_id=$1 AND seller_id=$2',
+            values,
+          );
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+         VALUES($1,$2,'event.cashier_assignment',$3,$4,$5)`,
+          [
+            randomUUID(),
+            session.user.id,
+            request.params.id,
+            request.id,
+            JSON.stringify({ sellerId: seller.id, assigned: request.body.assigned }),
+          ],
+        );
+        await client.query('COMMIT');
+        return { saved: true };
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
     },
   );
   app.patch<{
@@ -612,6 +679,15 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           )
             conflict('Count and reconcile every unsold product before closing.');
           const expectedUnits = await eventUnits(client, id);
+          if (
+            stock.some(
+              (row) =>
+                row.serial_tracking &&
+                b.countedStock[row.product_id] !==
+                  (b.returnedSerials?.[row.product_id]?.length || 0),
+            )
+          )
+            conflict('Scan every numbered car that came back before closing.');
           const unitsByCode = new Map(
             expectedUnits.map((unit) => [unit.serial_code, unit.product_id]),
           );

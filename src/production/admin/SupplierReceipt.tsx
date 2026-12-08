@@ -123,6 +123,7 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
   async function receive(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!source || !reviewed || busy) return;
+    const fields = new FormData(event.currentTarget);
     setBusy(true);
     setMessage('');
     try {
@@ -138,7 +139,16 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
             }),
       }));
       setResult(
-        await mutate('/admin/supplier-receipts', { fileHash: source.hash, items }, csrfToken),
+        await mutate(
+          '/admin/supplier-receipts',
+          {
+            fileHash: source.hash,
+            items,
+            supplier: String(fields.get('supplier') || '').trim(),
+            invoiceReference: String(fields.get('invoiceReference') || '').trim(),
+          },
+          csrfToken,
+        ),
       );
       onDone();
     } catch (error) {
@@ -154,7 +164,7 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
         <>
           <p role="status">
             {result.alreadyReceived
-              ? 'This PDF has already been received.'
+              ? 'This supplier invoice has already been received.'
               : `${result.units} cars received. Their unique labels are ready to print.`}
           </p>
           <div className="cr-editor-actions">
@@ -188,6 +198,16 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
           )}
           {source && (
             <form onSubmit={receive}>
+              <div className="billing-field-grid">
+                <label>
+                  Supplier name
+                  <input name="supplier" required minLength={2} maxLength={160} />
+                </label>
+                <label>
+                  Supplier invoice number
+                  <input name="invoiceReference" required maxLength={120} />
+                </label>
+              </div>
               <p>
                 Match each line to a Tiny Kars SKU or create a new model. Enter the number of cars
                 in this delivery.

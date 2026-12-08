@@ -403,9 +403,15 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
       )
         return reply;
       const order = await detail(pool, request.params.id);
-      return order
-        ? reply.header('Cache-Control', 'no-store').send({ order })
-        : fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      if (!order) return fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const serials = await pool.query<{ serial_code: string }>(
+        `SELECT u.serial_code FROM commerce_order_item_units u
+         JOIN commerce_order_items i ON i.id=u.order_item_id WHERE i.order_id=$1 ORDER BY u.serial_code`,
+        [request.params.id],
+      );
+      return reply.header('Cache-Control', 'no-store').send({
+        order: { ...order, packingSerials: serials.rows.map((unit) => unit.serial_code) },
+      });
     },
   );
 
@@ -417,6 +423,7 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
       courier?: string;
       trackingNumber?: string;
       recipient?: string;
+      packingSerials?: string[];
       idempotencyKey: string;
     };
   }>(
@@ -438,6 +445,12 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
             courier: { type: 'string', maxLength: 100 },
             trackingNumber: { type: 'string', maxLength: 100 },
             recipient: { type: 'string', maxLength: 120 },
+            packingSerials: {
+              type: 'array',
+              maxItems: 10000,
+              uniqueItems: true,
+              items: { type: 'string', minLength: 1, maxLength: 80 },
+            },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -480,6 +493,26 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
           else if (transitions[order.rows[0].status] !== status) result = 'invalid';
           else if (cancelPending.rowCount && status !== 'delivered') result = 'blocked';
           else {
+            if (status === 'shipped') {
+              const assigned = await client.query<{ serial_code: string }>(
+                `SELECT u.serial_code FROM commerce_order_item_units u JOIN commerce_order_items i
+                 ON i.id=u.order_item_id WHERE i.order_id=$1`,
+                [request.params.id],
+              );
+              const scanned = new Set(request.body.packingSerials || []);
+              if (
+                scanned.size !== assigned.rows.length ||
+                assigned.rows.some((row) => !scanned.has(row.serial_code))
+              ) {
+                await client.query('ROLLBACK');
+                return fail(
+                  reply,
+                  409,
+                  'PACKING_SCAN_REQUIRED',
+                  'Scan the exact cars assigned to this order before shipping.',
+                );
+              }
+            }
             const courier = request.body.courier?.trim() || '';
             const tracking = request.body.trackingNumber?.trim() || '';
             const recipient = request.body.recipient?.trim() || '';
@@ -524,9 +557,17 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
                 ],
               );
             await client.query(
-              `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-            VALUES($1,$2,'order.status_changed',$3,$4)`,
-              [randomUUID(), session.user.id, request.params.id, request.id],
+              `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+            VALUES($1,$2,'order.status_changed',$3,$4,$5)`,
+              [
+                randomUUID(),
+                session.user.id,
+                request.params.id,
+                request.id,
+                JSON.stringify(
+                  status === 'shipped' ? { packingSerials: request.body.packingSerials || [] } : {},
+                ),
+              ],
             );
             result = 'updated';
           }

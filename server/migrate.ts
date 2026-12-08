@@ -32,6 +32,7 @@ const migrations = [
   new URL('./billing/005_event_reconciliation.sql', import.meta.url),
   new URL('./billing/006_online_invoice_queue.sql', import.meta.url),
   new URL('./catalogue/008_supplier_receipts.sql', import.meta.url),
+  new URL('./catalogue/009_store_workflows.sql', import.meta.url),
 ];
 
 export async function migrate(pool: pg.Pool) {

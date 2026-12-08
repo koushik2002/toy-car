@@ -31,7 +31,7 @@ const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][]
   ['inventory', 'Inventory', Boxes, managers],
   ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
   ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
-  ['events', 'Events', CalendarDays, managers],
+  ['events', 'Events', CalendarDays, ['seller', ...managers]],
   ['customers', 'Collectors', Users, managers],
   ['offers', 'Offers & shipping', Tags, managers],
   ['finance', 'Loyalty & refunds', Wallet, managers],

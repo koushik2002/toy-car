@@ -4,7 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import type { ServerConfig } from '../config.js';
-import { lockOpenEvent } from './events.js';
+import { isEventCashier, lockOpenEvent } from './events.js';
 import {
   exposeSettings,
   issueOnlineInvoice,
@@ -609,8 +609,12 @@ export async function registerBillingRoutes(
       ]);
       if (!session) return reply;
       const b = request.body;
-      if (b.eventId && session.user.role === 'seller')
-        return fail(reply, 403, 'FORBIDDEN', 'Only admins can issue event invoices.');
+      if (
+        b.eventId &&
+        session.user.role === 'seller' &&
+        !(await isEventCashier(pool, b.eventId, session.user.id))
+      )
+        return fail(reply, 403, 'FORBIDDEN', 'You are not assigned to this event.');
       if (
         b.eventId &&
         (b.channel !== 'offline' ||
@@ -676,7 +680,16 @@ export async function registerBillingRoutes(
             .code(invoice.created ? 201 : 200)
             .send({ invoice: await invoiceDetail(client, invoice.id) });
         }
-        if (b.eventId) await lockOpenEvent(client, b.eventId);
+        if (b.eventId) {
+          await lockOpenEvent(client, b.eventId);
+          if (
+            session.user.role === 'seller' &&
+            !(await isEventCashier(client, b.eventId, session.user.id))
+          ) {
+            await client.query('ROLLBACK');
+            return fail(reply, 403, 'FORBIDDEN', 'You are not assigned to this event.');
+          }
+        }
         const settings = await client.query<SettingsRow>(
           'SELECT * FROM billing_settings WHERE active=true FOR SHARE',
         );
@@ -775,9 +788,9 @@ export async function registerBillingRoutes(
           }
           if (product.serial_tracking) {
             const requestedCodes = item.serialCodes || [];
-            if (requestedCodes.length > item.quantity)
+            if (requestedCodes.length !== item.quantity)
               throw Object.assign(
-                new Error(`${product.name} has more scanned serials than the billed quantity.`),
+                new Error(`Scan each ${product.name} you are selling before issuing the bill.`),
                 { httpStatus: 400, publicCode: 'SERIAL_QUANTITY_MISMATCH' },
               );
             const exact = requestedCodes.length
@@ -804,29 +817,7 @@ export async function registerBillingRoutes(
                    WHERE id=ANY($1::uuid[])`,
                 [exactIds, number],
               );
-            const remaining = item.quantity - exactIds.length;
-            const automatic = remaining
-              ? await client.query<{ id: string; serial_code: string }>(
-                  `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
-                      WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1
-                        AND (($4::text IS NULL AND state='available') OR
-                             (state='reserved' AND sale_reference=$4))
-                        AND NOT (id=ANY($5::uuid[]))
-                        ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3)
-                      RETURNING id,serial_code`,
-                  [product.id, number, remaining, b.eventId ?? null, exactIds],
-                )
-              : { rows: [], rowCount: 0 };
-            const sold = [...exact.rows, ...automatic.rows];
-            if (sold.length !== item.quantity)
-              throw Object.assign(
-                new Error(`${product.name} serial inventory needs reconciliation.`),
-                {
-                  httpStatus: 409,
-                  publicCode: 'SERIAL_STOCK_MISMATCH',
-                },
-              );
-            lines[lines.length - 1].units = sold.map((unit) => ({
+            lines[lines.length - 1].units = exact.rows.map((unit) => ({
               id: unit.id,
               serialCode: unit.serial_code,
             }));

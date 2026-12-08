@@ -22,12 +22,16 @@ export async function registerSupplierReceipts(
   pool: Pool,
   auth: IdentityConfig,
 ) {
-  app.post<{ Body: { fileHash: string; items: Line[] } }>(
+  app.post<{
+    Body: { fileHash: string; supplier: string; invoiceReference: string; items: Line[] };
+  }>(
     '/api/admin/supplier-receipts',
     {
       schema: {
         body: line({
           fileHash: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+          supplier: text(160),
+          invoiceReference: { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' },
           items: {
             type: 'array',
             minItems: 1,
@@ -55,6 +59,8 @@ export async function registerSupplierReceipts(
       ]);
       if (!session) return reply;
       const { fileHash, items } = request.body;
+      const supplier = request.body.supplier.trim().replace(/\s+/g, ' ');
+      const invoiceReference = request.body.invoiceReference.trim().replace(/\s+/g, ' ');
       const actor = session.user.id;
       const total = items.reduce((sum, item) => sum + item.quantity, 0);
       if (total > 1000)
@@ -64,9 +70,9 @@ export async function registerSupplierReceipts(
         await client.query('BEGIN');
         const receiptId = randomUUID();
         const receipt = await client.query(
-          `INSERT INTO catalogue_supplier_receipts(id,file_sha256,received_by) VALUES($1,$2,$3)
-         ON CONFLICT(file_sha256) DO NOTHING`,
-          [receiptId, fileHash, actor],
+          `INSERT INTO catalogue_supplier_receipts(id,file_sha256,received_by,supplier_key,invoice_key)
+           VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+          [receiptId, fileHash, actor, supplier.toLowerCase(), invoiceReference.toLowerCase()],
         );
         if (!receipt.rowCount) {
           await client.query('COMMIT');
@@ -88,15 +94,13 @@ export async function registerSupplierReceipts(
         const invalidSku = existingSkus.find((sku) => !bySku.get(sku)?.serial_tracking);
         if (invalidSku) {
           await client.query('ROLLBACK');
-          return reply
-            .code(409)
-            .send({
-              error: {
-                message: bySku.has(invalidSku)
-                  ? `Enable unique serial tracking for ${invalidSku} before receiving it.`
-                  : `SKU ${invalidSku} was not found. Check the code or choose New model.`,
-              },
-            });
+          return reply.code(409).send({
+            error: {
+              message: bySku.has(invalidSku)
+                ? `Enable unique serial tracking for ${invalidSku} before receiving it.`
+                : `SKU ${invalidSku} was not found. Check the code or choose New model.`,
+            },
+          });
         }
         for (const item of items) {
           if (
@@ -104,11 +108,9 @@ export async function registerSupplierReceipts(
             [item.name, item.brand, item.series].some((field) => field.trim().length < 2)
           ) {
             await client.query('ROLLBACK');
-            return reply
-              .code(400)
-              .send({
-                error: { message: 'Enter a model name, brand and series for each new model.' },
-              });
+            return reply.code(400).send({
+              error: { message: 'Enter a model name, brand and series for each new model.' },
+            });
           }
         }
         const productIds: string[] = [];
@@ -170,7 +172,7 @@ export async function registerSupplierReceipts(
             actor,
             receiptId,
             request.id,
-            JSON.stringify({ productIds, units: total }),
+            JSON.stringify({ productIds, units: total, supplier, invoiceReference }),
           ],
         );
         await client.query('COMMIT');

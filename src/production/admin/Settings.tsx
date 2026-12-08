@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Barcode, Download, LockKeyhole, Printer, Search, UnlockKeyhole } from 'lucide-react';
-import { apiBase, dateTime, mutate, request } from '../api';
+import { apiBase, dateTime, mutate, request, send } from '../api';
 import { Badge, Empty, useUI } from '../ui';
 import { PageHeading, useRole } from './shared';
 
@@ -16,6 +16,13 @@ type Unit = {
   reprintCount: number;
   lastReprintedAt: string | null;
 };
+export type LabelLayout = {
+  brand: string;
+  website: string;
+  social: string;
+  width_mm: number;
+  height_mm: number;
+};
 
 export function SettingsPage() {
   const ui = useUI();
@@ -24,6 +31,47 @@ export function SettingsPage() {
   const [search, setSearch] = useState('');
   const [units, setUnits] = useState<Unit[] | null>(null);
   const [busy, setBusy] = useState('');
+  const [layout, setLayout] = useState<LabelLayout>();
+  const [savingLayout, setSavingLayout] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ layout: LabelLayout }>('/admin/unit-label-layout', {
+      signal: controller.signal,
+    }).then(
+      (result) => setLayout(result.layout),
+      (error: Error) => {
+        if (!controller.signal.aborted) ui.toast(error.message, true);
+      },
+    );
+    return () => controller.abort();
+    // Only fetch the saved template on entry.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function saveLayout(event: FormEvent) {
+    event.preventDefault();
+    if (!layout || savingLayout) return;
+    setSavingLayout(true);
+    await ui.run(
+      () => send('PUT', '/admin/unit-label-layout', layout, csrfToken),
+      'Label layout saved.',
+    );
+    setSavingLayout(false);
+  }
+
+  async function recover(unit: Unit) {
+    const reason = window.prompt(`Why is ${unit.serialCode} returning to stock?`)?.trim();
+    if (!reason) return;
+    setBusy(unit.id);
+    if (
+      await ui.run(
+        () => mutate(`/admin/units/${unit.id}/recover`, { reason }, csrfToken),
+        `${unit.serialCode} is available again.`,
+      )
+    )
+      await load();
+    setBusy('');
+  }
 
   async function load(value = search) {
     const result = await request<{ units: Unit[] }>(
@@ -168,6 +216,15 @@ export function SettingsPage() {
                             <UnlockKeyhole size={15} /> Unfreeze
                           </button>
                         )}
+                        {unit.state === 'missing' && (
+                          <button
+                            className="btn btn-small"
+                            disabled={busy === unit.id}
+                            onClick={() => void recover(unit)}
+                          >
+                            Return found car to stock
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -182,11 +239,66 @@ export function SettingsPage() {
           <h2>
             <Barcode size={18} /> Label templates
           </h2>
-          <p className="muted">
-            The supplied Tiny Kars barcode layout remains the active default. The free-form visual
-            template editor and direct printer profiles will be added here without changing issued
-            serial numbers.
-          </p>
+          {layout && (
+            <form onSubmit={(event) => void saveLayout(event)}>
+              <div className="billing-field-grid">
+                <label>
+                  Brand on label
+                  <input
+                    required
+                    maxLength={18}
+                    value={layout.brand}
+                    onChange={(event) => setLayout({ ...layout, brand: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Website line
+                  <input
+                    maxLength={25}
+                    value={layout.website}
+                    onChange={(event) => setLayout({ ...layout, website: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Social line
+                  <input
+                    maxLength={27}
+                    value={layout.social}
+                    onChange={(event) => setLayout({ ...layout, social: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Label width (mm)
+                  <input
+                    type="number"
+                    required
+                    min={40}
+                    max={100}
+                    value={layout.width_mm}
+                    onChange={(event) =>
+                      setLayout({ ...layout, width_mm: Number(event.target.value) })
+                    }
+                  />
+                </label>
+                <label>
+                  Label height (mm)
+                  <input
+                    type="number"
+                    required
+                    min={20}
+                    max={60}
+                    value={layout.height_mm}
+                    onChange={(event) =>
+                      setLayout({ ...layout, height_mm: Number(event.target.value) })
+                    }
+                  />
+                </label>
+              </div>
+              <button className="btn btn-primary" disabled={savingLayout}>
+                Save label layout
+              </button>
+            </form>
+          )}
         </section>
       </div>
     </>

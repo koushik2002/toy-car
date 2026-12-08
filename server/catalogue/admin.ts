@@ -80,7 +80,15 @@ const fields: Record<string, string> = {
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
 }
-function brandedUnitLabel(serialCode: string) {
+type LabelLayout = {
+  brand: string;
+  website: string;
+  social: string;
+  width_mm: number;
+  height_mm: number;
+};
+
+function brandedUnitLabel(serialCode: string, layout: LabelLayout) {
   const barcode = bwipjs.toSVG({
     bcid: 'code128',
     text: serialCode,
@@ -89,20 +97,21 @@ function brandedUnitLabel(serialCode: string) {
     includetext: false,
   });
   const encoded = Buffer.from(barcode).toString('base64');
-  const serial = serialCode.replace(
-    /[&<>"']/g,
-    (character) =>
-      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character]!,
-  );
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="25mm" viewBox="0 0 500 250">
+  const escape = (value: string) =>
+    value.replace(
+      /[&<>"']/g,
+      (character) =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character]!,
+    );
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${layout.width_mm}mm" height="${layout.height_mm}mm" viewBox="0 0 500 250">
     <rect width="500" height="250" rx="10" fill="#fff"/>
     <g fill="#111" font-family="Arial,Helvetica,sans-serif">
-      <text x="22" y="35" font-size="24" font-weight="800" font-style="italic">TINY KARS</text>
-      <text x="478" y="30" font-size="17" text-anchor="end">www.tinykars.com</text>
-      <text x="478" y="52" font-size="16" text-anchor="end">Insta: @tinykars</text>
+      <text x="22" y="35" font-size="24" font-weight="800" font-style="italic">${escape(layout.brand)}</text>
+      <text x="478" y="30" font-size="17" text-anchor="end">${escape(layout.website)}</text>
+      <text x="478" y="52" font-size="16" text-anchor="end">${escape(layout.social)}</text>
     </g>
     <image href="data:image/svg+xml;base64,${encoded}" x="26" y="62" width="448" height="135" preserveAspectRatio="none"/>
-    <text x="250" y="229" fill="#111" font-family="Arial,Helvetica,sans-serif" font-size="22" font-weight="700" text-anchor="middle">${serial}</text>
+    <text x="250" y="229" fill="#111" font-family="Arial,Helvetica,sans-serif" font-size="22" font-weight="700" text-anchor="middle">${escape(serialCode)}</text>
   </svg>`;
 }
 async function tx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
@@ -627,12 +636,133 @@ export async function registerAdminCatalogueRoutes(
         [request.params.id],
       );
       if (!row.rowCount) return fail(reply, 404, 'UNIT_NOT_FOUND', 'Physical unit not found.');
-      const svg = brandedUnitLabel(row.rows[0].serial_code);
+      const {
+        rows: [layout],
+      } = await pool.query<LabelLayout>(
+        'SELECT * FROM catalogue_unit_label_layout WHERE singleton=true',
+      );
+      const svg = brandedUnitLabel(row.rows[0].serial_code, layout);
       return reply
         .header('Content-Type', 'image/svg+xml')
         .header('Cache-Control', 'private, no-store')
         .header('Content-Disposition', `inline; filename="${row.rows[0].serial_code}.svg"`)
         .send(svg);
+    },
+  );
+
+  app.get('/api/admin/unit-label-layout', async (request, reply) => {
+    if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+    const {
+      rows: [layout],
+    } = await pool.query<LabelLayout>(
+      'SELECT * FROM catalogue_unit_label_layout WHERE singleton=true',
+    );
+    return { layout };
+  });
+
+  app.put<{ Body: LabelLayout }>(
+    '/api/admin/unit-label-layout',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['brand', 'website', 'social', 'width_mm', 'height_mm'],
+          properties: {
+            brand: { type: 'string', minLength: 1, maxLength: 18, pattern: '\\S' },
+            website: { type: 'string', maxLength: 25 },
+            social: { type: 'string', maxLength: 27 },
+            width_mm: { type: 'integer', minimum: 40, maximum: 100 },
+            height_mm: { type: 'integer', minimum: 20, maximum: 60 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const { brand, website, social, width_mm, height_mm } = request.body;
+      await tx(pool, async (client) => {
+        await client.query(
+          'UPDATE catalogue_unit_label_layout SET brand=$1,website=$2,social=$3,width_mm=$4,height_mm=$5 WHERE singleton=true',
+          [brand.trim(), website.trim(), social.trim(), width_mm, height_mm],
+        );
+        await audit(
+          client,
+          request,
+          'unit.label_layout_updated',
+          session.user.id,
+          session.user.id,
+          request.body,
+        );
+      });
+      return { saved: true };
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { reason: string } }>(
+    '/api/admin/units/:id/recover',
+    {
+      schema: {
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['reason'],
+          properties: { reason: { type: 'string', minLength: 3, maxLength: 500, pattern: '\\S' } },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const reason = request.body.reason.trim();
+      if (reason.length < 3)
+        return fail(reply, 400, 'REASON_REQUIRED', 'Enter a reason for returning the car.');
+      const saved = await tx(pool, async (client) => {
+        const {
+          rows: [unit],
+        } = await client.query<{ product_id: string; sale_reference: string }>(
+          "SELECT product_id,sale_reference FROM inventory_units WHERE id=$1 AND state='missing'",
+          [request.params.id],
+        );
+        if (!unit) return false;
+        await client.query('SELECT id FROM catalogue_products WHERE id=$1 FOR UPDATE', [
+          unit.product_id,
+        ]);
+        const restored = await client.query(
+          "UPDATE inventory_units SET state='available',sale_reference=NULL WHERE id=$1 AND state='missing' RETURNING id",
+          [request.params.id],
+        );
+        if (!restored.rowCount) return false;
+        const {
+          rows: [product],
+        } = await client.query<{ available: number }>(
+          'UPDATE catalogue_products SET available=available+1,updated_at=now() WHERE id=$1 RETURNING available',
+          [unit.product_id],
+        );
+        await client.query(
+          `INSERT INTO inventory_movements(id,product_id,unit_id,delta,after_available,reason,source_key,actor_id)
+         VALUES($1,$2,$3,1,$4,$5,$6,$7)`,
+          [
+            randomUUID(),
+            unit.product_id,
+            request.params.id,
+            product.available,
+            reason,
+            `unit-recovery:${randomUUID()}`,
+            session.user.id,
+          ],
+        );
+        await audit(client, request, 'unit.recovered', session.user.id, request.params.id, {
+          eventId: unit.sale_reference,
+          reason,
+        });
+        return true;
+      });
+      if (!saved)
+        return fail(reply, 409, 'UNIT_NOT_MISSING', 'Only a missing car can be recovered.');
+      return { saved: true };
     },
   );
 

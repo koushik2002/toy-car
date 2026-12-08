@@ -23,10 +23,9 @@ the container. The staging configuration binds only `staging.tinykars.com`.
    the staging API environment and managed database access. Set `PROVISION_ADMIN=1` for
    `npm run admin:provision -- owner@example.com` and use the actual owner's email.
 5. Smoke-test R2 upload, login emails, catalogue, payments, seller/event billing and stock
-   reconciliation. Staging starts on incoming traffic and lets the container sleep after one
-   minute of inactivity. Incoming Razorpay webhooks can start it. Unsent notifications and
-   checkout expiry jobs wait for the next wake-up when the container sleeps. Open the staging
-   readiness endpoint before testing checkout and during notification retry tests.
+   reconciliation. A minute-by-minute Cron Trigger checks readiness through the internal container
+   binding. This keeps invoice, notification and checkout-expiry workers running during idle periods
+   and restarts the container if it has stopped. Incoming traffic also starts the container.
 6. For production, use a separate Worker and independent database, R2 bucket and provider secrets.
    Use the staging acceptance results, a database restore drill, approved live settlement and
    refund checks, and the client's billing sign-off before changing the apex Pages domain.

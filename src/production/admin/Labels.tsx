@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { Plus, Printer, Search, Trash2 } from 'lucide-react';
 import { apiBase, request } from '../api';
 import { Empty, useUI } from '../ui';
 import type { AdminProduct } from './Products';
 import { PageHeading } from './shared';
+import type { LabelLayout } from './Settings';
+import { useResource } from '../useResource';
 
 type Pick = {
   product: AdminProduct;
@@ -17,6 +19,9 @@ export function LabelsPage() {
   const [results, setResults] = useState<AdminProduct[]>([]);
   const [picks, setPicks] = useState<Pick[]>([]);
   const [printMode, setPrintMode] = useState<'a4' | 'thermal'>('thermal');
+  const layout = useResource<{ layout: LabelLayout }>('/admin/unit-label-layout');
+  const width = layout.data?.layout.width_mm ?? 50;
+  const height = layout.data?.layout.height_mm ?? 25;
   useEffect(() => {
     const id = setTimeout(() => {
       void request<{ items: AdminProduct[] }>(
@@ -119,7 +124,9 @@ export function LabelsPage() {
               value={printMode}
               onChange={(event) => setPrintMode(event.target.value as 'a4' | 'thermal')}
             >
-              <option value="thermal">Thermal label · 50 × 25 mm</option>
+              <option value="thermal">
+                Thermal label · {width} × {height} mm
+              </option>
               <option value="a4">A4 label sheet · 3 columns</option>
             </select>
           </label>
@@ -130,7 +137,13 @@ export function LabelsPage() {
         </div>
       </div>
       {labels.length ? (
-        <div className={`label-sheet ${printMode}`} aria-label="Label preview">
+        <div
+          className={`label-sheet ${printMode}`}
+          aria-label="Label preview"
+          style={
+            { '--label-width': `${width}mm`, '--label-height': `${height}mm` } as CSSProperties
+          }
+        >
           {labels.map((label) => (
             <figure key={label.key}>
               <img src={label.src} alt={`Barcode ${label.code}`} />

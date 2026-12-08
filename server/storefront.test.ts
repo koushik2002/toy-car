@@ -928,13 +928,53 @@ suite('storefront, account and operations features against PostgreSQL', () => {
       headers: seller.headers,
     });
     expect(active.json().settings).toMatchObject({ invoicePrefix: 'TKS', defaultTaxBps: 1800 });
+    const incomplete = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: seller.headers,
+      payload: { ...base, items: [{ productId, quantity: 1 }], idempotencyKey: randomUUID() },
+    });
+    expect(incomplete.json().error.code).toBe('SERIAL_QUANTITY_MISMATCH');
+    const layout = {
+      brand: 'TINY & KARS',
+      website: 'tinykars.com',
+      social: '@tinykars',
+      width_mm: 60,
+      height_mm: 30,
+    };
+    const layoutUpdate = (headers: typeof admin.headers) =>
+      app.inject({
+        method: 'PUT',
+        url: '/api/admin/unit-label-layout',
+        headers,
+        payload: layout,
+      });
+    expect((await layoutUpdate(seller.headers)).statusCode).toBe(403);
+    expect((await layoutUpdate(admin.headers)).statusCode).toBe(200);
+    const {
+      rows: [sampleUnit],
+    } = await pool.query<{ id: string; serial_code: string }>(
+      'SELECT id,serial_code FROM inventory_units WHERE product_id=$1 ORDER BY serial_code LIMIT 1',
+      [productId],
+    );
+    const label = await app.inject({
+      method: 'GET',
+      url: `/api/admin/units/${sampleUnit.id}/label.svg`,
+      headers: admin.headers,
+    });
+    expect(label.statusCode).toBe(200);
+    expect(label.body).toContain('width="60mm" height="30mm"');
+    expect(label.body).toContain('TINY &amp; KARS');
+    expect(label.body).toContain(sampleUnit.serial_code);
     const sellerBill = await app.inject({
       method: 'POST',
       url: '/api/billing/invoices',
       headers: seller.headers,
       payload: {
         ...base,
-        items: [{ productId, quantity: 1, hsn: '9503' }],
+        items: [
+          { productId, quantity: 1, hsn: '9503', serialCodes: [`BILL-${productId.slice(0, 8)}-1`] },
+        ],
         idempotencyKey: randomUUID(),
       },
     });
@@ -958,7 +998,7 @@ suite('storefront, account and operations features against PostgreSQL', () => {
         ...base,
         discountPaise: 20000,
         items: [
-          { productId, quantity: 1 },
+          { productId, quantity: 1, serialCodes: [`BILL-${productId.slice(0, 8)}-2`] },
           { name: 'Display case', unitPricePaise: 30000, quantity: 1 },
         ],
         idempotencyKey: randomUUID(),

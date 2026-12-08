@@ -190,6 +190,9 @@ export function OrderDeskDetail() {
   const [recipient, setRecipient] = useState('');
   const [note, setNote] = useState('');
   const [decisionNote, setDecisionNote] = useState('');
+  const [packingCode, setPackingCode] = useState('');
+  const [scannedPacking, setScannedPacking] = useState<string[]>([]);
+  const [packingMessage, setPackingMessage] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -201,10 +204,28 @@ export function OrderDeskDetail() {
   }, [id]);
   useEffect(() => {
     void load();
+    setScannedPacking([]);
+    setPackingCode('');
+    setPackingMessage('');
   }, [load]);
 
   if (error) return <ErrorPanel error={error} retry={() => void load()} />;
   if (!order) return <PageLoading label="Loading order…" />;
+  const packingSerials = order.packingSerials || [];
+  const packed = packingSerials.filter((serial) => scannedPacking.includes(serial)).length;
+  function scanPackingCode() {
+    const serial = packingSerials.find(
+      (value) => value.toUpperCase() === packingCode.trim().toUpperCase(),
+    );
+    setPackingCode('');
+    if (!serial) setPackingMessage('This car is not assigned to this order.');
+    else if (scannedPacking.includes(serial))
+      setPackingMessage('This car has already been scanned.');
+    else {
+      setScannedPacking([...scannedPacking, serial]);
+      setPackingMessage('Car verified.');
+    }
+  }
 
   async function advance(
     event: FormEvent,
@@ -220,14 +241,18 @@ export function OrderDeskDetail() {
             status,
             idempotencyKey: newKey(),
             ...(status === 'shipped'
-              ? { courier: courier.trim(), trackingNumber: tracking.trim() }
+              ? {
+                  courier: courier.trim(),
+                  trackingNumber: tracking.trim(),
+                  packingSerials: scannedPacking,
+                }
               : {}),
             ...(status === 'delivered' ? { recipient: recipient.trim() } : {}),
             ...(note.trim() ? { note: note.trim() } : {}),
           },
           csrfToken,
         );
-        setOrder(result.order);
+        setOrder({ ...result.order, packingSerials });
       },
       status === 'processing'
         ? 'Order moved to packing.'
@@ -494,6 +519,36 @@ export function OrderDeskDetail() {
             )}
             {order.status === 'processing' && manager && (
               <form onSubmit={(event) => void advance(event, 'shipped')}>
+                {!!packingSerials.length && (
+                  <div className="event-scan">
+                    <label>
+                      Scan a car for this order
+                      <input
+                        value={packingCode}
+                        autoComplete="off"
+                        maxLength={80}
+                        onChange={(event) => setPackingCode(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            scanPackingCode();
+                          }
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={scanPackingCode}
+                      disabled={!packingCode.trim()}
+                    >
+                      Verify car
+                    </button>
+                    <p role="status">
+                      {packed} of {packingSerials.length} verified. {packingMessage}
+                    </p>
+                  </div>
+                )}
                 <label>
                   Courier
                   <input
@@ -513,7 +568,10 @@ export function OrderDeskDetail() {
                     onChange={(event) => setTracking(event.target.value)}
                   />
                 </label>
-                <button className="btn btn-primary full" disabled={busy || !!openRequest}>
+                <button
+                  className="btn btn-primary full"
+                  disabled={busy || !!openRequest || packed !== packingSerials.length}
+                >
                   Mark shipped <ArrowRight size={16} />
                 </button>
               </form>

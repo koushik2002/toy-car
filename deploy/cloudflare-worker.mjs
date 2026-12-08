@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
 const port = 8080;
-const idleTimeout = 60 * 1000;
+const idleTimeout = 120 * 1000;
 const required = [
   'DATABASE_URL',
   'OUTBOX_ENCRYPTION_KEY',
@@ -101,6 +101,13 @@ export class TinyKarsContainer extends DurableObject {
 }
 
 export default {
+  async scheduled(_event, env) {
+    const response = await env.SHOP.getByName('store').fetch(
+      new Request(new URL('/api/health/ready', env.PUBLIC_WEB_URL)),
+    );
+    await response.body?.cancel();
+    if (!response.ok) throw new Error('Scheduled store wake-up failed.');
+  },
   async fetch(request, env) {
     if (new URL(request.url).origin !== env.PUBLIC_WEB_URL)
       return new Response('Unknown hostname', { status: 421 });

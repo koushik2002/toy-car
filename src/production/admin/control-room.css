@@ -349,15 +349,15 @@
 }
 .label-sheet.thermal figure {
   box-sizing: border-box;
-  width: 50mm;
-  height: 25mm;
+  width: var(--label-width, 50mm);
+  height: var(--label-height, 25mm);
   padding: 0;
   gap: 0;
   border: 0;
 }
 .label-sheet.thermal figure img {
-  width: 50mm;
-  height: 25mm;
+  width: var(--label-width, 50mm);
+  height: var(--label-height, 25mm);
   max-height: none;
 }
 .label-sheet.thermal figcaption {

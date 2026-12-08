@@ -201,6 +201,7 @@ test.describe('shopper', () => {
 
   test('places a server-priced test order and opens its confirmation', async ({
     page,
+    browser,
   }, testInfo) => {
     test.skip(testInfo.project.name === 'mobile', desktopOnly);
     const product = await findProduct(page, 'Blue Sports Car');
@@ -210,10 +211,37 @@ test.describe('shopper', () => {
     await expect(page.getByRole('button', { name: /Place test order/ })).toBeEnabled();
     await page.getByRole('button', { name: /Place test order/ }).click();
     await expect(page).toHaveURL(/\/account\/orders\/.+payment=confirmed/);
+    const orderId = new URL(page.url()).pathname.split('/').at(-1);
     await expect(page.getByText('PAYMENT CONFIRMED', { exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: /^TK-\d{4}-\d+$/ })).toBeVisible();
     await page.getByRole('link', { name: /View invoice TK-/ }).click();
     await expect(page.getByRole('link', { name: 'Download invoice' })).toBeVisible();
+    const manager = await browser.newContext({
+      baseURL: new URL(page.url()).origin,
+      storageState: authFile('superadmin'),
+    });
+    try {
+      const response = await manager.request.get(`/api/admin/orders/${orderId}`);
+      expect(response.ok()).toBeTruthy();
+      const { packingSerials } = (await response.json()).order;
+      expect(packingSerials).toHaveLength(1);
+      const packingPage = await manager.newPage();
+      await packingPage.goto(`/admin/orders/${orderId}`);
+      await packingPage.getByRole('button', { name: 'Start packing' }).click();
+      const scan = packingPage.getByLabel('Scan a car for this order');
+      const ship = packingPage.getByRole('button', { name: 'Mark shipped' });
+      await expect(ship).toBeDisabled();
+      await scan.fill('WRONG-CAR');
+      await scan.press('Enter');
+      await expect(packingPage.getByText(/not assigned to this order/)).toBeVisible();
+      await expect(ship).toBeDisabled();
+      await scan.fill(packingSerials[0]);
+      await scan.press('Enter');
+      await expect(packingPage.getByText(/1 of 1 verified/)).toBeVisible();
+      await expect(ship).toBeEnabled();
+    } finally {
+      await manager.close();
+    }
   });
 
   test('saves a model to the wishlist and removes it', async ({ page }, testInfo) => {
@@ -365,8 +393,8 @@ test.describe('control room (super admin)', () => {
   }, testInfo) => {
     const product = await findProduct(page, 'Blue Sports Car');
     const second = await findProduct(page, 'Nissan Skyline GT-R (R34)');
-    async function states() {
-      const response = await page.request.get(`/api/admin/products/${product.id}/units`);
+    async function states(productId = product.id) {
+      const response = await page.request.get(`/api/admin/products/${productId}/units`);
       expect(response.ok()).toBeTruthy();
       return (await response.json()).units as { serialCode: string; state: string }[];
     }
@@ -375,6 +403,11 @@ test.describe('control room (super admin)', () => {
       .slice(0, 4)
       .map((unit) => unit.serialCode);
     expect(codes).toHaveLength(4);
+    const secondCodes = (await states(second.id))
+      .filter((unit) => unit.state === 'available')
+      .slice(0, 2)
+      .map((unit) => unit.serialCode);
+    expect(secondCodes).toHaveLength(2);
     const name = `Collectors Expo ${unique()}`;
     await page.goto('/admin/events');
     await page.getByLabel('Event name').fill(name);
@@ -383,13 +416,13 @@ test.describe('control room (super admin)', () => {
     await page.getByRole('button', { name: 'Create event' }).click();
     await expect(page.getByRole('heading', { name })).toBeVisible();
     const packing = page.getByLabel('Scan a car to take');
-    for (const code of [...codes, codes[0]]) {
+    for (const code of [...codes, ...secondCodes, codes[0]]) {
       await packing.fill(code);
       await packing.press('Enter');
       await expect(packing).toHaveValue('');
     }
     await expect(page.getByText(/already on this packing list/)).toBeVisible();
-    await expect(page.getByRole('heading', { name: '4 cars to take' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '6 cars to take' })).toBeVisible();
     await page.screenshot({
       path: `artifacts/final-qa/event-packing-${testInfo.project.name}.png`,
       fullPage: true,
@@ -400,12 +433,6 @@ test.describe('control room (super admin)', () => {
       (await states()).filter((unit) => codes.includes(unit.serialCode)).map((unit) => unit.state),
     ).toEqual(['reserved', 'reserved', 'reserved', 'reserved']);
 
-    await page.getByText('Enter stock quantity manually', { exact: true }).click();
-    await page.getByLabel('Product name or SKU').fill(second.sku);
-    await page.getByRole('button', { name: 'Find product' }).click();
-    await page.getByLabel('Product to take').selectOption(second.id);
-    await page.getByLabel('Quantity to take').fill('2');
-    await page.getByRole('button', { name: 'Reserve event stock' }).click();
     await expect(page.getByText(/Taken 2 · Sold 0 · Remaining 2/)).toBeVisible();
     await expectNoHorizontalScroll(page);
 
@@ -420,7 +447,7 @@ test.describe('control room (super admin)', () => {
       await scanner.press('Enter');
     }
     await expect(sale.getByText('This car is already on the bill.')).toBeVisible();
-    await scanner.fill(second.sku);
+    await scanner.fill(secondCodes[0]);
     await scanner.press('Enter');
     await expect(sale.getByLabel(product.name)).toHaveValue('2');
     await expect(sale.getByLabel(second.name)).toHaveValue('1');
@@ -446,7 +473,9 @@ test.describe('control room (super admin)', () => {
     await expect(page.getByText(codes[3], { exact: true })).toBeVisible();
     await page.getByLabel('Mark 1 car as missing').check();
     await page.getByLabel('Reason for missing cars').fill('Missing during the final count');
-    await page.getByLabel(`Counted returns · ${second.name}`).fill('1');
+    await returned.fill(secondCodes[1]);
+    await returned.press('Enter');
+    await expect(page.getByLabel(`Counted returns · ${second.name}`)).toHaveValue('1');
     await page.getByLabel('Counted closing cash (₹)').fill('75');
     await page
       .getByLabel('Actual net UPI (₹)')
@@ -479,30 +508,40 @@ test.describe('control room (super admin)', () => {
     await counterScanner.press('Enter');
     await expect(page.getByText('This unit is missing.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Generate bill' })).toBeDisabled();
+    await page.goto('/admin/settings');
+    await page.getByLabel('Search unique serials').fill(codes[3]);
+    const found = page.getByRole('row').filter({ hasText: codes[3] });
+    page.once('dialog', (dialog) => void dialog.accept('Found while unpacking equipment'));
+    await found.getByRole('button', { name: 'Return found car to stock' }).click();
+    await expect(found.getByText('available', { exact: true })).toBeVisible();
   });
 
   test('receives a PDF as additional stock and prevents duplicate receipt', async ({ page }) => {
     const before = await findProduct(page, 'Blue Sports Car');
-    const buffer = await new Promise<Buffer>((resolve, reject) => {
-      const document = new PDFDocument();
-      const chunks: Buffer[] = [];
-      document.on('data', (chunk: Buffer) => chunks.push(chunk));
-      document.on('end', () => resolve(Buffer.concat(chunks)));
-      document.on('error', reject);
-      document.text(`Supplier invoice test ${unique()}`);
-      document.text('482916-P000001 Blue Sports Car Qty: 2');
-      document.end();
-    });
+    const makePdf = () =>
+      new Promise<Buffer>((resolve, reject) => {
+        const document = new PDFDocument();
+        const chunks: Buffer[] = [];
+        document.on('data', (chunk: Buffer) => chunks.push(chunk));
+        document.on('end', () => resolve(Buffer.concat(chunks)));
+        document.on('error', reject);
+        document.text(`Supplier invoice test ${unique()}`);
+        document.text('482916-P000001 Blue Sports Car Qty: 2');
+        document.end();
+      });
+    const invoiceReference = unique();
     await page.goto('/admin/products');
     const openReceipt = async () => {
       await page.getByRole('button', { name: 'Receive PDF' }).click();
       await page.getByLabel('Supplier invoice PDF').setInputFiles({
         name: 'supplier-invoice.pdf',
         mimeType: 'application/pdf',
-        buffer,
+        buffer: await makePdf(),
       });
       await expect(page.getByLabel('Tiny Kars SKU 1')).toHaveValue('482916-P000001');
       await expect(page.getByLabel('Quantity received 1')).toHaveValue('2');
+      await page.getByLabel('Supplier name').fill('Sample Supplier');
+      await page.getByLabel('Supplier invoice number').fill(invoiceReference);
     };
     await openReceipt();
     await expectNoHorizontalScroll(page);
@@ -535,7 +574,7 @@ test.describe('control room (super admin)', () => {
     await openReceipt();
     await page.getByLabel(/I checked these models and quantities/).check();
     await submit.click();
-    await expect(page.getByText('This PDF has already been received.')).toBeVisible();
+    await expect(page.getByText('This supplier invoice has already been received.')).toBeVisible();
     expect((await findProduct(page, 'Blue Sports Car')).available).toBe(before.available + 2);
   });
 
@@ -756,10 +795,30 @@ test.describe('seller billing desk', () => {
       await picker.fill('482916-P000001');
       await expect(page.getByRole('button', { name: /Blue Sports Car.*Add/ })).toBeVisible();
       await picker.press('Enter');
+      await expect(page.getByRole('button', { name: 'Generate bill' })).toBeDisabled();
+      const admin = await browser.newContext({
+        baseURL: new URL(page.url()).origin,
+        storageState: authFile('superadmin'),
+      });
+      try {
+        const model = await findProduct(await admin.newPage(), 'Blue Sports Car');
+        const response = await admin.request.get(`/api/admin/products/${model.id}/units`);
+        expect(response.ok()).toBeTruthy();
+        const serial = (await response.json()).units.find(
+          (unit: { state: string }) => unit.state === 'available',
+        ).serialCode;
+        const scanner = page.getByLabel('Scan barcode');
+        await scanner.fill(serial);
+        await scanner.press('Enter');
+        scannedSerials = [serial];
+        await expect(page.getByLabel('Item quantity 1')).toHaveValue('1');
+      } finally {
+        await admin.close();
+      }
     }
     await expect(page.getByText(/₹1,299 each/)).toBeVisible();
     await expect(page.getByRole('complementary', { name: 'Payment summary' })).toContainText(
-      scannedSerials.length ? '₹2,598' : '₹1,299',
+      scannedSerials.length === 2 ? '₹2,598' : '₹1,299',
     );
     await expectNoHorizontalScroll(page);
     await page.screenshot({
