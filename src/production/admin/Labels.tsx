@@ -1,7 +1,7 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { Plus, Printer, Search, Trash2 } from 'lucide-react';
 import { apiBase, request } from '../api';
-import { Empty, useUI } from '../ui';
+import { useUI } from '../ui';
 import type { AdminProduct } from './Products';
 import { PageHeading } from './shared';
 import type { LabelLayout } from './Settings';
@@ -152,7 +152,15 @@ export function LabelsPage() {
           ))}
         </div>
       ) : (
-        <Empty title="No labels yet" detail="Choose models to preview the sheet." />
+        <div className="panel">
+          <h2>Sample label preview</h2>
+          <img
+            src={`${apiBase}/admin/label-sample.svg`}
+            alt="Sample barcode 100001"
+            style={{ width: 'min(100%,340px)', background: 'white' }}
+          />
+          <p>Choose a model above to print actual labels.</p>
+        </div>
       )}
     </>
   );

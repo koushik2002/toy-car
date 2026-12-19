@@ -29,6 +29,12 @@ import { PageHeading } from './shared';
 
 type Dashboard = {
   todayOrders: number;
+  merchandiseSales30Paise: number;
+  knownCost30Paise: number;
+  knownGrossProfit30Paise: number;
+  unknownCostBills: number;
+  recordedPurchaseCost30Paise: number;
+  missingPieces: number;
   onlineRevenuePaise: number;
   averageOrderPaise: number;
   offlineRevenueTodayPaise: number;
@@ -65,6 +71,26 @@ export function DashboardPage() {
     return <ErrorPanel error={data.error || new Error('No data.')} retry={data.reload} />;
   const d = data.data;
   const metrics = [
+    [
+      'Merchandise sales · 30 days',
+      money(d.merchandiseSales30Paise),
+      IndianRupee,
+      '/admin/billing',
+    ],
+    [
+      'Recorded purchase costs · 30 days',
+      money(d.recordedPurchaseCost30Paise),
+      Boxes,
+      '/admin/purchases',
+    ],
+    [
+      'Known-cost gross profit · 30 days',
+      money(d.knownGrossProfit30Paise),
+      TrendingUp,
+      '/admin/billing',
+    ],
+    ['Bills missing cost data', d.unknownCostBills, ReceiptText, '/admin/billing'],
+    ['Missing pieces', d.missingPieces, Boxes, '/admin/inventory'],
     ['Today’s orders', d.todayOrders, ShoppingBag, '/admin/orders'],
     ['Online revenue', money(d.onlineRevenuePaise), IndianRupee, '/admin/orders'],
     ['Average order value', money(d.averageOrderPaise), TrendingUp, '/admin/orders'],
@@ -89,7 +115,10 @@ export function DashboardPage() {
   return (
     <>
       <PageHeading title="THE GARAGE, AT A GLANCE." />
-      <p className="muted">Every order, every model, every moving part. All in one place.</p>
+      <p className="muted">
+        Sales, purchases and stock. Gross profit covers invoices with complete cost records, before
+        unrecorded expenses and refunds. Bills with credit or void corrections are excluded.
+      </p>
       <div className="kpi-grid cr-kpi-grid">
         {metrics.map(([name, value, Icon, path]) => (
           <Link to={path} className="kpi" key={name}>

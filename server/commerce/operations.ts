@@ -69,9 +69,43 @@ export async function registerOperationsRoutes(
         WHERE o.channel='online' AND o.status<>'pending_payment'
         ORDER BY o.created_at DESC,o.id DESC LIMIT 6`,
     );
+    const {
+      rows: [shop],
+    } = await pool.query<{
+      sales: string;
+      knownSales: string;
+      knownCost: string;
+      unknownBills: number;
+      purchaseTotal: string;
+      missing: number;
+    }>(`
+      WITH invoice_cost AS (
+        SELECT b.id,b.subtotal_paise-b.discount_paise AS sale,
+          (SELECT SUM(u.purchase_price_paise)::bigint FROM billing_invoice_items i JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id) AS costs,
+          (SELECT SUM(i.quantity) FROM billing_invoice_items i WHERE i.invoice_id=b.id) AS pieces,
+          (SELECT COUNT(u.purchase_price_paise) FROM billing_invoice_items i JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id) AS known
+        FROM billing_invoices b
+        WHERE (b.created_at AT TIME ZONE 'Asia/Kolkata')::date >= (now() AT TIME ZONE 'Asia/Kolkata')::date-29
+        AND NOT EXISTS(SELECT 1 FROM billing_invoice_corrections c WHERE c.invoice_id=b.id AND c.kind IN ('credit_note','void_notice'))
+        AND (b.order_id IS NULL OR EXISTS(SELECT 1 FROM commerce_orders o WHERE o.id=b.order_id AND o.status IN ('paid','processing','shipped','out_for_delivery','delivered')))
+      )
+      SELECT COALESCE(sum(sale),0)::text AS sales,
+        COALESCE(sum(CASE WHEN pieces=known THEN sale ELSE 0 END),0)::text AS "knownSales",
+        COALESCE(sum(CASE WHEN pieces=known THEN costs ELSE 0 END),0)::text AS "knownCost",
+        count(*) FILTER (WHERE pieces IS NULL OR pieces<>known)::int AS "unknownBills",
+        (SELECT COALESCE(sum(i.quantity::bigint*i.purchase_price_paise),0)::text FROM catalogue_supplier_receipt_items i JOIN catalogue_supplier_receipts r ON r.id=i.receipt_id WHERE COALESCE(r.purchase_date,r.received_at::date)>=(now() AT TIME ZONE 'Asia/Kolkata')::date-29) AS "purchaseTotal",
+        (SELECT count(*)::int FROM inventory_units WHERE state='missing') AS missing
+      FROM invoice_cost
+    `);
     const t = totals.rows[0];
     return reply.header('Cache-Control', 'no-store').send({
       todayOrders: t.today_orders,
+      merchandiseSales30Paise: Number(shop.sales),
+      knownCost30Paise: Number(shop.knownCost),
+      knownGrossProfit30Paise: Number(shop.knownSales) - Number(shop.knownCost),
+      unknownCostBills: shop.unknownBills,
+      recordedPurchaseCost30Paise: Number(shop.purchaseTotal),
+      missingPieces: shop.missing,
       onlineRevenuePaise: Number(t.online_revenue),
       averageOrderPaise: t.online_orders
         ? Math.round(Number(t.online_revenue) / t.online_orders)

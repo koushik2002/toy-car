@@ -34,6 +34,9 @@ const AdminLayout = lazy(() =>
 const DashboardPage = lazy(() =>
   import('./admin/Dashboard').then((m) => ({ default: m.DashboardPage })),
 );
+const PurchasesPage = lazy(() =>
+  import('./admin/Purchases').then((m) => ({ default: m.PurchasesPage })),
+);
 const ProductsPage = lazy(() =>
   import('./admin/Products').then((m) => ({ default: m.ProductsPage })),
 );
@@ -188,6 +191,7 @@ function AppRoutes() {
         >
           <Route index element={<DashboardPage />} />
           <Route path="products" element={<ProductsPage />} />
+          <Route path="purchases" element={<PurchasesPage />} />
           <Route path="inventory" element={<InventoryPage />} />
           <Route path="orders" element={<OrdersPage />} />
           <Route path="orders/:id" element={<OrderDeskDetail />} />

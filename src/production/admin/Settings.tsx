@@ -1,7 +1,10 @@
+import { useSearchParams } from 'react-router-dom';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Barcode, Download, LockKeyhole, Printer, Search, UnlockKeyhole } from 'lucide-react';
 import { apiBase, dateTime, mutate, request, send } from '../api';
 import { Badge, Empty, useUI } from '../ui';
+import { HomepageSettings } from './HomepageSettings';
+import { LabelDesigner, cleanLayout, type LabelElement } from './LabelDesigner';
 import { PageHeading, useRole } from './shared';
 
 type Unit = {
@@ -22,17 +25,25 @@ export type LabelLayout = {
   social: string;
   width_mm: number;
   height_mm: number;
+  elements?: LabelElement[] | null;
 };
 
 export function SettingsPage() {
   const ui = useUI();
   const { csrfToken, superAdmin } = useRole();
-  const [q, setQ] = useState('');
+  const [params] = useSearchParams();
+  const [q, setQ] = useState(params.get('serial') ?? '');
   const [search, setSearch] = useState('');
   const [units, setUnits] = useState<Unit[] | null>(null);
   const [busy, setBusy] = useState('');
   const [layout, setLayout] = useState<LabelLayout>();
   const [savingLayout, setSavingLayout] = useState(false);
+  const [labelWarning, setLabelWarning] = useState('');
+  const [templateName, setTemplateName] = useState('');
+  const [editing, setEditing] = useState<Unit | null>(null);
+  const [newSerial, setNewSerial] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [editError, setEditError] = useState('');
   useEffect(() => {
     const controller = new AbortController();
     void request<{ layout: LabelLayout }>('/admin/unit-label-layout', {
@@ -50,10 +61,19 @@ export function SettingsPage() {
 
   async function saveLayout(event: FormEvent) {
     event.preventDefault();
-    if (!layout || savingLayout) return;
+    if (!layout || savingLayout || labelWarning) return;
     setSavingLayout(true);
     await ui.run(
-      () => send('PUT', '/admin/unit-label-layout', layout, csrfToken),
+      () =>
+        send(
+          'PUT',
+          '/admin/unit-label-layout',
+          {
+            ...cleanLayout(layout),
+            ...(templateName.trim() ? { templateName: templateName.trim() } : {}),
+          },
+          csrfToken,
+        ),
       'Label layout saved.',
     );
     setSavingLayout(false);
@@ -90,6 +110,32 @@ export function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
 
+  async function changeSerial(event: FormEvent) {
+    event.preventDefault();
+    if (!editing || busy) return;
+    setBusy(editing.id);
+    setEditError('');
+    try {
+      await send(
+        'PATCH',
+        `/admin/units/${editing.id}/serial`,
+        {
+          serialCode: newSerial.trim(),
+          previousSerial: editing.serialCode,
+          reason: editReason.trim(),
+        },
+        csrfToken,
+      );
+      ui.toast('Barcode changed. Print the replacement label.');
+      setQ(newSerial.trim().toUpperCase());
+      setEditing(null);
+      await load();
+    } catch (error) {
+      setEditError((error as Error).message);
+    } finally {
+      setBusy('');
+    }
+  }
   async function reprint(unit: Unit) {
     const popup = window.open('', '_blank');
     setBusy(unit.id);
@@ -128,6 +174,7 @@ export function SettingsPage() {
     <>
       <PageHeading title="SETTINGS" />
       <div className="billing-page">
+        <HomepageSettings />
         <section className="panel">
           <span className="eyebrow red">BARCODE CENTRE</span>
           <h2>Every physical car, individually traceable.</h2>
@@ -145,6 +192,57 @@ export function SettingsPage() {
             />
           </div>
         </section>
+        {editing && (
+          <section className="panel">
+            <h2>Change barcode</h2>
+            <p>
+              {editing.name} · {editing.sku}
+            </p>
+            <form onSubmit={changeSerial} className="billing-form">
+              <p>
+                Current barcode <strong>{editing.serialCode}</strong>
+              </p>
+              <label>
+                New barcode{' '}
+                <input
+                  required
+                  maxLength={80}
+                  pattern="[A-Za-z0-9_-]+"
+                  value={newSerial}
+                  onChange={(e) => setNewSerial(e.target.value)}
+                />
+              </label>
+              <label>
+                Reason{' '}
+                <input
+                  required
+                  minLength={2}
+                  maxLength={500}
+                  value={editReason}
+                  onChange={(e) => setEditReason(e.target.value)}
+                />
+              </label>
+              {editError && (
+                <p role="alert" className="form-error">
+                  {editError}
+                </p>
+              )}
+              <div className="billing-actions">
+                <button className="btn btn-primary" disabled={!!busy}>
+                  Save barcode
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!!busy}
+                  onClick={() => setEditing(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
         <section className="panel table-panel">
           <div className="table-wrap">
             <table>
@@ -183,6 +281,19 @@ export function SettingsPage() {
                     </td>
                     <td>
                       <div className="table-actions">
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          disabled={!!busy}
+                          onClick={() => {
+                            setEditing(unit);
+                            setNewSerial(unit.serialCode);
+                            setEditReason('');
+                            setEditError('');
+                          }}
+                        >
+                          Edit barcode
+                        </button>
                         <a
                           className="icon-btn"
                           href={`${apiBase}/admin/units/${unit.id}/label.svg`}
@@ -294,7 +405,13 @@ export function SettingsPage() {
                   />
                 </label>
               </div>
-              <button className="btn btn-primary" disabled={savingLayout}>
+              <LabelDesigner
+                layout={layout}
+                onChange={setLayout}
+                onWarning={setLabelWarning}
+                onTemplate={setTemplateName}
+              />
+              <button className="btn btn-primary" disabled={savingLayout || !!labelWarning}>
                 Save label layout
               </button>
             </form>

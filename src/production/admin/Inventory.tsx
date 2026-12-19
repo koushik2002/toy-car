@@ -5,6 +5,8 @@ import { apiBase, dateTime, mutate, request, send } from '../api';
 import { Badge, Empty, Modal, useUI } from '../ui';
 import { useResource } from '../useResource';
 import type { AdminProduct } from './Products';
+import { CountStock } from './CountStock';
+import { InventoryPieces } from './InventoryPieces';
 import { newKey, PageHeading, useRole } from './shared';
 
 type Movement = {
@@ -24,7 +26,9 @@ const reasons = ['Received', 'Damaged', 'Sold offline', 'Correction'];
 
 export function InventoryPage() {
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState<'stock' | 'log'>('stock');
+  const { superAdmin } = useRole();
+  const [counting, setCounting] = useState<AdminProduct | null>(null);
+  const [tab, setTab] = useState<'stock' | 'log' | 'pieces'>('stock');
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [low, setLow] = useState(params.get('low') === '1');
@@ -74,7 +78,15 @@ export function InventoryPage() {
           className={tab === 'stock' ? 'active' : ''}
           onClick={() => setTab('stock')}
         >
-          Stock by code {products.data && <span>{total}</span>}
+          Stock by model {products.data && <span>{total}</span>}
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === 'pieces'}
+          className={tab === 'pieces' ? 'active' : ''}
+          onClick={() => setTab('pieces')}
+        >
+          Individual pieces
         </button>
         <button
           role="tab"
@@ -109,78 +121,84 @@ export function InventoryPage() {
           </label>
         )}
       </div>
-      <div className="panel table-panel">
-        <div className="table-wrap">
-          {tab === 'stock' ? (
-            <table>
-              <thead>
-                <tr>
-                  <th>Code</th>
-                  <th>Model</th>
-                  <th>Website stock</th>
-                  <th>Alert threshold</th>
-                  <th>Adjust</th>
-                </tr>
-              </thead>
-              <tbody>
-                {products.data?.items.map((product) => (
-                  <StockRow
-                    key={product.id}
-                    product={product}
-                    onAdjust={() => setAdjusting(product)}
-                    onSerials={() => setSerials(product)}
-                    onSaved={products.reload}
-                  />
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <table>
-              <thead>
-                <tr>
-                  <th>When (IST)</th>
-                  <th>Code</th>
-                  <th>Before → After</th>
-                  <th>Reason</th>
-                  <th>Who</th>
-                </tr>
-              </thead>
-              <tbody>
-                {movements.data?.items.map((movement) => (
-                  <tr key={movement.id}>
-                    <td>{dateTime(movement.at)}</td>
-                    <td>
-                      {movement.sku}
-                      <small>{movement.name}</small>
-                    </td>
-                    <td>
-                      <b>{movement.before}</b> →{' '}
-                      <b className={movement.after < movement.before ? 'red' : 'saving'}>
-                        {movement.after}
-                      </b>
-                    </td>
-                    <td>{movement.reason}</td>
-                    <td>{movement.actor}</td>
+      {tab === 'pieces' ? (
+        <InventoryPieces search={search} />
+      ) : (
+        <div className="panel table-panel">
+          <div className="table-wrap">
+            {tab === 'stock' ? (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Code</th>
+                    <th>Model</th>
+                    <th>Website stock</th>
+                    <th>Alert threshold</th>
+                    <th>Adjust</th>
+                    {superAdmin && <th>Count stock</th>}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {products.data?.items.map((product) => (
+                    <StockRow
+                      key={product.id}
+                      product={product}
+                      onAdjust={() => setAdjusting(product)}
+                      onSerials={() => setSerials(product)}
+                      onSaved={products.reload}
+                      onCount={superAdmin ? () => setCounting(product) : undefined}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>When (IST)</th>
+                    <th>Code</th>
+                    <th>Before → After</th>
+                    <th>Reason</th>
+                    <th>Who</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {movements.data?.items.map((movement) => (
+                    <tr key={movement.id}>
+                      <td>{dateTime(movement.at)}</td>
+                      <td>
+                        {movement.sku}
+                        <small>{movement.name}</small>
+                      </td>
+                      <td>
+                        <b>{movement.before}</b> →{' '}
+                        <b className={movement.after < movement.before ? 'red' : 'saving'}>
+                          {movement.after}
+                        </b>
+                      </td>
+                      <td>{movement.reason}</td>
+                      <td>{movement.actor}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+          {(tab === 'stock' ? products : movements).loading && <p className="muted">Loading…</p>}
+          {(tab === 'stock' ? products.error : movements.error) && (
+            <Empty
+              title="This list could not be loaded"
+              detail={(tab === 'stock' ? products.error : movements.error)!.message}
+            />
+          )}
+          {tab === 'stock' && products.data && !products.data.items.length && (
+            <Empty title="Nothing matches this search" />
+          )}
+          {tab === 'log' && movements.data && !movements.data.items.length && (
+            <Empty title="No stock movements yet" />
           )}
         </div>
-        {(tab === 'stock' ? products : movements).loading && <p className="muted">Loading…</p>}
-        {(tab === 'stock' ? products.error : movements.error) && (
-          <Empty
-            title="This list could not be loaded"
-            detail={(tab === 'stock' ? products.error : movements.error)!.message}
-          />
-        )}
-        {tab === 'stock' && products.data && !products.data.items.length && (
-          <Empty title="Nothing matches this search" />
-        )}
-        {tab === 'log' && movements.data && !movements.data.items.length && (
-          <Empty title="No stock movements yet" />
-        )}
-      </div>
+      )}
       {tab === 'stock' && total > pageSize && (
         <div className="cr-pager">
           <button
@@ -201,6 +219,17 @@ export function InventoryPage() {
             Next <ArrowRight size={15} />
           </button>
         </div>
+      )}
+      {counting && (
+        <CountStock
+          product={counting}
+          onClose={() => setCounting(null)}
+          onSaved={() => {
+            setCounting(null);
+            products.reload();
+            movements.reload();
+          }}
+        />
       )}
       {adjusting && (
         <AdjustDialog
@@ -223,11 +252,13 @@ function StockRow({
   onAdjust,
   onSerials,
   onSaved,
+  onCount,
 }: {
   product: AdminProduct;
   onAdjust: () => void;
   onSerials: () => void;
   onSaved: () => void;
+  onCount?: () => void;
 }) {
   const ui = useUI();
   const { csrfToken } = useRole();
@@ -297,6 +328,13 @@ function StockRow({
           )}
         </div>
       </td>
+      {onCount && (
+        <td>
+          <button className="btn btn-small" type="button" onClick={onCount}>
+            Count stock
+          </button>
+        </td>
+      )}
     </tr>
   );
 }
@@ -315,6 +353,7 @@ function AdjustDialog({
   const [delta, setDelta] = useState(1);
   const [reason, setReason] = useState('Received');
   const [note, setNote] = useState('');
+  const [serialCodes, setSerialCodes] = useState('');
   const [busy, setBusy] = useState(false);
   // One key per dialog so a double-click or retry never applies the change twice.
   const [key] = useState(newKey);
@@ -323,6 +362,15 @@ function AdjustDialog({
     event.preventDefault();
     if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 100) {
       ui.toast('Enter a change between −100 and 100, not zero.', true);
+      return;
+    }
+    const selected = serialCodes.split(/[,\n\s]+/).filter(Boolean);
+    if (
+      product.serialTracking &&
+      delta < 0 &&
+      (selected.length !== -delta || new Set(selected).size !== selected.length)
+    ) {
+      ui.toast('Scan each exact piece to remove.', true);
       return;
     }
     if (after < 0) {
@@ -339,6 +387,7 @@ function AdjustDialog({
               delta,
               reason: `${reason}${note.trim() ? `: ${note.trim()}` : ''}`,
               idempotencyKey: key,
+              ...(delta < 0 && product.serialTracking ? { serialCodes: selected } : {}),
             },
             csrfToken,
           ),
@@ -381,6 +430,17 @@ function AdjustDialog({
           Additional note
           <input maxLength={400} value={note} onChange={(event) => setNote(event.target.value)} />
         </label>
+        {product.serialTracking && delta < 0 && (
+          <label>
+            Scan exact barcodes to remove
+            <textarea
+              value={serialCodes}
+              required
+              onChange={(e) => setSerialCodes(e.target.value)}
+              placeholder="One barcode per line"
+            />
+          </label>
+        )}
         {product.serialTracking && (
           <p className="muted">
             {delta > 0

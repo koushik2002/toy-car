@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import type { ServerConfig } from '../config.js';
+import { registerInvoiceRevisions } from './revisions.js';
 import { isEventCashier, lockOpenEvent } from './events.js';
 import {
   exposeSettings,
@@ -36,10 +37,14 @@ async function invoiceDetail(pool: Pool | PoolClient, id: string) {
   );
   if (!invoice.rowCount) return null;
   const items = await pool.query<Record<string, unknown>>(
-    `SELECT i.product_id,i.sku,i.name,i.hsn,i.quantity,i.unit_price_paise,i.line_total_paise,
+    `SELECT i.product_id,i.sku,i.name,i.hsn,i.quantity,i.unit_price_paise,i.line_total_paise,i.line_discount_paise,
        COALESCE((SELECT json_agg(u.serial_code ORDER BY u.serial_code)
          FROM billing_invoice_item_units u WHERE u.invoice_item_id=i.id),'[]'::json) AS serial_codes
        FROM billing_invoice_items i WHERE i.invoice_id=$1 ORDER BY i.id`,
+    [id],
+  );
+  const revisions = await pool.query(
+    'SELECT revision,reason,settled_delta_paise,accounting_review,created_at FROM billing_invoice_revisions WHERE invoice_id=$1 ORDER BY revision',
     [id],
   );
   const corrections = await pool.query<Record<string, unknown>>(
@@ -51,6 +56,7 @@ async function invoiceDetail(pool: Pool | PoolClient, id: string) {
     ...invoice.rows[0],
     items: items.rows,
     corrections: corrections.rows,
+    revisions: revisions.rows,
   };
 }
 
@@ -70,7 +76,7 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
       (item) => `<tr><td>${escapeHtml(item.name)}<small>${escapeHtml(item.sku)}</small></td>
         <td>${escapeHtml(item.hsn || '—')}</td><td>${escapeHtml(item.quantity)}</td>
         <td>₹${(Number(item.unit_price_paise) / 100).toFixed(2)}</td>
-        <td>₹${(Number(item.line_total_paise) / 100).toFixed(2)}</td></tr>`,
+        <td>₹${(Number(item.line_discount_paise ?? 0) / 100).toFixed(2)}</td><td>₹${((Number(item.line_total_paise) - Number(item.line_discount_paise ?? 0)) / 100).toFixed(2)}</td></tr>`,
     )
     .join('');
   const money = (value: unknown) => `₹${(Number(value) / 100).toFixed(2)}`;
@@ -81,15 +87,22 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
     bank_transfer: 'Bank transfer',
     online: 'Paid online',
     test: 'Local test payment',
+    split: 'Split payment',
   };
-  const payment = paymentWords[String(invoice.payment_method)] || invoice.payment_method;
+  const breakdown = invoice.payment_breakdown as Record<string, number> | null;
+  const payment = breakdown
+    ? Object.entries(breakdown)
+        .filter(([, amount]) => amount > 0)
+        .map(([method, amount]) => `${paymentWords[method]} ${money(amount)}`)
+        .join(' · ')
+    : paymentWords[String(invoice.payment_method)] || invoice.payment_method;
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoice_number)}</title>
 <style>@page{size:A4;margin:14mm}body{font:13px Arial,sans-serif;color:#18212d;margin:0}header{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}h1,h2,p{margin:4px 0}.customer{padding:20px 0}table{width:100%;border-collapse:collapse}th,td{padding:9px;border:1px solid #dbe0e6;text-align:left}th{background:#f2f4f7}small{display:block;color:#526072}.totals{width:320px;margin:20px 0 0 auto}.totals p{display:flex;justify-content:space-between}.grand{border-top:2px solid;padding-top:8px;font-size:17px}footer{text-align:center;margin-top:30px}@media print{button{display:none}}</style></head><body>
 <header><div><h1>${escapeHtml(settings.legalName)}</h1><p>${settings.gstin ? `GSTIN: ${escapeHtml(settings.gstin)}` : 'GST not registered'}</p></div>
 <div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoice.created_at)}</p><p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p></div></header>
 <section class="customer"><small>BILL TO</small><h2>${escapeHtml(invoice.customer_name)}</h2><p>${escapeHtml(invoice.customer_address)}</p><p>${escapeHtml([invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · '))}</p></section>
-<table><thead><tr><th>Item / code</th><th>HSN</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>${rows}</tbody></table>
-<section class="totals"><p><span>Subtotal</span><b>${money(invoice.subtotal_paise)}</b></p><p><span>Discount</span><b>−${money(invoice.discount_paise)}</b></p><p><span>Shipping</span><b>${money(invoice.shipping_paise)}</b></p><p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p><p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
+<table><thead><tr><th>Item / code</th><th>HSN</th><th>Qty</th><th>Unit price</th><th>Discount</th><th>Net amount</th></tr></thead><tbody>${rows}</tbody></table>
+<section class="totals"><p><span>Items after row discounts</span><b>${money(Number(invoice.subtotal_paise) - items.reduce((sum, item) => sum + Number(item.line_discount_paise ?? 0), 0))}</b></p><p><span>Discount</span><b>−${money(Number(invoice.discount_paise) - items.reduce((sum, item) => sum + Number(item.line_discount_paise ?? 0), 0))}</b></p><p><span>Shipping</span><b>${money(invoice.shipping_paise)}</b></p><p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p><p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
 <p>${escapeHtml(invoice.note)}</p><footer>Thank you for collecting with Tiny Kars.<br><small>Issued invoices are immutable.</small></footer></body></html>`;
 }
 
@@ -112,6 +125,7 @@ function tallyPayload(invoice: Record<string, unknown>, exportReference: string)
       issuedAt: invoice.created_at,
       channel: invoice.channel,
       paymentMethod: invoice.payment_method,
+      paymentBreakdown: invoice.payment_breakdown ?? null,
     },
     business: { legalName: settings.legalName, gstin: settings.gstin || null },
     customer: {
@@ -138,6 +152,7 @@ export async function registerBillingRoutes(
   auth: IdentityConfig,
   config: ServerConfig,
 ) {
+  await registerInvoiceRevisions(app, pool, auth);
   app.get(
     '/api/admin/billing-settings',
     { schema: { tags: ['Billing settings'] } },
@@ -315,7 +330,7 @@ export async function registerBillingRoutes(
         `SELECT id,sku,name,brand,series,price_paise,available,serial_tracking
            FROM catalogue_products
           WHERE published_at IS NOT NULL
-            AND (sku ILIKE $1 ESCAPE '\\' OR name ILIKE $2 ESCAPE '\\')
+            AND (sku ILIKE $1 ESCAPE '\\' OR name ILIKE $2 ESCAPE '\\' OR id IN(SELECT product_id FROM catalogue_product_sku_aliases WHERE sku ILIKE $1 ESCAPE '\\'))
           ORDER BY CASE WHEN upper(sku)=upper($3) THEN 0 ELSE 1 END,name,id LIMIT 12`,
         [contains, contains, query],
       );
@@ -335,24 +350,143 @@ export async function registerBillingRoutes(
     },
   );
 
-  app.get('/api/billing/invoices', { schema: { tags: ['Billing'] } }, async (request, reply) => {
-    const session = await requireIdentityRole(pool, request, reply, auth, [
-      'seller',
-      'admin',
-      'super_admin',
-    ]);
-    if (!session) return reply;
-    const sellerFilter =
-      session.user.role === 'seller' ? "WHERE created_by=$1 AND channel='offline'" : '';
-    const values = session.user.role === 'seller' ? [session.user.id] : [];
-    const result = await pool.query(
-      `SELECT id,invoice_number,order_id,channel,customer_name,subtotal_paise,shipping_paise,
-        discount_paise,tax_paise,total_paise,created_at
-       FROM billing_invoices ${sellerFilter} ORDER BY created_at DESC,id DESC LIMIT 200`,
-      values,
-    );
-    return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
-  });
+  type HistoryQuery = {
+    q?: string;
+    stock?: 'Regular' | 'Custom' | 'Mixed';
+    from?: string;
+    to?: string;
+    eventId?: string;
+    payment?: string;
+    offset?: number;
+    export?: 'csv';
+  };
+  app.get<{ Querystring: HistoryQuery }>(
+    '/api/billing/invoices',
+    {
+      schema: {
+        tags: ['Billing'],
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            q: { type: 'string', maxLength: 100 },
+            stock: { enum: ['Regular', 'Custom', 'Mixed'] },
+            from: { type: 'string', format: 'date' },
+            to: { type: 'string', format: 'date' },
+            eventId: { type: 'string', format: 'uuid' },
+            payment: { enum: ['cash', 'upi', 'card', 'split', 'bank_transfer', 'online', 'test'] },
+            offset: { type: 'integer', minimum: 0, maximum: 1000000 },
+            export: { const: 'csv' },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [
+        'seller',
+        'admin',
+        'super_admin',
+      ]);
+      if (!session) return reply;
+      const query = request.query;
+      const values: unknown[] = [];
+      const where: string[] = [];
+      const add = (value: unknown) => {
+        values.push(value);
+        return '$' + values.length;
+      };
+      if (session.user.role === 'seller')
+        where.push(`b.created_by=${add(session.user.id)} AND b.channel='offline'`);
+      if (query.eventId) where.push(`b.event_id=${add(query.eventId)}`);
+      if (query.from)
+        where.push(`(b.created_at AT TIME ZONE 'Asia/Kolkata')::date >= ${add(query.from)}::date`);
+      if (query.to)
+        where.push(`(b.created_at AT TIME ZONE 'Asia/Kolkata')::date <= ${add(query.to)}::date`);
+      if (query.payment) {
+        const token = add(query.payment);
+        where.push(
+          `(b.payment_method=${token} OR COALESCE((b.payment_breakdown->>${token})::integer,0)>0)`,
+        );
+      }
+      if (query.q?.trim()) {
+        const term = add('%' + query.q.trim().replace(/[\\%_]/g, '\\$&') + '%');
+        where.push(`(b.invoice_number ILIKE ${term} OR b.customer_name ILIKE ${term} OR b.customer_phone ILIKE ${term}
+        OR EXISTS(SELECT 1 FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id AND (i.sku ILIKE ${term} OR i.name ILIKE ${term} OR u.serial_code ILIKE ${term})))`);
+      }
+      const base = `WITH classified AS (SELECT b.id,b.invoice_number,b.order_id,b.channel,b.customer_name,b.subtotal_paise,b.shipping_paise,
+        b.discount_paise,b.tax_paise,b.total_paise,b.created_at,b.payment_method,b.payment_breakdown,b.event_id,
+        CASE WHEN EXISTS (SELECT 1 FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id AND (i.product_id IS NULL OR u.stock_type='Custom'))
+          THEN CASE WHEN EXISTS (SELECT 1 FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id AND i.product_id IS NOT NULL AND COALESCE(u.stock_type,'Regular')='Regular') THEN 'Mixed' ELSE 'Custom' END
+          ELSE 'Regular' END AS stock_type
+       FROM billing_invoices b ${where.length ? 'WHERE ' + where.join(' AND ') : ''})
+       `;
+      const stock = query.stock ? add(query.stock) : null;
+      const filter = stock
+        ? `WHERE stock_type=${stock} OR (stock_type='Mixed' AND ${stock}<>'Mixed')`
+        : '';
+      const count = await pool.query<{ total: number; amount: string }>(
+        base +
+          `SELECT count(*)::int AS total,coalesce(sum(total_paise),0)::text AS amount FROM classified ${filter}`,
+        values,
+      );
+      if (query.export === 'csv') {
+        if (count.rows[0].total > 10000)
+          return fail(reply, 400, 'EXPORT_TOO_LARGE', 'Choose a shorter date range for export.');
+        const result = await pool.query(
+          base + `SELECT * FROM classified ${filter} ORDER BY created_at DESC,id DESC`,
+          values,
+        );
+        const cell = (value: unknown) =>
+          '"' +
+          String(value ?? '')
+            .replace(/^\s*[=+@-]/, "'$&")
+            .replaceAll('"', '""') +
+          '"';
+        const rows = [
+          ['Bill', 'Date (IST)', 'Customer', 'Stock', 'Payment', 'Amount (INR)'],
+          ...result.rows.map((row) => [
+            row.invoice_number,
+            new Date(row.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            row.customer_name,
+            row.stock_type,
+            row.payment_method,
+            (row.total_paise / 100).toFixed(2),
+          ]),
+        ];
+        return reply
+          .header('Cache-Control', 'no-store')
+          .header('Content-Disposition', 'attachment; filename="tiny-kars-bills.csv"')
+          .type('text/csv')
+          .send('\uFEFF' + rows.map((row) => row.map(cell).join(',')).join('\r\n'));
+      }
+      const result = await pool.query(
+        base +
+          `SELECT * FROM classified ${filter} ORDER BY created_at DESC,id DESC LIMIT 50 OFFSET ${add(query.offset ?? 0)}`,
+        values,
+      );
+      return reply.header('Cache-Control', 'no-store').send({
+        items: result.rows,
+        total: count.rows[0].total,
+        totalPaise: Number(count.rows[0].amount),
+      });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/admin/billing/invoices/:id/prices',
+    { schema: { params: idParams } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
+      const result = await pool.query(
+        `SELECT i.name,i.sku,u.serial_code,u.purchase_price_paise,u.sticker_price_paise,
+      i.unit_price_paise,i.line_discount_paise,i.quantity
+      FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=$1 ORDER BY i.name,u.serial_code`,
+        [request.params.id],
+      );
+      return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
+    },
+  );
 
   app.get(
     '/api/billing/eligible-orders',
@@ -537,7 +671,9 @@ export async function registerBillingRoutes(
       customerEmail?: string;
       customerPhone?: string;
       customerAddress?: string;
-      paymentMethod?: 'cash' | 'upi' | 'card' | 'bank_transfer';
+      paymentMethod?: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'split';
+      paymentBreakdown?: { cash: number; upi: number; card: number };
+      expectedTotalPaise?: number;
       eventId?: string;
       note?: string;
       shippingPaise?: number;
@@ -548,6 +684,7 @@ export async function registerBillingRoutes(
         unitPricePaise?: number;
         quantity: number;
         hsn?: string;
+        lineDiscountPaise?: number;
         serialCodes?: string[];
       }[];
       idempotencyKey: string;
@@ -568,7 +705,21 @@ export async function registerBillingRoutes(
             customerEmail: { type: 'string', maxLength: 320 },
             customerPhone: { type: 'string', maxLength: 30 },
             customerAddress: { type: 'string', maxLength: 500 },
-            paymentMethod: { type: 'string', enum: ['cash', 'upi', 'card', 'bank_transfer'] },
+            paymentMethod: {
+              type: 'string',
+              enum: ['cash', 'upi', 'card', 'bank_transfer', 'split'],
+            },
+            expectedTotalPaise: { type: 'integer', minimum: 0, maximum: 2147483647 },
+            paymentBreakdown: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['cash', 'upi', 'card'],
+              properties: {
+                cash: { type: 'integer', minimum: 0, maximum: 2147483647 },
+                upi: { type: 'integer', minimum: 0, maximum: 2147483647 },
+                card: { type: 'integer', minimum: 0, maximum: 2147483647 },
+              },
+            },
             eventId: { type: 'string', format: 'uuid' },
             note: { type: 'string', maxLength: 500 },
             shippingPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
@@ -587,6 +738,7 @@ export async function registerBillingRoutes(
                   name: { type: 'string', minLength: 2, maxLength: 200 },
                   unitPricePaise: { type: 'integer', minimum: 0, maximum: 10000000 },
                   quantity: { type: 'integer', minimum: 1, maximum: 100 },
+                  lineDiscountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
                   hsn: { type: 'string', pattern: '^$|^[0-9]{4,8}$' },
                   serialCodes: {
                     type: 'array',
@@ -610,6 +762,11 @@ export async function registerBillingRoutes(
       if (!session) return reply;
       const b = request.body;
       if (
+        Boolean(b.paymentBreakdown) !== (b.paymentMethod === 'split') ||
+        (b.paymentBreakdown && b.channel !== 'offline')
+      )
+        return fail(reply, 400, 'PAYMENT_INVALID', 'Choose a valid payment breakdown.');
+      if (
         b.eventId &&
         session.user.role === 'seller' &&
         !(await isEventCashier(pool, b.eventId, session.user.id))
@@ -618,14 +775,14 @@ export async function registerBillingRoutes(
       if (
         b.eventId &&
         (b.channel !== 'offline' ||
-          !['cash', 'upi'].includes(b.paymentMethod || '') ||
+          !['cash', 'upi', 'card', 'split'].includes(b.paymentMethod || '') ||
           b.items?.some((item) => !item.productId))
       )
         return fail(
           reply,
           400,
           'EVENT_SALE_INVALID',
-          'Event sales require catalogue items and cash or UPI.',
+          'Event sales require catalogue items and an event payment method.',
         );
       if (session.user.role === 'seller' && b.channel !== 'offline')
         return fail(reply, 403, 'FORBIDDEN', 'Sellers can issue counter-sale invoices only.');
@@ -643,7 +800,10 @@ export async function registerBillingRoutes(
       const catalogueItems = (b.items || []).filter((item) => item.productId);
       const customItems = (b.items || []).filter((item) => !item.productId);
       // Sellers bill catalogue stock only; discounts and free-text items need an admin.
-      const managerOnly = customItems.length > 0 || (b.discountPaise ?? 0) > 0;
+      const managerOnly =
+        customItems.length > 0 ||
+        (b.discountPaise ?? 0) > 0 ||
+        b.items?.some((item) => (item.lineDiscountPaise ?? 0) > 0);
       if (b.channel === 'offline' && managerOnly && session.user.role === 'seller')
         return fail(
           reply,
@@ -718,7 +878,14 @@ export async function registerBillingRoutes(
           quantity: number;
           unitPricePaise: number;
           hsn?: string;
-          units?: { id: string; serialCode: string }[];
+          lineDiscountPaise?: number;
+          units?: {
+            id: string;
+            serialCode: string;
+            purchasePricePaise: number | null;
+            stickerPricePaise: number;
+            stockType: string;
+          }[];
         }[] = [];
         const ids = catalogueItems.map((item) => item.productId!);
         const products = await client.query<{
@@ -726,10 +893,11 @@ export async function registerBillingRoutes(
           sku: string;
           name: string;
           price_paise: number;
+          mrp_paise: number;
           available: number;
           serial_tracking: boolean;
         }>(
-          `SELECT id,sku,name,price_paise,available,serial_tracking
+          `SELECT id,sku,name,price_paise,mrp_paise,available,serial_tracking
                FROM catalogue_products WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
           [ids],
         );
@@ -764,6 +932,7 @@ export async function registerBillingRoutes(
             quantity: item.quantity,
             unitPricePaise: product.price_paise,
             hsn: item.hsn || '',
+            lineDiscountPaise: item.lineDiscountPaise ?? 0,
             units: [],
           });
           subtotalPaise += product.price_paise * item.quantity;
@@ -794,8 +963,13 @@ export async function registerBillingRoutes(
                 { httpStatus: 400, publicCode: 'SERIAL_QUANTITY_MISMATCH' },
               );
             const exact = requestedCodes.length
-              ? await client.query<{ id: string; serial_code: string }>(
-                  `SELECT id,serial_code FROM inventory_units WHERE product_id=$1
+              ? await client.query<{
+                  id: string;
+                  serial_code: string;
+                  purchase_price_paise: number | null;
+                  stock_type: string;
+                }>(
+                  `SELECT id,serial_code,purchase_price_paise,stock_type FROM inventory_units WHERE product_id=$1
                        AND serial_code=ANY($2::text[])
                        AND (($3::text IS NULL AND state='available') OR
                             ($3::text IS NOT NULL AND state='reserved' AND sale_reference=$3))
@@ -820,6 +994,9 @@ export async function registerBillingRoutes(
             lines[lines.length - 1].units = exact.rows.map((unit) => ({
               id: unit.id,
               serialCode: unit.serial_code,
+              purchasePricePaise: unit.purchase_price_paise,
+              stickerPricePaise: product.mrp_paise,
+              stockType: unit.stock_type,
             }));
           }
         }
@@ -831,11 +1008,21 @@ export async function registerBillingRoutes(
             quantity: item.quantity,
             unitPricePaise: item.unitPricePaise!,
             hsn: item.hsn || '',
+            lineDiscountPaise: item.lineDiscountPaise ?? 0,
           });
           subtotalPaise += item.unitPricePaise! * item.quantity;
         }
         shippingPaise = b.shippingPaise ?? 0;
-        discountPaise = b.discountPaise ?? 0;
+        if (
+          lines.some((line) => (line.lineDiscountPaise ?? 0) > line.unitPricePaise * line.quantity)
+        )
+          throw Object.assign(new Error('A row discount cannot exceed its price.'), {
+            httpStatus: 400,
+            publicCode: 'DISCOUNT_TOO_LARGE',
+          });
+        discountPaise =
+          (b.discountPaise ?? 0) +
+          lines.reduce((sum, line) => sum + (line.lineDiscountPaise ?? 0), 0);
         if (discountPaise > subtotalPaise)
           throw Object.assign(new Error('The discount cannot be more than the items total.'), {
             httpStatus: 400,
@@ -844,12 +1031,25 @@ export async function registerBillingRoutes(
         // Tax applies to the discounted goods value; shipping is not taxed here.
         taxPaise = Math.floor(((subtotalPaise - discountPaise) * rule.default_tax_bps) / 10000);
         totalPaise = subtotalPaise + shippingPaise + taxPaise - discountPaise;
+        if (b.expectedTotalPaise !== undefined && b.expectedTotalPaise !== totalPaise)
+          throw Object.assign(
+            new Error('The bill total changed. Refresh the prices and review payment.'),
+            { httpStatus: 409, publicCode: 'TOTAL_CHANGED' },
+          );
+        if (
+          b.paymentBreakdown &&
+          Object.values(b.paymentBreakdown).reduce((sum, amount) => sum + amount, 0) !== totalPaise
+        )
+          throw Object.assign(new Error('Payment amounts must equal the bill total.'), {
+            httpStatus: 400,
+            publicCode: 'PAYMENT_MISMATCH',
+          });
         await client.query(
           `INSERT INTO billing_invoices
             (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
              customer_phone,subtotal_paise,shipping_paise,discount_paise,tax_paise,total_paise,
-             settings_snapshot,created_by,customer_address,payment_method,note,event_id)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+             settings_snapshot,created_by,customer_address,payment_method,note,event_id,payment_breakdown)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
           [
             invoiceId,
             b.idempotencyKey,
@@ -871,14 +1071,15 @@ export async function registerBillingRoutes(
             paymentMethod,
             b.note?.trim() || '',
             b.eventId ?? null,
+            b.paymentBreakdown ? JSON.stringify(b.paymentBreakdown) : null,
           ],
         );
         for (const line of lines) {
           const invoiceItemId = randomUUID();
           await client.query(
             `INSERT INTO billing_invoice_items
-              (id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,hsn)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+              (id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,hsn,line_discount_paise)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
             [
               invoiceItemId,
               invoiceId,
@@ -889,12 +1090,20 @@ export async function registerBillingRoutes(
               line.unitPricePaise,
               line.unitPricePaise * line.quantity,
               line.hsn || '',
+              line.lineDiscountPaise ?? 0,
             ],
           );
           for (const unit of line.units || [])
             await client.query(
-              'INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code) VALUES($1,$2,$3)',
-              [invoiceItemId, unit.id, unit.serialCode],
+              'INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code,purchase_price_paise,sticker_price_paise,stock_type) VALUES($1,$2,$3,$4,$5,$6)',
+              [
+                invoiceItemId,
+                unit.id,
+                unit.serialCode,
+                unit.purchasePricePaise,
+                unit.stickerPricePaise,
+                unit.stockType,
+              ],
             );
         }
         await client.query('INSERT INTO billing_tally_jobs(id,invoice_id) VALUES($1,$2)', [

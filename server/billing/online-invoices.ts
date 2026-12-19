@@ -155,8 +155,8 @@ export async function issueOnlineInvoice(
       ],
     );
     await client.query(
-      `INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code)
-       SELECT $1,unit_id,serial_code FROM commerce_order_item_units WHERE order_item_id=$2`,
+      `INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code,purchase_price_paise,sticker_price_paise,stock_type)
+       SELECT $1,o.unit_id,o.serial_code,u.purchase_price_paise,p.mrp_paise,u.stock_type FROM commerce_order_item_units o JOIN inventory_units u ON u.id=o.unit_id JOIN catalogue_products p ON p.id=u.product_id WHERE o.order_item_id=$2`,
       [invoiceItemId, item.id],
     );
   }

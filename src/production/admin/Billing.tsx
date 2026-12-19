@@ -13,8 +13,10 @@ import {
   Settings2,
   ShoppingBasket,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import { dateTime, money, mutate, request, apiBase, type Invoice } from '../api';
+import { EditEventBill } from './EditEventBill';
 import { InvoiceDocument } from '../InvoiceDocument';
 import { Badge, Empty, ErrorPanel, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
@@ -28,6 +30,9 @@ type InvoiceSummary = {
   customer_name: string;
   total_paise: number;
   created_at: string;
+  payment_method: string;
+  stock_type: string;
+  event_id: string | null;
 };
 type EligibleOrder = {
   id: string;
@@ -53,6 +58,7 @@ type Line = {
   price: string;
   quantity: number;
   hsn: string;
+  rowDiscount: string;
   serialCodes: string[];
 };
 type BillingProduct = {
@@ -78,6 +84,7 @@ const blankLine = (custom = false): Line => ({
   price: '',
   quantity: 1,
   hsn: '',
+  rowDiscount: '',
   serialCodes: [],
 });
 const payments = [
@@ -92,20 +99,46 @@ function lineTotal(line: Line) {
   return unitPrice * (Number.isFinite(line.quantity) ? line.quantity : 0);
 }
 
-export function BillingPage() {
+type EventBilling = {
+  id: string;
+  name: string;
+  stock: { product_id: string; taken: number; sold: number }[];
+  active: boolean;
+};
+export function BillingPage({ event }: { event?: EventBilling } = {}) {
   const ui = useUI();
   const navigate = useNavigate();
   const { csrfToken, manager, superAdmin } = useRole();
   const [view, setView] = useState<'counter' | 'history' | 'settings'>('counter');
-  const invoices = useResource<{ items: InvoiceSummary[] }>(
-    view === 'history' ? '/billing/invoices' : null,
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [stockFilter, setStockFilter] = useState('all');
+  const [from, setFrom] = useState(() =>
+    new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' }),
+  );
+  const [to, setTo] = useState('');
+  const [historyPayment, setHistoryPayment] = useState('');
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const historyParams = new URLSearchParams();
+  if (historyQuery.trim()) historyParams.set('q', historyQuery.trim());
+  if (stockFilter !== 'all') historyParams.set('stock', stockFilter);
+  if (from) historyParams.set('from', from);
+  if (to) historyParams.set('to', to);
+  if (event) historyParams.set('eventId', event.id);
+  if (historyPayment) historyParams.set('payment', historyPayment);
+  const invoices = useResource<{ items: InvoiceSummary[]; total: number; totalPaise: number }>(
+    view === 'history' ? `/billing/invoices?${historyParams}&offset=${historyOffset}` : null,
   );
   const eligible = useResource<{ items: EligibleOrder[] }>(
-    manager && view === 'history' ? '/billing/eligible-orders' : null,
+    manager && !event && view === 'history' ? '/billing/eligible-orders' : null,
   );
   const active = useResource<{ settings: BillingSettings | null }>('/billing/settings/active');
   const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '' });
-  const [cart, setCart] = useState({ lines: [] as Line[], message: '', failed: false });
+  const [cart, setCart] = useState({
+    lines: [] as Line[],
+    message: '',
+    failed: false,
+    scans: [] as string[],
+  });
   const { lines } = cart;
   const serialsNeeded = lines.some(
     (line) => line.product?.serialTracking && line.serialCodes.length !== line.quantity,
@@ -113,6 +146,8 @@ export function BillingPage() {
   const setLines = (updateLines: (lines: Line[]) => Line[]) =>
     setCart((current) => ({ ...current, lines: updateLines(current.lines) }));
   const [payment, setPayment] = useState('cash');
+  const [split, setSplit] = useState({ cash: '', upi: '', card: '' });
+  const submitting = useRef(false);
   const [shipping, setShipping] = useState('0');
   const [discount, setDiscount] = useState('0');
   const [note, setNote] = useState('Thank you for collecting with Tiny Kars!');
@@ -124,15 +159,17 @@ export function BillingPage() {
   const scanQueue = useRef(Promise.resolve());
   const [pending, setPending] = useState(0);
 
+  const deskActive = event?.active ?? true;
   useEffect(() => {
-    if (view === 'counter' && window.matchMedia('(pointer: fine)').matches)
+    if (deskActive && view === 'counter' && window.matchMedia('(pointer: fine)').matches)
       scanner.current?.focus();
-  }, [view]);
+  }, [view, deskActive]);
 
   function reset() {
     setCustomer({ name: '', phone: '', email: '', address: '' });
-    setCart({ lines: [], message: '', failed: false });
+    setCart({ lines: [], message: '', failed: false, scans: [] as string[] });
     setPayment('cash');
+    setSplit({ cash: '', upi: '', card: '' });
     setShipping('0');
     setDiscount('0');
     setNote('Thank you for collecting with Tiny Kars!');
@@ -146,7 +183,10 @@ export function BillingPage() {
   const taxBps = active.data?.settings?.defaultTaxBps ?? null;
   const totals = useMemo(() => {
     const subtotal = lines.reduce((sum, line) => sum + lineTotal(line), 0);
-    const discountPaise = manager ? Math.min(rupeesToPaise(discount), subtotal) : 0;
+    const rowDiscount = manager
+      ? lines.reduce((sum, line) => sum + rupeesToPaise(line.rowDiscount), 0)
+      : 0;
+    const discountPaise = manager ? rowDiscount + rupeesToPaise(discount) : 0;
     const shippingPaise = rupeesToPaise(shipping);
     const tax = taxBps === null ? 0 : Math.floor(((subtotal - discountPaise) * taxBps) / 10000);
     return {
@@ -158,16 +198,73 @@ export function BillingPage() {
     };
   }, [lines, discount, shipping, taxBps, manager]);
 
+  const invalidDiscount =
+    lines.some((line) => rupeesToPaise(line.rowDiscount) > lineTotal(line)) ||
+    totals.discountPaise > totals.subtotal;
+  const splitAmounts = {
+    cash: rupeesToPaise(split.cash),
+    upi: rupeesToPaise(split.upi),
+    card: rupeesToPaise(split.card),
+  };
+  const remaining =
+    totals.total - Object.values(splitAmounts).reduce((sum, amount) => sum + amount, 0);
+  const invalidSplit =
+    payment === 'split' &&
+    (remaining !== 0 ||
+      Object.values(split).some(
+        (value) =>
+          value !== '' && (!/^\d+(\.\d{0,2})?$/.test(value) || !Number.isFinite(Number(value))),
+      ));
+  function undoScan() {
+    setCart((current) => {
+      const last = [...current.scans]
+        .reverse()
+        .find((code) => current.lines.some((line) => line.serialCodes.includes(code)));
+      if (!last) return current;
+      return {
+        ...current,
+        scans: current.scans.filter((code) => code !== last),
+        failed: false,
+        message: 'Last scan removed.',
+        lines: current.lines.flatMap((line) =>
+          line.serialCodes.includes(last)
+            ? line.quantity <= 1
+              ? []
+              : [
+                  {
+                    ...line,
+                    quantity: line.quantity - 1,
+                    serialCodes: line.serialCodes.filter((code) => code !== last),
+                  },
+                ]
+            : [line],
+        ),
+      };
+    });
+    scanner.current?.focus();
+  }
   const update = (key: string, value: Partial<Line>) =>
+    !busy &&
     setLines((current) => current.map((line) => (line.key === key ? { ...line, ...value } : line)));
 
   function addToCart(product: BillingProduct) {
     const serial = product.scannedSerialCode;
+    if (event) {
+      const allocated = event.stock.find((item) => item.product_id === product.id);
+      product = { ...product, available: allocated ? allocated.taken - allocated.sold : 0 };
+    }
     setCart((current) => {
-      if (serial && product.scannedUnitState !== 'available')
+      if (
+        serial &&
+        (event
+          ? product.scannedUnitState !== 'reserved' || product.scannedEventId !== event.id
+          : product.scannedUnitState !== 'available')
+      )
         return {
           ...current,
-          message: `This unit is ${product.scannedUnitState || 'unavailable'}.`,
+          message: event
+            ? 'This car is not in this event’s available stock.'
+            : `This unit is ${product.scannedUnitState || 'unavailable'}.`,
           failed: true,
         };
       if (serial && current.lines.some((line) => line.serialCodes.includes(serial)))
@@ -193,6 +290,9 @@ export function BillingPage() {
         lines: existing
           ? current.lines.map((line) => (line === existing ? updated : line))
           : [...current.lines, updated],
+        scans: serial
+          ? [...current.scans.filter((code) => code !== serial), serial]
+          : current.scans,
         message: `${product.name} added · ${quantity} in cart`,
         failed: false,
       };
@@ -231,15 +331,17 @@ export function BillingPage() {
     });
   }
 
-  async function generate(event: FormEvent) {
-    event.preventDefault();
-    if (pending || busy || serialsNeeded) return;
+  async function generate(submission: FormEvent) {
+    submission.preventDefault();
+    if (pending || busy || submitting.current || serialsNeeded || invalidDiscount || invalidSplit)
+      return;
     setError('');
     const ready = lines.filter((line) => line.product || (line.custom && line.name.trim()));
     if (!ready.length) {
       setError('Add at least one collectible.');
       return;
     }
+    submitting.current = true;
     setBusy(true);
     try {
       const result = await mutate<{ invoice: { id: string } }>(
@@ -251,20 +353,29 @@ export function BillingPage() {
           customerEmail: customer.email.trim(),
           customerAddress: customer.address.trim(),
           paymentMethod: payment,
+          expectedTotalPaise: totals.total,
+          ...(event ? { eventId: event.id } : {}),
+          ...(payment === 'split' ? { paymentBreakdown: splitAmounts } : {}),
           note: note.trim(),
           shippingPaise: totals.shippingPaise,
-          ...(manager && totals.discountPaise ? { discountPaise: totals.discountPaise } : {}),
+          ...(manager && rupeesToPaise(discount) ? { discountPaise: rupeesToPaise(discount) } : {}),
           items: ready.map((line) =>
             line.custom
               ? {
                   name: line.name.trim(),
                   unitPricePaise: rupeesToPaise(line.price),
                   quantity: line.quantity,
+                  ...(manager && rupeesToPaise(line.rowDiscount)
+                    ? { lineDiscountPaise: rupeesToPaise(line.rowDiscount) }
+                    : {}),
                   ...(line.hsn ? { hsn: line.hsn } : {}),
                 }
               : {
                   productId: line.product!.id,
                   quantity: line.quantity,
+                  ...(manager && rupeesToPaise(line.rowDiscount)
+                    ? { lineDiscountPaise: rupeesToPaise(line.rowDiscount) }
+                    : {}),
                   ...(line.hsn ? { hsn: line.hsn } : {}),
                   ...(line.serialCodes.length ? { serialCodes: line.serialCodes } : {}),
                 },
@@ -279,6 +390,7 @@ export function BillingPage() {
     } catch (reason) {
       setError((reason as Error).message);
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }
@@ -300,7 +412,14 @@ export function BillingPage() {
 
   return (
     <>
-      <PageHeading title="Billing desk" />
+      {!event && <PageHeading title="Billing desk" />}
+      <div className="billing-context">
+        <span>{event ? event.name + ' · Selling' : 'Shop counter'}</span>
+        <span>
+          {new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })} · Bill no. assigned
+          on save
+        </span>
+      </div>
       <div className="billing-page counter-billing">
         <div className="billing-actions" role="group" aria-label="Billing views">
           <button
@@ -319,7 +438,7 @@ export function BillingPage() {
           >
             Bill history
           </button>
-          {superAdmin && (
+          {superAdmin && !event && (
             <button
               type="button"
               className="btn"
@@ -334,7 +453,9 @@ export function BillingPage() {
           <div className="counter-workspace">
             <section className="counter-entry" aria-label="Add products">
               <form className="counter-scan" onSubmit={scanUnit}>
-                <label htmlFor="counter-serial">Scan barcode</label>
+                <label htmlFor="counter-serial">
+                  {event ? 'Scan a car to sell' : 'Scan barcode'}
+                </label>
                 <div className="counter-scan-controls">
                   <div className="counter-scan-field">
                     <Barcode size={22} aria-hidden="true" />
@@ -364,7 +485,8 @@ export function BillingPage() {
                   : cart.message || 'Press Enter to add a typed barcode.'}
               </p>
               <FindBillingProduct
-                disabled={busy}
+                disabled={busy || pending > 0}
+                eventStock={event?.stock}
                 add={(product) => {
                   addToCart(product);
                   scanner.current?.focus();
@@ -374,9 +496,13 @@ export function BillingPage() {
             <form className="counter-bill-form" onSubmit={generate}>
               <section className="billing-form counter-cart" aria-labelledby="counter-cart-title">
                 <div className="counter-cart-heading">
-                  <h2 id="counter-cart-title">Cart</h2>
+                  <h2 id="counter-cart-title">Bill items</h2>
                   <span>
-                    {lines.length} {lines.length === 1 ? 'product' : 'products'}
+                    {lines.reduce(
+                      (count, line) => count + (Number.isFinite(line.quantity) ? line.quantity : 0),
+                      0,
+                    )}{' '}
+                    pieces
                   </span>
                 </div>
                 {!lines.length && (
@@ -386,12 +512,35 @@ export function BillingPage() {
                     <p>Scan a barcode or find a product to start.</p>
                   </div>
                 )}
+                {!!lines.length && (
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    disabled={busy || pending > 0 || !lines.some((line) => line.serialCodes.length)}
+                    onClick={undoScan}
+                  >
+                    <Undo2 size={14} /> Undo last scan
+                  </button>
+                )}
+                {!!lines.length && (
+                  <div className="bill-grid-head">
+                    <span>No.</span>
+                    <span>SKU / product</span>
+                    <span>Qty</span>
+                    <span>Price</span>
+                    <span>Disc. ₹</span>
+                    <span>Net</span>
+                    <span />
+                  </div>
+                )}
                 <div className="billing-lines">
                   {lines.map((line, index) => (
                     <BillLine
                       key={line.key}
                       line={line}
                       index={index}
+                      manager={manager}
+                      disabled={busy || pending > 0}
                       onChange={(value) => update(line.key, value)}
                       onRemove={() =>
                         setLines((current) => current.filter((item) => item.key !== line.key))
@@ -399,7 +548,7 @@ export function BillingPage() {
                     />
                   ))}
                 </div>
-                {manager && (
+                {manager && !event && (
                   <div className="cr-editor-actions">
                     <button
                       className="btn"
@@ -502,23 +651,85 @@ export function BillingPage() {
               </section>
               <aside className="counter-payment" aria-label="Payment summary">
                 <h2>Payment</h2>
-                <label>
-                  Payment received by
-                  <select value={payment} onChange={(e) => setPayment(e.target.value)}>
-                    {payments.map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
+                <div className="payment-due">
+                  <small>Amount to pay</small>
+                  <strong>{money(totals.total)}</strong>
+                </div>
+                <div
+                  className="billing-payment-buttons"
+                  role="group"
+                  aria-label="Payment received by"
+                >
+                  {[...payments.slice(0, 3), ['split', 'Split payment']].map(([value, label]) => (
+                    <button
+                      className="btn"
+                      type="button"
+                      key={value}
+                      aria-pressed={payment === value}
+                      disabled={busy}
+                      onClick={() => setPayment(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {!event && (
+                  <details className="counter-options">
+                    <summary>More payment options</summary>
+                    <button
+                      className="btn"
+                      type="button"
+                      aria-pressed={payment === 'bank_transfer'}
+                      onClick={() => setPayment('bank_transfer')}
+                    >
+                      Bank transfer
+                    </button>
+                  </details>
+                )}
+                {payment === 'split' && (
+                  <div className="billing-split">
+                    {(['cash', 'upi', 'card'] as const).map((method) => (
+                      <label key={method}>
+                        {method === 'upi' ? 'UPI' : method === 'cash' ? 'Cash' : 'Card'} (₹)
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={split[method]}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setSplit((previous) => ({
+                              ...previous,
+                              [method]: value,
+                              ...(method === 'cash' && !rupeesToPaise(previous.card)
+                                ? {
+                                    upi: String(
+                                      Math.max(0, totals.total - rupeesToPaise(value)) / 100,
+                                    ),
+                                  }
+                                : {}),
+                            }));
+                          }}
+                        />
+                      </label>
                     ))}
-                  </select>
-                </label>
-                <div className="totals">
-                  {(totals.discountPaise > 0 || totals.shippingPaise > 0 || totals.tax > 0) && (
-                    <p>
-                      <span>Subtotal</span>
-                      <b>{money(totals.subtotal)}</b>
+                    <p role="status">
+                      {remaining === 0
+                        ? '₹0 remaining'
+                        : money(Math.abs(remaining)) + (remaining > 0 ? ' still due' : ' overpaid')}
                     </p>
-                  )}
+                  </div>
+                )}
+                {invalidDiscount && (
+                  <p className="form-error" role="alert">
+                    Check the discount amounts.
+                  </p>
+                )}
+                <div className="totals">
+                  <p>
+                    <span>Subtotal</span>
+                    <b>{money(totals.subtotal)}</b>
+                  </p>
                   {totals.discountPaise > 0 && (
                     <p>
                       <span>Discount</span>
@@ -537,10 +748,6 @@ export function BillingPage() {
                       <b>{money(totals.tax)}</b>
                     </p>
                   ) : null}
-                  <p className="total">
-                    <strong>Total</strong>
-                    <strong>{money(totals.total)}</strong>
-                  </p>
                 </div>
                 {active.data?.settings === null && (
                   <p className="form-error" role="alert">
@@ -562,10 +769,13 @@ export function BillingPage() {
                     pending > 0 ||
                     !lines.length ||
                     serialsNeeded ||
-                    active.data?.settings === null
+                    invalidDiscount ||
+                    invalidSplit ||
+                    !active.data?.settings
                   }
                 >
-                  <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'}
+                  <ReceiptText size={18} />{' '}
+                  {busy ? 'Issuing…' : event ? 'Issue event invoice' : 'Generate bill'}
                 </button>
                 <button
                   className="btn counter-clear"
@@ -581,7 +791,7 @@ export function BillingPage() {
         )}
         {view === 'history' && (
           <>
-            {manager && (
+            {manager && !event && (
               <div className="panel">
                 <h2>Invoice a paid online order</h2>
                 {eligible.error ? (
@@ -612,6 +822,83 @@ export function BillingPage() {
             )}
             <div className="panel table-panel">
               <h2>Issued bills</h2>
+              <p className="muted">
+                Most recent 200 bills. Use search to find a bill in this list.
+              </p>
+              <div className="admin-toolbar">
+                <input
+                  aria-label="Search bills"
+                  value={historyQuery}
+                  onChange={(e) => {
+                    setHistoryQuery(e.target.value);
+                    setHistoryOffset(0);
+                  }}
+                  placeholder="Bill, customer, model or barcode"
+                />
+                <select
+                  aria-label="Stock type"
+                  value={stockFilter}
+                  onChange={(e) => {
+                    setStockFilter(e.target.value);
+                    setHistoryOffset(0);
+                  }}
+                >
+                  <option value="all">All stock</option>
+                  <option>Regular</option>
+                  <option>Custom</option>
+                  <option>Mixed</option>
+                </select>
+                <label>
+                  From
+                  <input
+                    type="date"
+                    value={from}
+                    onChange={(e) => {
+                      setFrom(e.target.value);
+                      setHistoryOffset(0);
+                    }}
+                  />
+                </label>
+                <label>
+                  To
+                  <input
+                    type="date"
+                    value={to}
+                    onChange={(e) => {
+                      setTo(e.target.value);
+                      setHistoryOffset(0);
+                    }}
+                  />
+                </label>
+                <select
+                  aria-label="Filter payment"
+                  value={historyPayment}
+                  onChange={(e) => {
+                    setHistoryPayment(e.target.value);
+                    setHistoryOffset(0);
+                  }}
+                >
+                  <option value="">All payments</option>
+                  {[...payments, ['split', 'Split']].map(([m, label]) => (
+                    <option key={m} value={m}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <a
+                  className="btn btn-small"
+                  href={`${apiBase}/billing/invoices?${historyParams}&export=csv`}
+                  download
+                >
+                  Export Excel (CSV)
+                </a>
+              </div>
+              {invoices.data && (
+                <p>
+                  <strong>{money(invoices.data.totalPaise)}</strong> · {invoices.data.total}{' '}
+                  matching bills
+                </p>
+              )}
               {invoices.error ? (
                 <ErrorPanel error={invoices.error} retry={invoices.reload} />
               ) : invoices.loading ? (
@@ -640,8 +927,20 @@ export function BillingPage() {
                           <td>
                             <Badge
                               status={invoice.channel === 'online' ? 'shipped' : 'confirmed'}
-                              label={invoice.channel === 'online' ? 'Online' : 'Counter'}
+                              label={
+                                invoice.channel === 'online'
+                                  ? 'Online'
+                                  : invoice.event_id
+                                    ? 'Event'
+                                    : 'Counter'
+                              }
                             />
+                          </td>
+                          <td>{invoice.stock_type}</td>
+                          <td>
+                            {invoice.payment_method === 'upi'
+                              ? 'UPI'
+                              : invoice.payment_method.replaceAll('_', ' ')}
                           </td>
                           <td>{money(invoice.total_paise)}</td>
                           <td>{dateTime(invoice.created_at)}</td>
@@ -651,7 +950,25 @@ export function BillingPage() {
                   </table>
                 </div>
               ) : (
-                <Empty title="No bills issued yet" />
+                <Empty title="No matching bills" />
+              )}
+              {!!invoices.data && invoices.data.total > 50 && (
+                <div className="billing-actions">
+                  <button
+                    className="btn"
+                    disabled={historyOffset === 0}
+                    onClick={() => setHistoryOffset(Math.max(0, historyOffset - 50))}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={historyOffset + 50 >= invoices.data.total}
+                    onClick={() => setHistoryOffset(historyOffset + 50)}
+                  >
+                    Next
+                  </button>
+                </div>
               )}
             </div>
           </>
@@ -665,7 +982,9 @@ export function BillingPage() {
 function FindBillingProduct({
   add,
   disabled,
+  eventStock,
 }: {
+  eventStock?: EventBilling['stock'];
   add: (product: BillingProduct) => void;
   disabled: boolean;
 }) {
@@ -685,7 +1004,11 @@ function FindBillingProduct({
         );
         if (controller.signal.aborted) return;
         const matches = result.items.filter(
-          (product) => !product.scannedSerialCode && product.available > 0,
+          (product) =>
+            !product.scannedSerialCode &&
+            (eventStock
+              ? eventStock.some((row) => row.product_id === product.id && row.taken > row.sold)
+              : product.available > 0),
         );
         setResults(matches);
         setMessage(matches.length ? '' : 'No in-stock products found.');
@@ -697,7 +1020,7 @@ function FindBillingProduct({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query]);
+  }, [query, eventStock]);
 
   function choose(product: BillingProduct) {
     setQuery('');
@@ -762,25 +1085,48 @@ function FindBillingProduct({
 function BillLine({
   line,
   index,
+  manager,
+  disabled,
   onChange,
   onRemove,
 }: {
   line: Line;
   index: number;
+  manager: boolean;
+  disabled: boolean;
   onChange: (value: Partial<Line>) => void;
   onRemove: () => void;
 }) {
   return (
     <div className="billing-line">
+      <span className="bill-line-number">{index + 1}</span>
       <div className="counter-line-name">
         <strong>{line.custom ? 'Custom item' : line.product?.name}</strong>
         {!line.custom && (
           <small>
             {line.product?.sku} · {money(line.product?.pricePaise ?? 0)} each
-            {line.serialCodes.length ? ` · ${line.serialCodes.length} scanned` : ''}
           </small>
         )}
       </div>
+      <span className="bill-line-price">
+        {money(line.custom ? rupeesToPaise(line.price) : (line.product?.pricePaise ?? 0))}
+      </span>
+      <span className="bill-line-discount">
+        {manager ? (
+          <input
+            aria-label={`Discount for item ${index + 1}`}
+            type="number"
+            min="0"
+            step="0.01"
+            value={line.rowDiscount}
+            placeholder="0"
+            disabled={disabled}
+            onChange={(e) => onChange({ rowDiscount: e.target.value })}
+          />
+        ) : (
+          '—'
+        )}
+      </span>
       {line.custom && (
         <div className="billing-field-grid counter-line-custom">
           <label>
@@ -821,15 +1167,41 @@ function BillLine({
           onChange={(e) => onChange({ quantity: e.target.valueAsNumber })}
         />
       </label>
-      <strong className="counter-line-total">{money(lineTotal(line))}</strong>
+      <strong className="counter-line-total">
+        {money(lineTotal(line) - rupeesToPaise(line.rowDiscount))}
+      </strong>
       <button
         type="button"
         className="icon-btn counter-line-remove"
         aria-label={`Remove bill item ${index + 1}`}
+        disabled={disabled}
         onClick={onRemove}
       >
         <Trash2 size={16} />
       </button>
+      {!!line.serialCodes.length && (
+        <details className="bill-line-serials">
+          <summary>{line.serialCodes.length} scanned · View pieces</summary>
+          {line.serialCodes.map((code) => (
+            <button
+              key={code}
+              type="button"
+              className="btn btn-small"
+              disabled={disabled}
+              onClick={() =>
+                line.quantity === 1
+                  ? onRemove()
+                  : onChange({
+                      quantity: line.quantity - 1,
+                      serialCodes: line.serialCodes.filter((serial) => serial !== code),
+                    })
+              }
+            >
+              {code} <Trash2 size={12} />
+            </button>
+          ))}
+        </details>
+      )}
       <details
         className="counter-hsn"
         onInvalidCapture={(event) => {
@@ -974,8 +1346,21 @@ function BillingSettingsPanel({ onActivated }: { onActivated: () => void }) {
 
 export function InvoicePage() {
   const { id } = useParams();
-  const { manager } = useRole();
+  const { manager, superAdmin } = useRole();
+  const [editing, setEditing] = useState(false);
   const invoice = useResource<{ invoice: Invoice }>(id ? `/billing/invoices/${id}` : null);
+  const pricing = useResource<{
+    items: {
+      name: string;
+      sku: string;
+      serial_code: string | null;
+      purchase_price_paise: number | null;
+      sticker_price_paise: number | null;
+      unit_price_paise: number;
+      line_discount_paise: number;
+      quantity: number;
+    }[];
+  }>(manager && id ? `/admin/billing/invoices/${id}/prices` : null);
   if (invoice.loading) return <PageLoading label="Loading invoice…" />;
   if (invoice.error || !invoice.data)
     return (
@@ -986,9 +1371,20 @@ export function InvoicePage() {
     <div className="billing-page">
       <PageHeading title={value.invoice_number} kicker="TINY KARS / ISSUED BILL" />
       <div className="billing-actions">
-        <Link className="btn" to="/admin/billing">
-          <ArrowLeft size={16} /> Billing desk
+        <Link
+          className="btn"
+          to={value.event_id ? `/admin/events/${value.event_id}?sell=1` : '/admin/billing'}
+        >
+          <ArrowLeft size={16} /> Next customer
         </Link>
+        {value.event_id &&
+          (superAdmin ||
+            new Date(value.created_at).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }) ===
+              new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })) && (
+            <button className="btn" onClick={() => setEditing(true)}>
+              Edit event bill
+            </button>
+          )}
         {value.order_id && (
           <Link className="btn" to={`/admin/orders/${value.order_id}`}>
             Open order
@@ -1008,11 +1404,79 @@ export function InvoicePage() {
       <div className="notice">
         <ReceiptText size={18} />
         <span>
-          Issued {dateTime(value.created_at)} IST. Issued bills cannot be changed. Use your
-          browser’s print dialog to print or save as PDF.
+          Issued {dateTime(value.created_at)} IST
+          {value.revision ? ` · Revision ${value.revision}` : ''}. Use your browser’s print dialog
+          to print or save as PDF.
         </span>
       </div>
       <InvoiceDocument invoice={value} className="invoice-only bill-screen-preview" />
+      {editing && (
+        <EditEventBill
+          invoice={value}
+          onClose={() => setEditing(false)}
+          onSaved={() => {
+            setEditing(false);
+            invoice.reload();
+            pricing.reload();
+          }}
+        />
+      )}
+      {manager && pricing.data && (
+        <details className="panel">
+          <summary>Private purchase, sticker and sold prices</summary>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Product</th>
+                  <th>Barcode</th>
+                  <th>Purchase</th>
+                  <th>Sticker</th>
+                  <th>Sold before bill discount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pricing.data.items.map((row, index) => (
+                  <tr key={index}>
+                    <td>
+                      {row.name}
+                      <small>{row.sku}</small>
+                    </td>
+                    <td>{row.serial_code || '—'}</td>
+                    <td>
+                      {row.purchase_price_paise === null
+                        ? 'Unknown'
+                        : money(row.purchase_price_paise)}
+                    </td>
+                    <td>
+                      {row.sticker_price_paise === null
+                        ? 'Unknown'
+                        : money(row.sticker_price_paise)}
+                    </td>
+                    <td>
+                      {money(
+                        row.unit_price_paise - Math.floor(row.line_discount_paise / row.quantity),
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
+      {!!value.revisions?.length && (
+        <section className="panel">
+          <h2>Bill revisions</h2>
+          {value.revisions.map((r) => (
+            <p key={r.revision}>
+              Revision {r.revision} · {r.reason} · {dateTime(r.created_at)} · Payment difference{' '}
+              {money(r.settled_delta_paise)}
+              {r.accounting_review ? ' · Accounting correction required' : ''}
+            </p>
+          ))}
+        </section>
+      )}
       {!!value.corrections?.length && (
         <section className="panel invoice-corrections">
           <h2>Correction history</h2>

@@ -33,6 +33,14 @@ const migrations = [
   new URL('./billing/006_online_invoice_queue.sql', import.meta.url),
   new URL('./catalogue/008_supplier_receipts.sql', import.meta.url),
   new URL('./catalogue/009_store_workflows.sql', import.meta.url),
+  new URL('./billing/007_split_payments.sql', import.meta.url),
+  new URL('./catalogue/010_global_serials.sql', import.meta.url),
+  new URL('./catalogue/011_purchase_history.sql', import.meta.url),
+  new URL('./catalogue/012_label_designer.sql', import.meta.url),
+  new URL('./catalogue/013_homepage_features.sql', import.meta.url),
+  new URL('./catalogue/014_custom_stock.sql', import.meta.url),
+  new URL('./billing/008_invoice_revisions.sql', import.meta.url),
+  new URL('./catalogue/015_spreadsheets.sql', import.meta.url),
 ];
 
 export async function migrate(pool: pg.Pool) {

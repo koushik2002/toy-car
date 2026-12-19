@@ -74,6 +74,13 @@ export const productColumns = `p.*, COALESCE((SELECT jsonb_agg(jsonb_build_objec
   FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images`;
 
 export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) {
+  app.get('/api/homepage/featured', async (_request, reply) => {
+    const result = await pool.query(`SELECT p.id,p.name,p.brand,p.price_paise AS "pricePaise",
+      (SELECT i.url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY i.slot LIMIT 1) AS photo
+      FROM catalogue_homepage_features f JOIN catalogue_products p ON p.id=f.product_id
+      WHERE p.published_at IS NOT NULL AND p.available>0 ORDER BY f.position LIMIT 8`);
+    return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
+  });
   app.get<{ Querystring: Filters }>(
     '/api/products',
     { schema: { tags: ['Catalogue'], querystring: querySchema } },

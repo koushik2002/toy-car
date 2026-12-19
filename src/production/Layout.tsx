@@ -172,8 +172,10 @@ export function Layout({ children }: { children: ReactNode }) {
           <div className="container">
             <Logo />
             <nav aria-label={billingDesk ? 'Billing shortcuts' : 'Event shortcuts'}>
-              {billingDesk && user?.role === 'seller' && (
-                <Link to="/admin/events">Event sales</Link>
+              {billingDesk ? (
+                <Link to="/admin/events">Events</Link>
+              ) : (
+                <Link to="/admin/billing">Billing</Link>
               )}
               <Link to="/shop">
                 Customer view <ArrowUpRight size={15} />

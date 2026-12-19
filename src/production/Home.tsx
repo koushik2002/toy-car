@@ -12,6 +12,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { money, request, type CatalogueProduct, type CatalogueResult } from './api';
+import { useResource } from './useResource';
 import { useSession } from './session';
 import { useCart } from './cart';
 import { ProductCard } from './ProductCard';
@@ -75,8 +76,8 @@ function SignInPrompt() {
       <span className="eyebrow red">MEMBERS-ONLY GARAGE</span>
       <h3>Sign in to see the full collection.</h3>
       <p>
-        Prices, stock and the latest drops are shown to signed-in collectors. Creating an account
-        takes a minute.
+        Sign in to browse all cars, check stock and shop the latest drops. Creating an account takes
+        a minute.
       </p>
       <div className="home-signin-actions">
         <Link className="btn btn-primary" to="/account/login">
@@ -91,6 +92,9 @@ function SignInPrompt() {
 }
 
 export function HomePage() {
+  const flagship = useResource<{
+    items: { id: string; name: string; brand: string; pricePaise: number; photo: string | null }[];
+  }>('/homepage/featured');
   const browsable = useBrowsable();
   const { user } = useSession();
   const overview = useOverview();
@@ -108,24 +112,44 @@ export function HomePage() {
   return (
     <>
       <section className="garage-hero" aria-labelledby="garage-hero-title">
-        <div className="garage-hero-art">
+        <div className="garage-live">
+          <div className="garage-live-copy">
+            <p>THE DIECAST COLLECTOR’S GARAGE</p>
+            <h1 id="garage-hero-title">
+              Welcome to <span>Tiny Kars</span>
+            </h1>
+            <p>Authentic brands · Collector grade · Curated collections</p>
+            <Link className="garage-shop-link" to="/shop">
+              <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
+              <ArrowRight size={18} aria-hidden="true" />
+            </Link>
+          </div>
           <img
-            src={`${import.meta.env.BASE_URL}assets/tiny-kars-garage.webp`}
-            alt="Sprint D in a racing garage with diecast cars from Bburago, Majorette, Hot Wheels, Mini GT, Jada and Tomica"
+            className="garage-mascot"
+            src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
+            alt="Sprint D in a racing garage"
+            width="720"
+            height="1080"
             fetchPriority="high"
-            width="1600"
-            height="900"
           />
         </div>
-        <div className="garage-hero-actions">
-          <h1 id="garage-hero-title" className="garage-hero-title">
-            Welcome to Tiny Kars
-          </h1>
-          <Link className="garage-shop-link" to="/shop">
-            <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
-            <ArrowRight size={18} aria-hidden="true" />
-          </Link>
-        </div>
+        {!!flagship.data?.items.length && (
+          <div className="garage-featured">
+            <h2>Featured cars</h2>
+            <div className="garage-feature-grid">
+              {flagship.data.items.map((car) => (
+                <Link key={car.id} to={`/product/${car.id}`}>
+                  {car.photo && <img src={car.photo} alt={car.name} loading="lazy" />}
+                  <div>
+                    <small>{car.brand}</small>
+                    <strong>{car.name}</strong>
+                    <b>{money(car.pricePaise)}</b>
+                  </div>
+                </Link>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
       <div className="promise-strip">
         <div className="container">

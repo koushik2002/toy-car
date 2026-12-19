@@ -172,6 +172,16 @@ export interface Invoice {
   customer_phone: string;
   customer_address: string;
   payment_method: string;
+  payment_breakdown?: { cash: number; upi: number; card: number } | null;
+  event_id?: string | null;
+  revision?: number;
+  revisions?: {
+    revision: number;
+    reason: string;
+    settled_delta_paise: number;
+    accounting_review: boolean;
+    created_at: string;
+  }[];
   note: string;
   subtotal_paise: number;
   shipping_paise: number;
@@ -202,6 +212,8 @@ export interface Invoice {
     quantity: number;
     unit_price_paise: number;
     line_total_paise: number;
+    line_discount_paise?: number;
+    serial_codes?: string[];
   }[];
 }
 

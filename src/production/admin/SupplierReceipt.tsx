@@ -14,6 +14,9 @@ type DraftLine = {
   series: string;
   quantity: string;
   price: string;
+  cost: string;
+  stockType: 'Regular' | 'Custom';
+  stockSource: 'Vendor' | 'Other' | 'Unknown';
 };
 
 const newLine = (): DraftLine => ({
@@ -25,6 +28,9 @@ const newLine = (): DraftLine => ({
   series: '',
   quantity: '',
   price: '',
+  cost: '',
+  stockType: 'Regular',
+  stockSource: 'Vendor',
 });
 
 async function readInvoice(bytes: ArrayBuffer) {
@@ -68,8 +74,13 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const [result, setResult] = useState<{ alreadyReceived: boolean; units?: number }>();
+  const [result, setResult] = useState<{
+    alreadyReceived: boolean;
+    units?: number;
+    recordOnly?: boolean;
+  }>();
   const [reviewed, setReviewed] = useState(false);
+  const [recordOnly, setRecordOnly] = useState(false);
 
   async function select(file: File) {
     setSource(undefined);
@@ -129,6 +140,9 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
     try {
       const items = lines.map((line) => ({
         quantity: Number(line.quantity),
+        stockType: line.stockType,
+        stockSource: line.stockSource,
+        ...(line.cost !== '' ? { purchasePricePaise: rupeesToPaise(line.cost) } : {}),
         ...(line.mode === 'existing'
           ? { sku: line.sku.trim().toUpperCase() }
           : {
@@ -142,7 +156,9 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
         await mutate(
           '/admin/supplier-receipts',
           {
-            fileHash: source.hash,
+            ...(source.hash ? { fileHash: source.hash } : {}),
+            purchaseDate: String(fields.get('purchaseDate')),
+            recordOnly,
             items,
             supplier: String(fields.get('supplier') || '').trim(),
             invoiceReference: String(fields.get('invoiceReference') || '').trim(),
@@ -165,7 +181,9 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
           <p role="status">
             {result.alreadyReceived
               ? 'This supplier invoice has already been received.'
-              : `${result.units} cars received. Their unique labels are ready to print.`}
+              : result.recordOnly
+                ? 'Purchase recorded in history.'
+                : `${result.units} cars received. Their unique labels are ready to print.`}
           </p>
           <div className="cr-editor-actions">
             <Link className="btn btn-primary" to="/admin/labels" onClick={onClose}>
@@ -178,6 +196,18 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
         </>
       ) : (
         <>
+          <button
+            className="btn"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setSource({ hash: '', rows: [] });
+              setLines([newLine()]);
+              setReviewed(false);
+            }}
+          >
+            Enter purchase manually
+          </button>
           <label>
             Supplier invoice PDF
             <input
@@ -198,6 +228,30 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
           )}
           {source && (
             <form onSubmit={receive}>
+              <label>
+                Purchase date
+                <input
+                  type="date"
+                  name="purchaseDate"
+                  required
+                  defaultValue={new Date().toLocaleDateString('sv-SE', {
+                    timeZone: 'Asia/Kolkata',
+                  })}
+                />
+              </label>
+              <label>
+                Purchase action
+                <select
+                  value={recordOnly ? 'record' : 'receive'}
+                  onChange={(e) => {
+                    setRecordOnly(e.target.value === 'record');
+                    setReviewed(false);
+                  }}
+                >
+                  <option value="receive">Receive stock and create barcodes</option>
+                  <option value="record">Record purchase only</option>
+                </select>
+              </label>
               <div className="billing-field-grid">
                 <label>
                   Supplier name
@@ -217,11 +271,11 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
                   <summary>Read the text from the PDF</summary>
                   <pre className="supplier-pdf-text">{source.rows.join('\n')}</pre>
                 </details>
-              ) : (
+              ) : source.hash ? (
                 <p>
                   No selectable text was found. Read the PDF separately and enter the lines below.
                 </p>
-              )}
+              ) : null}
               <fieldset className="event-entry-fields" disabled={busy}>
                 {lines.map((line, index) => (
                   <div className="event-return-item" key={line.id}>
@@ -252,6 +306,46 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
                           onChange={(event) => update(line.id, { quantity: event.target.value })}
                         />
                       </label>
+                      <label>
+                        Purchase price per car (₹) {index + 1}
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={line.cost}
+                          placeholder="Unknown"
+                          onChange={(e) => update(line.id, { cost: e.target.value })}
+                        />
+                      </label>
+                      <label>
+                        Stock type
+                        <select
+                          value={line.stockType}
+                          onChange={(e) =>
+                            update(line.id, { stockType: e.target.value as DraftLine['stockType'] })
+                          }
+                        >
+                          <option>Regular</option>
+                          <option>Custom</option>
+                        </select>
+                      </label>
+                      {line.stockType === 'Custom' && (
+                        <label>
+                          Source
+                          <select
+                            value={line.stockSource}
+                            onChange={(e) =>
+                              update(line.id, {
+                                stockSource: e.target.value as DraftLine['stockSource'],
+                              })
+                            }
+                          >
+                            <option>Vendor</option>
+                            <option>Other</option>
+                            <option>Unknown</option>
+                          </select>
+                        </label>
+                      )}
                       {line.mode === 'existing' ? (
                         <label>
                           Tiny Kars SKU {index + 1}
@@ -347,7 +441,7 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
                 I checked these models and quantities against the delivery.
               </label>
               <button className="btn btn-primary" disabled={!reviewed || busy}>
-                {busy ? 'Receiving…' : 'Receive stock'}
+                {busy ? 'Saving…' : recordOnly ? 'Record purchase' : 'Receive stock'}
               </button>
             </form>
           )}

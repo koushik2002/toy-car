@@ -29,6 +29,7 @@ const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][]
   ['', 'Dashboard', LayoutDashboard, managers],
   ['products', 'Products', Package, managers],
   ['inventory', 'Inventory', Boxes, managers],
+  ['purchases', 'Purchases', Package, managers],
   ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
   ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
   ['events', 'Events', CalendarDays, ['seller', ...managers]],

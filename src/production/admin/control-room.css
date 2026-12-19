@@ -931,3 +931,263 @@
     row-gap: 7px;
   }
 }
+
+/* Spreadsheet billing desk, scoped to the operational pages. */
+.billing-context {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 12px;
+}
+.counter-billing {
+  --surface: #fff;
+  --text: #17223b;
+  --muted: #596a82;
+  --line: #dce2eb;
+  --yellow: #c33e13;
+  color: var(--text);
+  background: #f4f6fa;
+  border-radius: 14px;
+  padding: 16px;
+}
+.counter-billing .counter-entry,
+.counter-billing .counter-cart,
+.counter-billing .counter-payment {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.counter-billing .counter-workspace {
+  row-gap: 14px;
+  grid-template-rows: auto 1fr;
+}
+.counter-billing .counter-scan-field,
+.counter-billing input,
+.counter-billing textarea,
+.counter-billing select {
+  background: #fff;
+  color: #17223b;
+  border-color: #bdc9da;
+}
+.counter-billing .btn {
+  background: #fff;
+  color: #17223b;
+  border-color: #b8c5d7;
+}
+.counter-billing .btn-primary,
+.counter-billing .counter-add {
+  background: #d84618;
+  color: white;
+  border-color: #d84618;
+}
+.counter-billing .btn-primary:hover,
+.counter-billing .counter-add:hover {
+  background: #b7340d;
+  color: white;
+}
+.counter-billing .btn[aria-pressed='true'] {
+  background: #fff0e9;
+  color: #a83210;
+  border-color: #df5c32;
+}
+.counter-billing .counter-cart-heading span {
+  color: #596a82;
+}
+.bill-grid-head,
+.counter-billing .billing-line {
+  display: grid;
+  grid-template-columns: 25px minmax(105px, 1fr) 56px 70px 65px 70px 30px;
+  gap: 5px;
+  align-items: center;
+}
+.bill-grid-head {
+  padding: 9px 0;
+  background: #eff2f7;
+  font-size: 11px;
+  font-weight: 700;
+  margin: 8px 0;
+  color: #40516b;
+}
+.counter-billing .billing-line {
+  grid-template-areas: 'number name quantity price disc total remove' 'custom custom custom custom custom custom custom' 'serials serials serials serials serials serials serials' 'hsn hsn hsn hsn hsn hsn hsn';
+  padding: 10px 0;
+}
+.bill-line-number {
+  grid-area: number;
+  color: #64748b;
+  font-size: 12px;
+}
+.bill-line-price {
+  grid-area: price;
+  text-align: right;
+}
+.bill-line-discount {
+  grid-area: disc;
+}
+.bill-line-discount input {
+  width: 100%;
+  padding: 6px;
+}
+.bill-line-serials {
+  grid-area: serials;
+  font-size: 12px;
+  color: #40516b;
+}
+.bill-line-serials button {
+  margin: 5px;
+}
+.counter-billing .counter-line-quantity input {
+  padding: 6px;
+  width: 100%;
+}
+.counter-billing .counter-line-name small {
+  color: #596a82;
+}
+.payment-due {
+  background: #f0f3f8;
+  padding: 14px;
+  border-radius: 9px;
+  margin: 14px 0;
+}
+.payment-due strong {
+  display: block;
+  font-size: 30px;
+  margin-top: 4px;
+}
+.billing-payment-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.billing-split {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin-top: 12px;
+}
+.billing-split input {
+  padding: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.billing-split p {
+  grid-column: 1/-1;
+  font-size: 13px;
+}
+.counter-billing .panel {
+  background: white;
+  color: #17223b;
+}
+.counter-billing a:not(.btn) {
+  color: #173f81;
+}
+.counter-billing .counter-hsn summary {
+  color: #596a82;
+}
+@media (max-width: 1200px) {
+  .counter-billing .bill-grid-head {
+    display: none;
+  }
+  .counter-billing .billing-line {
+    grid-template-columns: minmax(0, 1fr) 64px 70px 30px;
+    grid-template-areas: 'name name total remove' 'price quantity disc disc' 'custom custom custom custom' 'serials serials serials serials' 'hsn hsn hsn hsn';
+  }
+  .bill-line-number {
+    display: none;
+  }
+  .bill-line-price {
+    text-align: left;
+  }
+  .bill-line-price:before {
+    content: 'Each ';
+    font-size: 11px;
+    color: #64748b;
+  }
+  .bill-line-discount {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .bill-line-discount:before {
+    content: 'Disc.';
+    font-size: 11px;
+    color: #64748b;
+  }
+}
+@media (max-width: 520px) {
+  .counter-billing {
+    padding: 8px;
+  }
+  .counter-billing .counter-cart,
+  .counter-billing .counter-entry,
+  .counter-billing .counter-payment {
+    padding: 12px;
+  }
+  .counter-billing .billing-line {
+    gap: 4px;
+  }
+  .counter-header nav {
+    gap: 10px;
+  }
+  .counter-header .brand img {
+    width: 54px;
+    height: 54px;
+  }
+}
+
+.counter-billing .counter-payment .totals {
+  margin: 12px 0;
+  color: #17223b;
+}
+.counter-billing .counter-payment .totals p {
+  color: #40516b;
+}
+.counter-billing .counter-payment .totals b {
+  color: #17223b;
+}
+.counter-header .brand,
+.counter-header .brand img {
+  width: 76px;
+  height: 66px;
+  object-fit: contain;
+  border-radius: 0;
+}
+
+.label-designer {
+  display: grid;
+  gap: 14px;
+  margin: 20px 0;
+}
+.label-design-stage {
+  position: relative;
+  background: white;
+  width: min(100%, 650px);
+  border: 1px solid #96a5b9;
+  overflow: hidden;
+  touch-action: none;
+}
+.label-design-stage img {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  object-fit: fill;
+}
+.label-design-stage button {
+  position: absolute;
+  padding: 0;
+  border: 1px dashed transparent;
+  border-radius: 0;
+  background: transparent;
+  touch-action: none;
+  cursor: move;
+  min-width: 0;
+  min-height: 0;
+}
+.label-design-stage button.selected,
+.label-design-stage button:hover {
+  border: 2px dashed #e45124;
+}

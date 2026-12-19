@@ -42,23 +42,31 @@ export async function nextProductCode(client: PoolClient, brand: string, series:
   return `${prefix}-P${String(number.rows[0].n).padStart(6, '0')}`;
 }
 
+// The same lock is used when a super admin assigns a code manually.
+export async function lockUnitCodes(client: PoolClient) {
+  await client.query('SELECT pg_advisory_xact_lock(98511433)');
+}
+
 export async function nextUnitCodes(
   client: PoolClient,
-  brand: string,
-  series: string,
+  _brand: string,
+  _series: string,
   count: number,
 ) {
   if (!Number.isInteger(count) || count < 1 || count > 100)
     throw new Error('Invalid unit allocation count.');
-  const { key, prefix } = await ensureSeriesPrefix(client, brand, series);
-  const number = await client.query<{ start: number }>(
-    `UPDATE catalogue_series_codes SET
-    next_unit_number=next_unit_number+$2 WHERE series_key=$1
-    RETURNING next_unit_number-$2 AS start`,
-    [key, count],
-  );
-  return Array.from(
-    { length: count },
-    (_, index) => `${prefix}-U${String(number.rows[0].start + index).padStart(9, '0')}`,
-  );
+  await lockUnitCodes(client);
+  const codes: string[] = [];
+  while (codes.length < count) {
+    const candidate = await client.query<{ code: string }>(
+      "SELECT nextval('inventory_global_serial_seq')::text AS code",
+    );
+    const code = candidate.rows[0].code;
+    const used = await client.query(
+      'SELECT 1 FROM inventory_units WHERE upper(serial_code)=$1 UNION ALL SELECT 1 FROM inventory_retired_serials WHERE serial_code=$1 LIMIT 1',
+      [code],
+    );
+    if (!used.rowCount) codes.push(code);
+  }
+  return codes;
 }

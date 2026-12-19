@@ -21,6 +21,7 @@ export function renderEventReport(report: EventReport) {
     expenses,
     cashSales,
     upiSales,
+    cardSales,
     cashExpenses,
     upiExpenses,
     cashAdjustments,
@@ -49,12 +50,13 @@ export function renderEventReport(report: EventReport) {
   section('Reconciliation');
   doc.text(`Opening cash float: ${money(event.cash_float_paise)}`);
   doc.text(`Cash sales: ${money(cashSales)}   |   Cash expenses: ${money(cashExpenses)}`);
+  doc.text(`Card sales: ${money(cardSales)}`);
   doc.text(`UPI sales: ${money(upiSales)}   |   UPI expenses: ${money(upiExpenses)}`);
   doc.text(
-    `Total sales: ${money(cashSales + upiSales)}   |   Total expenses: ${money(cashExpenses + upiExpenses)}`,
+    `Total sales: ${money(cashSales + upiSales + cardSales)}   |   Total expenses: ${money(cashExpenses + upiExpenses)}`,
   );
   doc.text(
-    `Sales less event expenses: ${money(cashSales + upiSales - cashExpenses - upiExpenses)}`,
+    `Sales less event expenses: ${money(cashSales + upiSales + cardSales - cashExpenses - upiExpenses)}`,
   );
   doc.text(
     `Expected closing cash: ${money(event.cash_float_paise + cashSales - cashExpenses + cashAdjustmentPaise)}`,
@@ -72,6 +74,10 @@ export function renderEventReport(report: EventReport) {
     doc.text(
       `Actual net UPI: ${money(event.closing.upiCounted)}   |   UPI difference: ${money(event.closing.upiDifference)}`,
     );
+    if (event.closing.cardCounted !== undefined)
+      doc.text(
+        `Actual card: ${money(event.closing.cardCounted)} | Card difference: ${money(event.closing.cardDifference ?? 0)}`,
+      );
     if (event.closing.note) doc.text(`Closing note: ${event.closing.note}`);
     if (event.closing.missingReason)
       doc.text(`Missing stock reason: ${event.closing.missingReason}`);

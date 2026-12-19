@@ -246,7 +246,7 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
         }
       if (specified.size) {
         const existing = await pool.query<{ sku: string; brand: string; series: string }>(
-          'SELECT sku,brand,series FROM catalogue_products WHERE sku=ANY($1::text[])',
+          'SELECT upper(sku) AS sku,brand,series FROM catalogue_products WHERE upper(sku)=ANY($1::text[]) UNION ALL SELECT a.sku,p.brand,p.series FROM catalogue_product_sku_aliases a JOIN catalogue_products p ON p.id=a.product_id WHERE a.sku=ANY($1::text[])',
           [[...specified]],
         );
         const existingMap = new Map(existing.rows.map((row) => [row.sku, row]));
@@ -388,7 +388,7 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
                     available: number;
                     serial_tracking: boolean;
                   }>(
-                    'SELECT id,available,serial_tracking FROM catalogue_products WHERE sku=$1 FOR UPDATE',
+                    'SELECT id,available,serial_tracking FROM catalogue_products WHERE upper(sku)=$1 OR id=(SELECT product_id FROM catalogue_product_sku_aliases WHERE sku=$1) FOR UPDATE',
                     [sku],
                   )
                 : null;

@@ -1345,4 +1345,507 @@ suite('storefront, account and operations features against PostgreSQL', () => {
       await local.close();
     }
   });
+
+  it('freezes and reprints an exact car only as super admin, then restores its availability', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ available: 2 });
+    const unitId = randomUUID();
+    const serialCode = `FREEZE-${unitId.slice(0, 12)}`;
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    await pool.query(
+      'INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3),($4,$2,$5)',
+      [unitId, productId, serialCode, randomUUID(), `${serialCode}-OTHER`],
+    );
+    const freeze = (headers: typeof owner.headers, frozen: boolean) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/units/${unitId}/freeze`,
+        headers,
+        payload: { frozen, reason: 'Test frozen car' },
+      });
+    const state = async () =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/billing/products?q=${encodeURIComponent(serialCode)}`,
+          headers: seller.headers,
+        })
+      ).json().items[0];
+    const unit = async () =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/admin/units?q=${encodeURIComponent(serialCode)}`,
+          headers: owner.headers,
+        })
+      )
+        .json()
+        .units.find((candidate: { id: string }) => candidate.id === unitId);
+
+    expect(await state()).toMatchObject({
+      scannedUnitId: unitId,
+      scannedUnitState: 'available',
+      available: 2,
+    });
+    expect((await freeze(seller.headers, true)).statusCode).toBe(403);
+    expect((await freeze(manager.headers, true)).statusCode).toBe(403);
+    expect((await freeze(owner.headers, true)).statusCode).toBe(200);
+    expect((await freeze(owner.headers, true)).statusCode).toBe(409);
+    expect(await state()).toMatchObject({ scannedUnitState: 'frozen', available: 1 });
+
+    await pool.query('UPDATE billing_settings SET active=false WHERE active');
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       VALUES($1,'Tiny Kars','TKF',0,true,$2,now())`,
+      [randomUUID(), owner.id],
+    );
+    const sale = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: seller.headers,
+      payload: {
+        channel: 'offline',
+        customerName: 'Walk-in customer',
+        paymentMethod: 'cash',
+        idempotencyKey: randomUUID(),
+        items: [{ productId, quantity: 1, serialCodes: [serialCode] }],
+      },
+    });
+    expect(sale.statusCode).toBe(409);
+    expect(await state()).toMatchObject({ scannedUnitState: 'frozen', available: 1 });
+    expect((await freeze(owner.headers, false)).statusCode).toBe(200);
+    expect(await state()).toMatchObject({ scannedUnitState: 'available', available: 2 });
+
+    const reprint = (headers: typeof owner.headers) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/units/${unitId}/reprints`,
+        headers,
+        payload: { reason: 'Damaged label' },
+      });
+    expect((await reprint(seller.headers)).statusCode).toBe(403);
+    expect((await unit()).reprintCount).toBe(0);
+    const recorded = await reprint(owner.headers);
+    expect(recorded.statusCode).toBe(201);
+    expect(await unit()).toMatchObject({ serialCode, reprintCount: 1, state: 'available' });
+    const label = await app.inject({
+      method: 'GET',
+      url: recorded.json().labelUrl,
+      headers: owner.headers,
+    });
+    expect(label.statusCode).toBe(200);
+    expect(label.headers['content-type']).toContain('image/svg+xml');
+    expect(label.body).toContain(serialCode);
+  });
+
+  it('records vendor purchases without duplicating stock and keeps per-piece cost private', async () => {
+    const admin = await account('super_admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ price: 50000, available: 0 });
+    const product = (
+      await pool.query('SELECT sku FROM catalogue_products WHERE id=$1', [productId])
+    ).rows[0];
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const vendor = 'Vendor ' + randomUUID();
+    const receipt = (invoiceReference: string, recordOnly: boolean, purchasePricePaise: number) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/admin/supplier-receipts',
+        headers: admin.headers,
+        payload: {
+          supplier: vendor,
+          invoiceReference,
+          recordOnly,
+          items: [{ sku: product.sku.toUpperCase(), quantity: 2, purchasePricePaise }],
+        },
+      });
+    expect((await receipt('OLD', true, 20000)).statusCode).toBe(201);
+    expect((await receipt('NEW', false, 25000)).statusCode).toBe(201);
+    expect((await receipt('NEW', false, 25000)).json().alreadyReceived).toBe(true);
+    const units = await pool.query(
+      'SELECT serial_code,purchase_price_paise FROM inventory_units WHERE product_id=$1',
+      [productId],
+    );
+    expect(units.rows).toHaveLength(2);
+    expect(
+      units.rows.every(
+        (unit) => unit.purchase_price_paise === 25000 && /^\d{6,}$/.test(unit.serial_code),
+      ),
+    ).toBe(true);
+    const history = await app.inject({
+      method: 'GET',
+      url: '/api/admin/supplier-receipts',
+      headers: admin.headers,
+    });
+    expect(
+      history.json().items.filter((item: { supplier: string }) => item.supplier === vendor),
+    ).toHaveLength(2);
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: '/api/admin/supplier-receipts',
+          headers: seller.headers,
+        })
+      ).statusCode,
+    ).toBe(403);
+    const lookup = await app.inject({
+      method: 'GET',
+      url: `/api/billing/products?q=${units.rows[0].serial_code}`,
+      headers: seller.headers,
+    });
+    expect(lookup.json().items[0]).not.toHaveProperty('purchasePricePaise');
+  });
+
+  it('opens a pack once and revises an event bill with the exact swapped unit', async () => {
+    const admin = await account('super_admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ price: 60000, available: 1 });
+    const parent = randomUUID(),
+      packCode = 'PACK-' + parent;
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    await pool.query(
+      'INSERT INTO inventory_units(id,product_id,serial_code,purchase_price_paise) VALUES($1,$2,$3,30000)',
+      [parent, productId, packCode],
+    );
+    const children = [
+      { name: 'Loose A', sellingPricePaise: 50000, purchasePricePaise: 15000 },
+      { name: 'Loose B', sellingPricePaise: 50000, purchasePricePaise: 15000 },
+    ];
+    const entryId = randomUUID();
+    const open = () =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/units/${parent}/open-pack`,
+        headers: admin.headers,
+        payload: { entryId, children },
+      });
+    const opened = await open();
+    expect(opened.statusCode, opened.body).toBe(200);
+    expect((await open()).json().alreadyOpened).toBe(true);
+    const { rows: units } = await pool.query(
+      'SELECT id,product_id,serial_code,stock_type FROM inventory_units WHERE parent_unit_id=$1 ORDER BY serial_code',
+      [parent],
+    );
+    expect(units).toHaveLength(2);
+    expect(units.every((unit) => unit.stock_type === 'Custom')).toBe(true);
+    const eventId = randomUUID();
+    await pool.query(
+      "INSERT INTO billing_events(id,name,event_date,cash_float_paise,created_by) VALUES($1,'Revision test',(now() AT TIME ZONE 'Asia/Kolkata')::date,0,$2)",
+      [eventId, admin.id],
+    );
+    await pool.query('INSERT INTO billing_event_sellers(event_id,seller_id) VALUES($1,$2)', [
+      eventId,
+      seller.id,
+    ]);
+    for (const unit of units) {
+      const reserved = await app.inject({
+        method: 'POST',
+        url: `/api/admin/events/${eventId}/entries`,
+        headers: admin.headers,
+        payload: {
+          kind: 'stock',
+          productId: unit.product_id,
+          quantity: 1,
+          serialCodes: [unit.serial_code],
+          entryId: randomUUID(),
+        },
+      });
+      expect(reserved.statusCode, reserved.body).toBe(200);
+    }
+    await pool.query('UPDATE billing_settings SET active=false WHERE active');
+    await pool.query(
+      "INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at) VALUES($1,'Tiny Kars','REV',0,true,$2,now())",
+      [randomUUID(), admin.id],
+    );
+    const sale = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: seller.headers,
+      payload: {
+        channel: 'offline',
+        eventId,
+        customerName: 'Test customer',
+        paymentMethod: 'cash',
+        idempotencyKey: randomUUID(),
+        items: [
+          { productId: units[0].product_id, quantity: 1, serialCodes: [units[0].serial_code] },
+        ],
+      },
+    });
+    expect(sale.statusCode, sale.body).toBe(201);
+    const id = sale.json().invoice.id;
+    const payload = {
+      revisionId: randomUUID(),
+      expectedRevision: 0,
+      customerName: 'Corrected customer',
+      customerPhone: '',
+      serialCodes: [units[1].serial_code],
+      paymentMethod: 'split',
+      paymentBreakdown: { cash: 10000, upi: 40000, card: 0 },
+      discountPaise: 0,
+      expectedTotalPaise: 50000,
+      settledDeltaPaise: 0,
+      reason: 'Swapped cars',
+    };
+    const edit = () =>
+      app.inject({
+        method: 'POST',
+        url: `/api/billing/invoices/${id}/revisions`,
+        headers: seller.headers,
+        payload,
+      });
+    const revised = await edit();
+    expect(revised.statusCode, revised.body).toBe(200);
+    expect((await edit()).statusCode).toBe(200);
+    const current = await app.inject({
+      method: 'GET',
+      url: `/api/billing/invoices/${id}`,
+      headers: seller.headers,
+    });
+    expect(current.json().invoice).toMatchObject({
+      revision: 1,
+      customer_name: 'Corrected customer',
+      payment_method: 'split',
+      total_paise: 50000,
+    });
+    expect(current.json().invoice.items[0].serial_codes).toEqual([units[1].serial_code]);
+    const states = await pool.query(
+      'SELECT state FROM inventory_units WHERE parent_unit_id=$1 ORDER BY serial_code',
+      [parent],
+    );
+    expect(states.rows.map((row) => row.state)).toEqual(['reserved', 'sold']);
+    const ledger = await app.inject({
+      method: 'GET',
+      url: `/api/admin/events/${eventId}`,
+      headers: admin.headers,
+    });
+    expect(ledger.json()).toMatchObject({ cashSales: 10000, upiSales: 40000 });
+    const close = await app.inject({
+      method: 'POST',
+      url: `/api/admin/events/${eventId}/entries`,
+      headers: admin.headers,
+      payload: {
+        kind: 'close',
+        entryId: randomUUID(),
+        cashPaise: 10000,
+        upiPaise: 40000,
+        cardPaise: 0,
+        note: '',
+        countedStock: { [units[0].product_id]: 1, [units[1].product_id]: 0 },
+        returnedSerials: { [units[0].product_id]: [units[0].serial_code] },
+        missingSerials: [],
+      },
+    });
+    expect(close.statusCode, close.body).toBe(200);
+    const corrected = await app.inject({
+      method: 'POST',
+      url: `/api/billing/invoices/${id}/revisions`,
+      headers: admin.headers,
+      payload: {
+        ...payload,
+        revisionId: randomUUID(),
+        expectedRevision: 1,
+        serialCodes: [units[0].serial_code],
+        paymentBreakdown: { cash: 20000, upi: 30000, card: 0 },
+        reason: 'Closed event correction',
+      },
+    });
+    expect(corrected.statusCode, corrected.body).toBe(200);
+    const closedReport = await app.inject({
+      method: 'GET',
+      url: `/api/admin/events/${eventId}`,
+      headers: admin.headers,
+    });
+    expect(closedReport.json()).toMatchObject({
+      cashSales: 20000,
+      upiSales: 30000,
+      event: { closing: { cashDifference: -10000, upiDifference: 10000 } },
+    });
+  });
+
+  it('atomically edits spreadsheet rows and reconciles an exact shelf count', async () => {
+    const owner = await account('super_admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ price: 50000, available: 2 });
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const codes = ['COUNT-' + randomUUID(), 'COUNT-' + randomUUID()];
+    for (const code of codes)
+      await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+        randomUUID(),
+        productId,
+        code,
+      ]);
+    const details = await app.inject({
+      method: 'GET',
+      url: `/api/admin/products/${productId}`,
+      headers: owner.headers,
+    });
+    const product = details.json().product;
+    const settings = await app.inject({
+      method: 'PUT',
+      url: '/api/admin/product-sheet/settings',
+      headers: owner.headers,
+      payload: {
+        columns: [
+          {
+            id: 'custom-colour',
+            label: 'Colour',
+            visible: true,
+            width: 140,
+            pinned: false,
+            type: 'dropdown',
+            options: ['Red', 'Blue'],
+          },
+        ],
+      },
+    });
+    expect(settings.statusCode, settings.body).toBe(200);
+    const payload = {
+      rows: [
+        {
+          id: productId,
+          updatedAt: product.updatedAt,
+          values: { sku: 'EDIT-' + randomUUID(), brand: 'Corrected brand', pricePaise: 45000 },
+          customFields: { 'custom-colour': 'Red' },
+        },
+      ],
+    };
+    const edit = (headers: typeof owner.headers) =>
+      app.inject({ method: 'POST', url: '/api/admin/product-sheet/save', headers, payload });
+    expect((await edit(seller.headers)).statusCode).toBe(403);
+    const edited = await edit(owner.headers);
+    expect(edited.statusCode, edited.body).toBe(200);
+    expect((await edit(owner.headers)).statusCode).toBe(409);
+    const countPayload = {
+      expected: 2,
+      counted: 1,
+      missingSerials: [codes[1]],
+      reason: 'One car missing',
+      entryId: randomUUID(),
+    };
+    const count = () =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/products/${productId}/count`,
+        headers: owner.headers,
+        payload: countPayload,
+      });
+    const counted = await count();
+    expect(counted.statusCode, counted.body).toBe(200);
+    expect((await count()).statusCode).toBe(200);
+    expect(
+      (await pool.query('SELECT state FROM inventory_units WHERE serial_code=$1', [codes[0]]))
+        .rows[0].state,
+    ).toBe('available');
+    expect(
+      (await pool.query('SELECT state FROM inventory_units WHERE serial_code=$1', [codes[1]]))
+        .rows[0].state,
+    ).toBe('missing');
+    const publicProduct = await app.inject({
+      method: 'GET',
+      url: `/api/products/${productId}`,
+      headers: seller.headers,
+    });
+    expect(publicProduct.body).not.toContain('custom-colour');
+  });
+
+  it('allows only the super admin to change a unique barcode and retires the previous code', async () => {
+    const owner = await account('super_admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ price: 50000, available: 2 });
+    const id = randomUUID(),
+      other = randomUUID();
+    const code = 'EDIT-' + id,
+      duplicate = 'EDIT-' + other;
+    await pool.query(
+      'INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3),($4,$2,$5)',
+      [id, productId, code, other, duplicate],
+    );
+    const change = (headers: typeof owner.headers, serialCode: string, previousSerial = code) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/api/admin/units/${id}/serial`,
+        headers,
+        payload: { serialCode, previousSerial, reason: 'Correct label' },
+      });
+    // Use compact serials valid under the API.
+    expect((await change(seller.headers, '999900')).statusCode).toBe(403);
+    const blocked = await change(owner.headers, duplicate.toLowerCase());
+    expect(blocked.statusCode, blocked.body).toBe(409);
+    expect(blocked.json().error.message).toContain(duplicate.toUpperCase());
+    expect((await change(owner.headers, '999900')).statusCode).toBe(200);
+    expect((await change(owner.headers, '999901')).statusCode).toBe(409);
+    expect((await change(owner.headers, code, '999900')).statusCode).toBe(409);
+    const unit = await pool.query(
+      'SELECT serial_code,state,product_id FROM inventory_units WHERE id=$1',
+      [id],
+    );
+    expect(unit.rows[0]).toMatchObject({
+      serial_code: '999900',
+      state: 'available',
+      product_id: productId,
+    });
+    const lookup = await app.inject({
+      method: 'GET',
+      url: '/api/billing/products?q=999900',
+      headers: seller.headers,
+    });
+    expect(lookup.json().items[0].scannedUnitId).toBe(id);
+  });
+
+  it('stores physical dimensions while rejecting negative weight and disabled serial tracking', async () => {
+    const owner = await account('super_admin');
+    const productId = await publishedProduct({ available: 0 });
+    const url = `/api/admin/products/${productId}`;
+    const dimensions = { weightGrams: 75, lengthMm: 60, widthMm: 25, heightMm: 30 };
+    const update = (payload: Record<string, unknown>) =>
+      app.inject({ method: 'PATCH', url, headers: owner.headers, payload });
+    expect((await update(dimensions)).statusCode).toBe(200);
+    const product = await app.inject({ method: 'GET', url, headers: owner.headers });
+    expect(product.json().product).toMatchObject(dimensions);
+    expect((await update({ weightGrams: -1 })).statusCode).toBe(400);
+    expect((await update({ serialTracking: false })).json().error.code).toBe(
+      'UNIT_SERIALS_REQUIRED',
+    );
+  });
+
+  it('limits percentage vouchers to 50 percent and ₹100 and rejects non-Indian PIN formats', async () => {
+    const owner = await account('super_admin');
+    const customer = await account('customer');
+    const productId = await publishedProduct({ price: 50000, available: 2 });
+    await pool.query('UPDATE commerce_shipping_policies SET active=false WHERE active');
+    await pool.query(
+      `INSERT INTO commerce_shipping_policies(id,mode,base_paise,created_by,active,activated_at)
+       VALUES($1,'flat',0,$2,true,now())`,
+      [randomUUID(), owner.id],
+    );
+    const code = `CAP-${randomUUID().slice(0, 8)}`;
+    const voucher = {
+      code,
+      kind: 'percent',
+      value: 5000,
+      maxDiscountPaise: 10000,
+      useScope: 'once_per_customer',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+    const create = (payload: typeof voucher) =>
+      app.inject({ method: 'POST', url: '/api/admin/vouchers', headers: owner.headers, payload });
+    expect((await create({ ...voucher, value: 5001 })).statusCode).toBe(400);
+    expect((await create({ ...voucher, maxDiscountPaise: 10001 })).statusCode).toBe(400);
+    expect((await create(voucher)).statusCode).toBe(201);
+    const quote = (postalCode: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/checkout/quote',
+        headers: customer.headers,
+        payload: { postalCode, items: [{ productId, quantity: 1 }], voucherCode: code },
+      });
+    const valid = await quote('560001');
+    expect(valid.statusCode).toBe(200);
+    expect(valid.json().voucherDiscountPaise).toBe(10000);
+    expect((await quote('90210')).statusCode).toBe(400);
+  });
 });

@@ -37,10 +37,13 @@ type EventUnit = { product_id: string; serial_code: string };
 type Closing = {
   cashCounted: number;
   upiCounted: number;
+  cardCounted?: number;
+  cardDifference?: number;
   cashDifference: number;
   upiDifference: number;
   note: string;
   countedStock: Record<string, number>;
+  returnedSerials?: Record<string, string[]>;
   missingUnits?: EventUnit[];
   missingReason?: string;
 };
@@ -70,6 +73,7 @@ type Action =
       kind: 'close';
       cashPaise: number;
       upiPaise: number;
+      cardPaise?: number;
       note: string;
       countedStock: Record<string, number>;
       returnedSerials?: Record<string, string[]>;
@@ -131,6 +135,7 @@ async function eventLedger(client: PoolClient, id: string, includeItems = false)
       invoice_number: string;
       customer_name: string;
       payment_method: string;
+      payment_breakdown: { cash: number; upi: number; card: number } | null;
       subtotal_paise: number;
       shipping_paise: number;
       discount_paise: number;
@@ -138,7 +143,7 @@ async function eventLedger(client: PoolClient, id: string, includeItems = false)
       total_paise: number;
       created_at: Date;
     }>(
-      `SELECT id,invoice_number,customer_name,payment_method,subtotal_paise,shipping_paise,
+      `SELECT id,invoice_number,customer_name,payment_method,payment_breakdown,subtotal_paise,shipping_paise,
         discount_paise,tax_paise,total_paise,created_at
      FROM billing_invoices WHERE event_id=$1 ORDER BY created_at,id`,
       [id],
@@ -160,14 +165,17 @@ async function eventLedger(client: PoolClient, id: string, includeItems = false)
       [id],
     )
   ).rows;
-  const cashSales = sales.reduce(
-    (sum, sale) => sum + (sale.payment_method === 'cash' ? sale.total_paise : 0),
-    0,
-  );
-  const upiSales = sales.reduce(
-    (sum, sale) => sum + (sale.payment_method === 'upi' ? sale.total_paise : 0),
-    0,
-  );
+  const methodSales = (method: 'cash' | 'upi' | 'card') =>
+    sales.reduce(
+      (sum, sale) =>
+        sum +
+        (sale.payment_breakdown?.[method] ??
+          (sale.payment_method === method ? sale.total_paise : 0)),
+      0,
+    );
+  const cashSales = methodSales('cash');
+  const upiSales = methodSales('upi');
+  const cardSales = methodSales('card');
   const cashExpenses = expenses.reduce(
     (sum, row) => sum + (row.method === 'cash' ? row.amount_paise : 0),
     0,
@@ -195,6 +203,7 @@ async function eventLedger(client: PoolClient, id: string, includeItems = false)
     expenses,
     cashSales,
     upiSales,
+    cardSales,
     cashExpenses,
     upiExpenses,
     cashAdjustments,
@@ -236,7 +245,7 @@ async function moveStock(
   const product = (
     await client.query<{ available: number; serial_tracking: boolean }>(
       `UPDATE catalogue_products SET available=available+$2,updated_at=now()
-     WHERE id=$1 AND available+$2>=0 AND ($2>0 OR published_at IS NOT NULL)
+     WHERE id=$1 AND available+$2>=0 AND ($2>0 OR published_at IS NOT NULL OR serial_tracking)
      RETURNING available,serial_tracking`,
       [productId, delta],
     )
@@ -553,6 +562,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
                 entryId: uuid,
                 cashPaise: amount,
                 upiPaise: { ...amount, minimum: -amount.maximum },
+                cardPaise: amount,
                 note: string(0, 500),
                 countedStock: {
                   type: 'object',
@@ -728,12 +738,15 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             missingUnits.some((unit) => !confirmed.has(unit.serial_code))
           )
             conflict('Review and confirm the exact missing serials before closing.');
-          const { cashSales, upiSales, cashExpenses, upiExpenses, cashAdjustmentPaise } =
+          const { cashSales, upiSales, cardSales, cashExpenses, upiExpenses, cashAdjustmentPaise } =
             await eventLedger(client, id);
           const cashDifference =
             b.cashPaise - (event.cash_float_paise + cashSales - cashExpenses + cashAdjustmentPaise);
           const upiDifference = b.upiPaise - (upiSales - upiExpenses);
-          if ((cashDifference || upiDifference) && !b.note.trim())
+          if (cardSales && b.cardPaise === undefined)
+            conflict('Enter the actual card total before closing.');
+          const cardDifference = (b.cardPaise ?? 0) - cardSales;
+          if ((cashDifference || upiDifference || cardDifference) && !b.note.trim())
             conflict('Explain the payment difference before closing.');
           if (missingUnits.length) {
             const updated = await client.query(
@@ -751,6 +764,9 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           const closing = {
             cashSales,
             upiSales,
+            cardSales,
+            cardCounted: b.cardPaise ?? 0,
+            cardDifference,
             cashExpenses,
             upiExpenses,
             cashCounted: b.cashPaise,
@@ -759,6 +775,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             upiDifference,
             note: b.note.trim(),
             countedStock: b.countedStock,
+            returnedSerials: b.returnedSerials ?? {},
             ...(missingUnits.length ? { missingUnits, missingReason } : {}),
           };
           await client.query(

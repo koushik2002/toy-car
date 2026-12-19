@@ -15,9 +15,16 @@ import { apiBase, money, mutate, request, send, type CatalogueProduct } from '..
 import { Badge, Empty, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import { ProductSheet } from './ProductSheet';
 import { SupplierReceipt } from './SupplierReceipt';
 
-export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
+export type AdminProduct = CatalogueProduct & {
+  published: boolean;
+  serialTracking: boolean;
+  purchasePricePaise?: number | null;
+  updatedAt?: string;
+  customFields?: Record<string, string>;
+};
 type ProductList = { items: AdminProduct[]; total: number; brands: string[] };
 type ImportPreview = {
   jobId: string;
@@ -105,7 +112,8 @@ function downloadTemplate() {
 
 export function ProductsPage() {
   const ui = useUI();
-  const { csrfToken } = useRole();
+  const { csrfToken, superAdmin } = useRole();
+  const [sheet, setSheet] = useState(false);
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [brand, setBrand] = useState('');
@@ -150,7 +158,13 @@ export function ProductsPage() {
 
   return (
     <>
-      <PageHeading title="THE COLLECTIBLES." />
+      <PageHeading title="THE COLLECTIBLES.">
+        {superAdmin && (
+          <button className="btn" onClick={() => setSheet(!sheet)}>
+            {sheet ? 'Product list' : 'Edit products'}
+          </button>
+        )}
+      </PageHeading>
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />
@@ -223,116 +237,127 @@ export function ProductsPage() {
           ? 'Loading models…'
           : `${total} models · A model goes live once all five photos are added and it is published.`}
       </p>
-      <div className="panel table-panel">
-        {list.error ? (
-          <Empty title="Products could not be loaded" detail={list.error.message}>
-            <button className="btn" onClick={list.reload}>
-              Try again
-            </button>
-          </Empty>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Collectible</th>
-                  <th>Code</th>
-                  <th>Brand / series</th>
-                  <th>Scale</th>
-                  <th>Price</th>
-                  <th>Stock</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((product) => {
-                  const low = product.available <= product.lowStockThreshold;
-                  return (
-                    <tr key={product.id}>
-                      <td>
-                        <div className="table-product">
-                          <Photo url={product.images[0]?.url} alt="" />
-                          <span>
-                            <b>{product.name}</b>
-                            <small>
-                              {product.condition}
-                              {product.rare ? ' · ✦ Rare' : ''} · {product.images.length}/5 photos
-                            </small>
+      {sheet && <ProductSheet items={items} onSaved={list.reload} />}
+      {!sheet && (
+        <div className="panel table-panel">
+          {list.error ? (
+            <Empty title="Products could not be loaded" detail={list.error.message}>
+              <button className="btn" onClick={list.reload}>
+                Try again
+              </button>
+            </Empty>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Collectible</th>
+                    <th>Code</th>
+                    <th>Brand / series</th>
+                    <th>Scale</th>
+                    <th>Purchase</th>
+                    <th>Sticker</th>
+                    <th>Selling</th>
+                    <th>Stock</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((product) => {
+                    const low = product.available <= product.lowStockThreshold;
+                    return (
+                      <tr key={product.id}>
+                        <td>
+                          <div className="table-product">
+                            <Photo url={product.images[0]?.url} alt="" />
+                            <span>
+                              <b>{product.name}</b>
+                              <small>
+                                {product.condition}
+                                {product.rare ? ' · ✦ Rare' : ''} · {product.images.length}/5 photos
+                              </small>
+                            </span>
+                          </div>
+                        </td>
+                        <td>{product.sku}</td>
+                        <td>
+                          {product.brand}
+                          <small>{product.series}</small>
+                        </td>
+                        <td>{product.scale || '—'}</td>
+                        <td>
+                          {product.purchasePricePaise == null
+                            ? '—'
+                            : money(product.purchasePricePaise)}
+                        </td>
+                        <td>{money(product.mrpPaise)}</td>
+                        <td>{money(product.pricePaise)}</td>
+                        <td>
+                          <span className={low ? 'low' : ''}>
+                            {product.available}
+                            {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
                           </span>
-                        </div>
-                      </td>
-                      <td>{product.sku}</td>
-                      <td>
-                        {product.brand}
-                        <small>{product.series}</small>
-                      </td>
-                      <td>{product.scale || '—'}</td>
-                      <td>{money(product.pricePaise)}</td>
-                      <td>
-                        <span className={low ? 'low' : ''}>
-                          {product.available}
-                          {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
-                        </span>
-                      </td>
-                      <td>
-                        <Badge
-                          status={product.published ? 'live' : 'draft'}
-                          label={
-                            product.requiresReview
-                              ? 'Needs name review'
-                              : product.published
-                                ? 'Live'
-                                : 'Draft'
-                          }
-                        />
-                      </td>
-                      <td>
-                        <div className="table-actions">
-                          <button
-                            className="icon-btn"
-                            aria-label={`Edit ${product.name}`}
-                            onClick={() => setEditing(product)}
-                          >
-                            <Pencil size={16} />
-                          </button>
-                          <Link
-                            className="icon-btn"
-                            aria-label={`Open unique serial labels for ${product.name}`}
-                            to="/admin/labels"
-                          >
-                            <Barcode size={16} />
-                          </Link>
-                          <button
-                            className="btn btn-small"
-                            disabled={
-                              !product.published &&
-                              (product.images.length < 5 || product.requiresReview)
+                        </td>
+                        <td>
+                          <Badge
+                            status={product.published ? 'live' : 'draft'}
+                            label={
+                              product.requiresReview
+                                ? 'Needs name review'
+                                : product.published
+                                  ? 'Live'
+                                  : 'Draft'
                             }
-                            title={
-                              !product.published && product.requiresReview
-                                ? 'Replace the temporary import identifier first'
-                                : !product.published && product.images.length < 5
-                                  ? 'Add all five photos first'
-                                  : undefined
-                            }
-                            onClick={() => void quickToggle(product)}
-                          >
-                            {product.published ? 'Archive' : 'Publish'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {!list.loading && !list.error && !items.length && (
-          <Empty title="No models match your search" detail="Clear a filter or add a model." />
-        )}
-      </div>
+                          />
+                        </td>
+                        <td>
+                          <div className="table-actions">
+                            <button
+                              className="icon-btn"
+                              aria-label={`Edit ${product.name}`}
+                              onClick={() => setEditing(product)}
+                            >
+                              <Pencil size={16} />
+                            </button>
+                            <Link
+                              className="icon-btn"
+                              aria-label={`Open unique serial labels for ${product.name}`}
+                              to="/admin/labels"
+                            >
+                              <Barcode size={16} />
+                            </Link>
+                            <button
+                              className="btn btn-small"
+                              disabled={
+                                !product.published &&
+                                (product.images.length < 5 || product.requiresReview)
+                              }
+                              title={
+                                !product.published && product.requiresReview
+                                  ? 'Replace the temporary import identifier first'
+                                  : !product.published && product.images.length < 5
+                                    ? 'Add all five photos first'
+                                    : undefined
+                              }
+                              onClick={() => void quickToggle(product)}
+                            >
+                              {product.published ? 'Archive' : 'Publish'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {!list.loading && !list.error && !items.length && (
+            <Empty title="No models match your search" detail="Clear a filter or add a model." />
+          )}
+        </div>
+      )}
       {total > pageSize && (
         <div className="cr-pager">
           <button
@@ -386,6 +411,7 @@ type Draft = {
   scale: string;
   condition: string;
   price: string;
+  purchasePrice: string;
   mrp: string;
   lowStockThreshold: string;
   rare: boolean;
@@ -410,6 +436,8 @@ function draftOf(product: AdminProduct | null): Draft {
     condition: product?.condition || 'New',
     price: product ? String(product.pricePaise / 100) : '',
     mrp: product ? String(product.mrpPaise / 100) : '',
+    purchasePrice:
+      product?.purchasePricePaise == null ? '' : String(product.purchasePricePaise / 100),
     lowStockThreshold: String(product?.lowStockThreshold ?? 3),
     rare: product?.rare ?? false,
     offer: product?.offer ?? '',
@@ -436,7 +464,7 @@ function ProductEditor({
   onSaved: () => void;
 }) {
   const ui = useUI();
-  const { csrfToken } = useRole();
+  const { csrfToken, superAdmin } = useRole();
   const [product, setProduct] = useState(initial);
   const [draft, setDraft] = useState<Draft>(draftOf(initial));
   const [busy, setBusy] = useState(false);
@@ -463,6 +491,7 @@ function ProductEditor({
       condition: draft.condition,
       pricePaise: rupeesToPaise(draft.price),
       mrpPaise: rupeesToPaise(draft.mrp),
+      purchasePricePaise: draft.purchasePrice === '' ? null : rupeesToPaise(draft.purchasePrice),
       lowStockThreshold: Number(draft.lowStockThreshold || 0),
       rare: draft.rare,
       offer: draft.offer.trim() || null,
@@ -495,8 +524,13 @@ function ProductEditor({
         const changed = Object.fromEntries(
           Object.entries(fields).filter(([key]) => {
             const draftKey =
-              ({ pricePaise: 'price', mrpPaise: 'mrp' } as Record<string, keyof Draft>)[key] ||
-              (key as keyof Draft);
+              (
+                {
+                  pricePaise: 'price',
+                  mrpPaise: 'mrp',
+                  purchasePricePaise: 'purchasePrice',
+                } as Record<string, keyof Draft>
+              )[key] || (key as keyof Draft);
             return draft[draftKey] !== before[draftKey];
           }),
         );
@@ -596,7 +630,7 @@ function ProductEditor({
               required
               maxLength={100}
               value={draft.brand}
-              disabled={!!product}
+              disabled={!!product && !superAdmin}
               onChange={(e) => set('brand', e.target.value)}
             />
             <datalist id="cr-brands">
@@ -611,14 +645,15 @@ function ProductEditor({
               required
               maxLength={100}
               value={draft.series}
-              disabled={!!product}
+              disabled={!!product && !superAdmin}
               onChange={(e) => set('series', e.target.value)}
             />
           </label>
           {product && (
             <small className="span-2 muted">
-              Brand and series are fixed once a product code is issued. Create a new model for a
-              different series.
+              {superAdmin
+                ? 'Correct brand or series while keeping this model’s existing SKU and physical barcodes.'
+                : 'Ask the super admin to correct brand or series.'}
             </small>
           )}
           <label>
@@ -690,7 +725,7 @@ function ProductEditor({
             />
           </label>
           <label>
-            MRP (₹)
+            Sticker price (MRP) (₹)
             <input
               type="number"
               min="0"
@@ -699,6 +734,18 @@ function ProductEditor({
               value={draft.mrp}
               onChange={(e) => set('mrp', e.target.value)}
             />
+          </label>
+          <label>
+            Purchase price (₹)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={draft.purchasePrice}
+              placeholder="Unknown"
+              onChange={(e) => set('purchasePrice', e.target.value)}
+            />
+            <small>Default for new stock. Received pieces retain their own cost.</small>
           </label>
           <label>
             Low-stock alert at

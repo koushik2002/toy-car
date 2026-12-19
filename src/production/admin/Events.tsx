@@ -1,9 +1,10 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams, useParams } from 'react-router-dom';
 import { ArrowDownToLine, Barcode, PackageCheck, ShoppingBasket, X } from 'lucide-react';
 import { apiBase, money, mutate, request, send } from '../api';
 import { ErrorPanel, PageLoading } from '../ui';
 import { useResource } from '../useResource';
+import { BillingPage } from './Billing';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
 
 type EventRecord = {
@@ -15,6 +16,8 @@ type EventRecord = {
   closing: {
     cashCounted: number;
     upiCounted: number;
+    cardCounted?: number;
+    cardDifference?: number;
     cashDifference: number;
     upiDifference: number;
     note: string;
@@ -47,6 +50,7 @@ type EventDetail = {
   expenses: { id: string; description: string; method: string; amount_paise: number }[];
   cashSales: number;
   upiSales: number;
+  cardSales: number;
   cashExpenses: number;
   upiExpenses: number;
   cashAdjustments: { id: string; delta_paise: number; reason: string }[];
@@ -397,78 +401,6 @@ function StockPicker() {
   );
 }
 
-function EventSaleItems({
-  products,
-  eventId,
-}: {
-  products: EventDetail['stock'];
-  eventId: string;
-}) {
-  const [feedback, setFeedback] = useState('');
-  const [serials, setSerials] = useState<Record<string, string[]>>({});
-  const scanned = useRef(new Map<string, string>());
-  const scanner = useEventScanner(async (code) => {
-    setFeedback('');
-    if (scanned.current.has(code)) throw new Error('This car is already on the bill.');
-    let model = products.find((product) => product.sku.toUpperCase() === code);
-    let serialCode = '';
-    if (!model) {
-      const unit = await findUnit(code);
-      if (unit.scannedUnitState !== 'reserved' || unit.scannedEventId !== eventId)
-        throw new Error(`${unit.name} is not in this event’s available stock.`);
-      model = products.find((product) => product.product_id === unit.id);
-      serialCode = unit.serial;
-    }
-    if (!model) throw new Error('This car is not in the event’s available stock.');
-    const productId = model.product_id;
-    const quantity = scanner.input.current?.form?.elements.namedItem(productId);
-    if (!(quantity instanceof HTMLInputElement)) return;
-    const matched = [...scanned.current.values()].filter((id) => id === productId).length;
-    const fillsExisting = !!serialCode && Number(quantity.value) > matched;
-    if (!fillsExisting && Number(quantity.value) >= Number(quantity.max))
-      throw new Error(`All available ${model.name} cars are already on this bill.`);
-    if (!fillsExisting) quantity.stepUp();
-    if (serialCode) {
-      scanned.current.set(code, productId);
-      setSerials((current) => ({
-        ...current,
-        [productId]: [...(current[productId] || []), serialCode],
-      }));
-    }
-    setFeedback(`${model.name} · ${quantity.value} on this bill`);
-  });
-
-  return (
-    <>
-      <EventScanInput scanner={scanner} label="Scan a car to sell" />
-      <input type="hidden" name="pendingScans" value={scanner.pending} />
-      {feedback && <p role="status">{feedback}</p>}
-      <div className="billing-field-grid">
-        {products.map((row) => (
-          <label key={row.product_id}>
-            {row.name} ({row.sku})
-            <input
-              name={row.product_id}
-              type="number"
-              min={serials[row.product_id]?.length || 0}
-              max={Math.min(100, row.taken - row.sold)}
-              placeholder="0"
-            />
-            <input
-              type="hidden"
-              name={`serialCodes:${row.product_id}`}
-              value={JSON.stringify(serials[row.product_id] || [])}
-            />
-            {!!serials[row.product_id]?.length && (
-              <small>{serials[row.product_id].length} exact serial(s) scanned</small>
-            )}
-          </label>
-        ))}
-      </div>
-    </>
-  );
-}
-
 function EventReturns({
   stock,
   eventId,
@@ -596,10 +528,15 @@ function EventReturns({
 
 export function EventsPage() {
   const { id } = useParams();
+  const [query] = useSearchParams();
   const navigate = useNavigate();
   const { csrfToken, superAdmin, seller } = useRole();
   const [editing, setEditing] = useState(false);
-  const [task, setTask] = useState<'take' | 'sell' | 'return'>('take');
+  const [task, setTask] = useState<'take' | 'sell' | 'return' | 'bills' | 'money'>(
+    query.get('sell') === '1' ? 'sell' : 'take',
+  );
+  const [eventSearch, setEventSearch] = useState('');
+  const [eventStatus, setEventStatus] = useState('all');
   const list = useResource<{ items: EventRecord[] }>(id ? null : '/admin/events');
   const detail = useResource<EventDetail>(id ? `/admin/events/${id}` : null);
   const resource = id ? detail : list;
@@ -641,19 +578,64 @@ export function EventsPage() {
         )}
         <section className="panel billing-form">
           <h2>{seller ? 'Your assigned events' : 'Event history'}</h2>
+          <div className="admin-toolbar">
+            <input
+              aria-label="Search events"
+              placeholder="Event name or date"
+              value={eventSearch}
+              onChange={(e) => setEventSearch(e.target.value)}
+            />
+            <select
+              aria-label="Event status"
+              value={eventStatus}
+              onChange={(e) => setEventStatus(e.target.value)}
+            >
+              <option value="all">All events</option>
+              <option value="open">Open</option>
+              <option value="closed">Closed</option>
+            </select>
+          </div>
           {list.data?.items.length ? (
-            <ul>
-              {list.data.items.map((event) => (
-                <li key={event.id}>
-                  <Link className="text-link" to={`/admin/events/${event.id}`}>
-                    {event.name}
-                  </Link>{' '}
-                  · {event.event_date.slice(0, 10)} · {event.closed_at ? 'Closed' : 'Open'}
-                </li>
-              ))}
-            </ul>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Event</th>
+                    <th>Date</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {list.data.items
+                    .filter(
+                      (event) =>
+                        (eventStatus === 'all' ||
+                          Boolean(event.closed_at) === (eventStatus === 'closed')) &&
+                        [event.name, event.event_date]
+                          .join(' ')
+                          .toLowerCase()
+                          .includes(eventSearch.toLowerCase()),
+                    )
+                    .map((event) => (
+                      <tr key={event.id}>
+                        <td>{event.name}</td>
+                        <td>{event.event_date.slice(0, 10)}</td>
+                        <td>{event.closed_at ? 'Closed' : 'Open'}</td>
+                        <td>
+                          <Link className="btn btn-small" to={`/admin/events/${event.id}`}>
+                            Open event · {event.name}
+                          </Link>
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
           ) : (
-            <p>No events yet.</p>
+            <p>
+              {seller ? 'No event assigned. Ask your Super Admin to add you.' : 'No events yet.'}
+            </p>
           )}
         </section>
       </>
@@ -667,6 +649,7 @@ export function EventsPage() {
     expenses,
     cashSales,
     upiSales,
+    cardSales,
     cashExpenses,
     upiExpenses,
     cashAdjustments,
@@ -680,59 +663,10 @@ export function EventsPage() {
   const available = stock.filter((row) => row.taken > row.sold);
   const sale =
     !event.closed_at && available.length > 0 ? (
-      <EntryForm
-        title="Make a sale"
-        button="Issue event invoice"
-        save={async (fields, key) => {
-          if (Number(fields.get('pendingScans')))
-            throw new Error('Wait for the scanner to finish.');
-          const items = available
-            .map((row) => ({
-              productId: row.product_id,
-              quantity: Number(fields.get(row.product_id)),
-              serialCodes: JSON.parse(
-                value(fields, `serialCodes:${row.product_id}`) || '[]',
-              ) as string[],
-              tracked: row.serial_tracking,
-              name: row.name,
-            }))
-            .filter((row) => row.quantity > 0);
-          if (!items.length) throw new Error('Add at least one car to the bill.');
-          const unscanned = items.find(
-            (row) => row.tracked && row.quantity !== row.serialCodes.length,
-          );
-          if (unscanned) throw new Error(`Scan each ${unscanned.name} on this bill.`);
-          const result = await mutate<{ invoice: { id: string } }>(
-            '/billing/invoices',
-            {
-              channel: 'offline',
-              eventId: id,
-              customerName: value(fields, 'customer') || 'Walk-in customer',
-              paymentMethod: value(fields, 'method'),
-              items: items.map(({ productId, quantity, serialCodes }) => ({
-                productId,
-                quantity,
-                serialCodes,
-              })),
-              idempotencyKey: key,
-            },
-            csrfToken,
-          );
-          if (seller) navigate(`/admin/billing/invoices/${result.invoice.id}`);
-          else detail.reload();
-        }}
-      >
-        <p>
-          Scan each numbered car the customer is buying. You can enter a quantity first, then scan
-          those cars.
-        </p>
-        <EventSaleItems key={id} products={available} eventId={id} />
-        <label>
-          Customer name (optional)
-          <input name="customer" minLength={2} maxLength={200} />
-        </label>
-        <Payment />
-      </EntryForm>
+      <BillingPage
+        key={event.id}
+        event={{ id: event.id, name: event.name, stock, active: seller || task === 'sell' }}
+      />
     ) : (
       <div className="panel">
         <h2>Make a sale</h2>
@@ -797,6 +731,26 @@ export function EventsPage() {
                 <strong>Make a sale</strong>
                 <small>Scan cars and issue a bill</small>
               </span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={task === 'bills'}
+              onClick={() => {
+                setTask('bills');
+                document.getElementById('event-bills')?.scrollIntoView({ block: 'start' });
+              }}
+            >
+              Bills
+            </button>
+            <button
+              type="button"
+              aria-pressed={task === 'money'}
+              onClick={() => {
+                setTask('money');
+                document.getElementById('event-money')?.scrollIntoView({ block: 'start' });
+              }}
+            >
+              Money
             </button>
             <button
               type="button"
@@ -910,8 +864,12 @@ export function EventsPage() {
             </p>
           </EntryForm>
         )}
-        <details className="panel billing-form event-money" open={!!event.closed_at || undefined}>
-          <summary>Cash and UPI summary</summary>
+        <details
+          id="event-money"
+          className="panel billing-form event-money"
+          open={!!event.closed_at || task === 'money' || undefined}
+        >
+          <summary>Payment summary</summary>
           <p>
             {event.event_date.slice(0, 10)} · {event.closed_at ? 'Closed' : 'Open'}
           </p>
@@ -933,9 +891,11 @@ export function EventsPage() {
                 {money(Math.abs(adjustment.delta_paise))} · {adjustment.reason}
               </li>
             ))}
+            <li>Card sales {money(cardSales)}</li>
             <li>Expected net UPI {money(upiSales - upiExpenses)}</li>
             <li>
-              Sales less event expenses {money(cashSales + upiSales - cashExpenses - upiExpenses)}
+              Sales less event expenses{' '}
+              {money(cashSales + upiSales + cardSales - cashExpenses - upiExpenses)}
             </li>
           </ul>
           {event.closing && (
@@ -944,6 +904,9 @@ export function EventsPage() {
               {money(event.closing.cashDifference)} · Actual net UPI{' '}
               {money(event.closing.upiCounted)} · UPI difference{' '}
               {money(event.closing.upiDifference)}
+              {event.closing.cardCounted !== undefined &&
+                event.closing.cardCounted > 0 &&
+                ` · Card counted ${money(event.closing.cardCounted)} · Card difference ${money(event.closing.cardDifference ?? 0)}`}
               {event.closing.note && ` · ${event.closing.note}`}
             </p>
           )}
@@ -951,29 +914,57 @@ export function EventsPage() {
         <section className="panel billing-form">
           <h2>Event stock</h2>
           {stock.length ? (
-            <ul>
-              {stock.map((row) => {
-                const missing =
-                  event.closing?.missingUnits?.filter(
-                    (unit) => unit.product_id === row.product_id,
-                  ) || [];
-                return (
-                  <li key={row.product_id}>
-                    {row.name} ({row.sku}) · Taken {row.taken} · Sold {row.sold} ·{' '}
-                    {event.closed_at ? 'Returned' : 'Remaining'}{' '}
-                    {event.closing?.countedStock?.[row.product_id] ?? row.taken - row.sold}
-                    {!!missing.length && (
-                      <ul>
-                        <li>
-                          Missing {missing.length} ·{' '}
-                          {missing.map((unit) => unit.serial_code).join(', ')}
-                        </li>
-                      </ul>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>SKU / Product</th>
+                    <th>Packed</th>
+                    <th>Sold</th>
+                    <th>{event.closed_at ? 'Returned' : 'Expected back'}</th>
+                    <th>Missing</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stock.map((row) => {
+                    const missing =
+                      event.closing?.missingUnits?.filter(
+                        (unit) => unit.product_id === row.product_id,
+                      ) ?? [];
+                    const returned =
+                      event.closing?.countedStock?.[row.product_id] ?? row.taken - row.sold;
+                    return (
+                      <tr key={row.product_id}>
+                        <td>
+                          {row.name}
+                          <small>{row.sku}</small>
+                          <small>
+                            Taken {row.taken} · Sold {row.sold} ·{' '}
+                            {event.closed_at ? 'Returned' : 'Remaining'} {returned}
+                          </small>
+                        </td>
+                        <td>{row.taken}</td>
+                        <td>{row.sold}</td>
+                        <td>{returned}</td>
+                        <td>
+                          {missing.length ? (
+                            <details>
+                              <summary>
+                                Missing {missing.length} ·{' '}
+                                {missing.map((unit) => unit.serial_code).join(', ')}
+                              </summary>
+                              <p>Reported during closing.</p>
+                            </details>
+                          ) : (
+                            0
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           ) : (
             <p>No stock taken yet.</p>
           )}
@@ -1103,29 +1094,48 @@ export function EventsPage() {
             )}
           </>
         )}
-        <section className="panel billing-form">
+        <section id="event-bills" className="panel billing-form">
           <h2>Sales and expenses</h2>
           {!sales.length && !expenses.length && <p>No entries yet.</p>}
-          <ul>
-            {sales.map((sale) => (
-              <li key={sale.id}>
-                <Link className="text-link" to={`/admin/billing/invoices/${sale.id}`}>
-                  {sale.invoice_number}
-                </Link>{' '}
-                · {sale.customer_name} · {sale.payment_method.toUpperCase()} ·{' '}
-                {money(sale.total_paise)}
-                {!!sale.items?.length && (
-                  <ul>
-                    {sale.items.map((item) => (
-                      <li key={item.sku}>
-                        {item.quantity} × {item.name} ({item.sku}) · {money(item.line_total_paise)}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </li>
-            ))}
-          </ul>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Bill</th>
+                  <th>Customer</th>
+                  <th>Payment</th>
+                  <th>Total</th>
+                  <th>Items</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sales.map((sale) => (
+                  <tr key={sale.id}>
+                    <td>
+                      <Link className="text-link" to={`/admin/billing/invoices/${sale.id}`}>
+                        {sale.invoice_number}
+                      </Link>{' '}
+                    </td>
+                    <td>{sale.customer_name}</td>
+                    <td>{sale.payment_method.toUpperCase()}</td>
+                    <td>{money(sale.total_paise)}</td>
+                    <td>
+                      {!!sale.items?.length && (
+                        <ul>
+                          {sale.items.map((item) => (
+                            <li key={item.sku}>
+                              {item.quantity} × {item.name} ({item.sku}) ·{' '}
+                              {money(item.line_total_paise)}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           <ul>
             {expenses.map((row) => (
               <li key={row.id}>
@@ -1147,6 +1157,7 @@ export function EventsPage() {
                     kind: 'close',
                     cashPaise: rupeesToPaise(fields.get('cash')),
                     upiPaise: rupeesToPaise(fields.get('upi')),
+                    cardPaise: rupeesToPaise(fields.get('card')),
                     note: value(fields, 'note'),
                     countedStock: Object.fromEntries(
                       stock.map((row) => [row.product_id, Number(fields.get(row.product_id))]),
@@ -1169,6 +1180,7 @@ export function EventsPage() {
               />
               <Amount name="cash" label="Counted closing cash (₹)" />
               <Amount name="upi" label="Actual net UPI (₹)" minimum={-1000000} />
+              {cardSales > 0 && <Amount name="card" label="Actual card total (₹)" />}
               <label>
                 Reconciliation note
                 <textarea

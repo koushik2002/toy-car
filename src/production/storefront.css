@@ -313,3 +313,128 @@
     text-transform: uppercase;
   }
 }
+
+.garage-live {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 34%);
+  align-items: center;
+  max-width: 1300px;
+  padding: 30px clamp(20px, 5vw, 76px) 0;
+  margin: auto;
+}
+.garage-hero {
+  background: radial-gradient(ellipse at 70% 45%, #244963 0%, #121e2b 40%, #0b1018 75%);
+  border-bottom: 2px solid #e47c20;
+}
+.garage-live-copy h1 {
+  font:
+    800 clamp(48px, 7vw, 104px)/0.95 'Barlow Condensed',
+    sans-serif;
+  text-transform: uppercase;
+  margin: 16px 0 20px;
+  max-width: 700px;
+}
+.garage-live-copy h1 span {
+  display: block;
+  color: #ff990e;
+}
+.garage-live-copy p {
+  color: #c6d3e1;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.garage-live-copy .garage-shop-link {
+  margin-top: 26px;
+}
+.garage-mascot {
+  display: block;
+  width: 100%;
+  height: clamp(250px, 36vw, 500px);
+  object-fit: contain;
+  object-position: bottom;
+}
+.garage-featured {
+  max-width: 1300px;
+  margin: auto;
+  padding: 18px clamp(20px, 5vw, 76px) 24px;
+}
+.garage-featured h2 {
+  font:
+    700 26px 'Barlow Condensed',
+    sans-serif;
+  margin: 0 0 12px;
+}
+.garage-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 12px;
+}
+.garage-feature-grid a {
+  overflow: hidden;
+  display: grid;
+  background: #141e2b;
+  color: white;
+  border: 1px solid #46556b;
+  border-radius: 12px;
+  text-decoration: none;
+}
+.garage-feature-grid img {
+  width: 100%;
+  aspect-ratio: 4/3;
+  object-fit: cover;
+}
+.garage-feature-grid a div {
+  padding: 12px;
+  display: grid;
+  gap: 4px;
+}
+.garage-feature-grid a small {
+  color: #b4c3d2;
+}
+.garage-feature-grid a b {
+  color: #ffd03c;
+}
+@media (max-width: 640px) {
+  .garage-live {
+    padding: 20px 14px 0;
+    gap: 0;
+    grid-template-columns: minmax(0, 1fr) minmax(110px, 40%);
+  }
+  .garage-live-copy h1 {
+    font-size: clamp(34px, 9vw, 56px);
+  }
+  .garage-live-copy p {
+    font-size: 11px;
+  }
+  .garage-mascot {
+    height: 250px;
+  }
+  .garage-live-copy .garage-shop-link {
+    padding: 8px 12px;
+    font-size: 12px;
+    margin-top: 12px;
+    gap: 5px;
+  }
+  .garage-feature-grid {
+    display: flex;
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    padding-bottom: 8px;
+  }
+  .garage-feature-grid a {
+    flex: 0 0 150px;
+    scroll-snap-align: start;
+  }
+}
+
+/* Keep transient confirmations away from the mobile dialog's close control. */
+@media (max-width: 640px) {
+  .toasts {
+    top: auto;
+    bottom: calc(18px + env(safe-area-inset-bottom));
+    pointer-events: none;
+  }
+  .toasts .toast button {
+    pointer-events: auto;
+  }
+}

@@ -1075,7 +1075,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     );
     expect(units.rows).toHaveLength(2);
     expect(new Set(units.rows.map((unit) => unit.serial_code)).size).toBe(2);
-    expect(units.rows.every((unit) => unit.serial_code.startsWith(`${seriesPrefix}-U`))).toBe(true);
+    expect(units.rows.every((unit) => /^\d{6,}$/.test(unit.serial_code))).toBe(true);
     const listedUnits = await app.inject({
       method: 'GET',
       url: `/api/admin/products/${productId}/units`,
@@ -2209,7 +2209,13 @@ suite('production catalogue and identity against PostgreSQL', () => {
       (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [eventProduct]))
         .rows[0].available;
     expect(await stock()).toBe(1);
-    const sale = (method: string, headers = ownerHeaders, key = randomUUID(), quantity = 1) =>
+    const sale = (
+      method: string,
+      headers = ownerHeaders,
+      key = randomUUID(),
+      quantity = 1,
+      paymentBreakdown?: { cash: number; upi: number; card: number },
+    ) =>
       app.inject({
         method: 'POST',
         url: '/api/billing/invoices',
@@ -2218,6 +2224,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
           eventId,
           channel: 'offline',
           paymentMethod: method,
+          ...(paymentBreakdown ? { paymentBreakdown } : {}),
           idempotencyKey: key,
           customerName: 'Event collector',
           items: [
@@ -2231,7 +2238,10 @@ suite('production catalogue and identity against PostgreSQL', () => {
         },
       });
     expect((await sale('cash', sellerHeaders)).statusCode).toBe(403);
-    expect((await sale('card')).statusCode).toBe(400);
+    expect(
+      (await sale('split', ownerHeaders, randomUUID(), 1, { cash: 100, upi: 100, card: 100 }))
+        .statusCode,
+    ).toBe(400);
     const cashKey = randomUUID();
     const cashSale = await sale('cash', ownerHeaders, cashKey);
     expect(cashSale.statusCode, cashSale.body).toBe(201);
@@ -2251,7 +2261,14 @@ suite('production catalogue and identity against PostgreSQL', () => {
     });
     expect(cashierEvent.statusCode).toBe(200);
     expect(cashierEvent.json()).not.toHaveProperty('cashSales');
-    expect((await sale('upi', sellerHeaders)).statusCode).toBe(201);
+    const splitKey = randomUUID();
+    const splitBreakdown = { cash: 1800, upi: 8000, card: 2000 };
+    const splitSale = await sale('split', sellerHeaders, splitKey, 1, splitBreakdown);
+    expect(splitSale.statusCode, splitSale.body).toBe(201);
+    expect(splitSale.json().invoice.payment_breakdown).toEqual(splitBreakdown);
+    expect(
+      (await sale('split', sellerHeaders, splitKey, 1, splitBreakdown)).json().invoice.id,
+    ).toBe(splitSale.json().invoice.id);
     expect((await sale('cash', ownerHeaders, randomUUID(), 2)).statusCode).toBe(409);
     expect(await stock()).toBe(1);
     expect(
@@ -2268,8 +2285,9 @@ suite('production catalogue and identity against PostgreSQL', () => {
       kind: 'close',
       countedStock: { [eventProduct]: 1, [secondProduct]: 1 },
       returnedSerials: { [eventProduct]: [`${eventProduct}-2`] },
-      cashPaise: 64500,
-      upiPaise: 11800,
+      cashPaise: 66300,
+      upiPaise: 8000,
+      cardPaise: 2000,
       note: '',
     };
     expect(
@@ -2299,8 +2317,9 @@ suite('production catalogue and identity against PostgreSQL', () => {
         }),
       ]),
       event: { closing: { cashDifference: 0, upiDifference: 0 } },
-      cashSales: 59000,
-      upiSales: 11800,
+      cashSales: 60800,
+      upiSales: 8000,
+      cardSales: 2000,
       cashExpenses: 1000,
       cashAdjustmentPaise: 1500,
     });
@@ -2314,7 +2333,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     const afterEdit = await app.inject({ method: 'GET', url: eventPath, headers: ownerHeaders });
     expect(afterEdit.json().event).toMatchObject({
       cash_float_paise: 5100,
-      closing: { cashCounted: 64500, cashDifference: -100 },
+      closing: { cashCounted: 66300, cashDifference: -100 },
     });
     const pdfPath = `${eventPath}/report.pdf`;
     const pdf = await app.inject({ method: 'GET', url: pdfPath, headers: ownerHeaders });
