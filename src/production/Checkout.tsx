@@ -206,7 +206,7 @@ export function CheckoutPage() {
   if (!cart.count)
     return (
       <div className="container page">
-        <Empty title="Your garage is empty" detail="Add a model before heading to checkout.">
+        <Empty title="Your shopping cart is empty" detail="Add a model before heading to checkout.">
           <Link className="btn btn-primary" to="/shop">
             Find a model
           </Link>
@@ -653,7 +653,7 @@ export function CheckoutPage() {
               <ShieldCheck size={18} />
               <span>
                 <b>Online payment opens soon.</b> The shop is completing its payment account
-                verification. Your garage is saved — come back to pay once it opens.
+                verification. Your shopping cart is saved — come back to pay once it opens.
               </span>
             </div>
           )}

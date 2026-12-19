@@ -63,7 +63,26 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
       (e) => setError(e.message),
     );
   }, []);
-  const visible = columns.filter((c) => c.visible || c.id === 'sku' || c.id === 'name');
+  const [columnGroup, setColumnGroup] = useState('prices');
+  const groups: Record<string, string[]> = {
+    prices: ['purchasePricePaise', 'mrpPaise', 'pricePaise'],
+    model: ['brand', 'series', 'scale', 'condition'],
+    shipping: ['weightGrams', 'lengthMm', 'widthMm', 'heightMm', 'lowStockThreshold'],
+  };
+  const visible = columns.filter(
+    (c) =>
+      ['sku', 'name'].includes(c.id) ||
+      (c.visible &&
+        (columnGroup === 'all' ||
+          (columnGroup === 'custom'
+            ? c.id.startsWith('custom-')
+            : groups[columnGroup]?.includes(c.id)))),
+  );
+
+  const fillOptions = columns.filter((c) => c.visible && c.id !== 'sku');
+  const selectedFillColumn = fillOptions.some((c) => c.id === fillColumn)
+    ? fillColumn
+    : fillOptions[0]?.id;
   const changedCount = Object.keys(changes).length;
   const versions = useRef<Record<string, string | undefined>>({});
   function remember(id: string) {
@@ -111,11 +130,11 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
     setReview(false);
   }
   function fill() {
-    if (!selected.length) return;
+    if (!selected.length || !selectedFillColumn) return;
     selected.forEach(remember);
     setChanges((old) => {
       const next = { ...old };
-      for (const id of selected) next[id] = { ...next[id], [fillColumn]: fillValue };
+      for (const id of selected) next[id] = { ...next[id], [selectedFillColumn]: fillValue };
       return next;
     });
     setReview(false);
@@ -197,6 +216,29 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
       <p>
         Filter products first, then edit cells or paste a rectangle from Excel. Changes are saved
         together.
+      </p>
+      <div className="sheet-group-tabs" role="group" aria-label="Product spreadsheet columns">
+        {[
+          ['prices', 'Prices'],
+          ['model', 'Model details'],
+          ['shipping', 'Weight & dimensions'],
+          ['custom', 'Custom fields'],
+          ['all', 'All columns'],
+        ].map(([key, label]) => (
+          <button
+            className="btn btn-small"
+            type="button"
+            key={key}
+            aria-pressed={columnGroup === key}
+            onClick={() => setColumnGroup(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <p className="sheet-scroll-hint">
+        Swipe or scroll inside the table to see more columns. Changes stay when switching column
+        groups.
       </p>
       <div className="admin-toolbar">
         <button type="button" className="btn" onClick={() => setConfigure(!configure)}>
@@ -350,16 +392,14 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
         <span>{selected.length} selected</span>
         <select
           aria-label="Fill column"
-          value={fillColumn}
+          value={selectedFillColumn ?? ''}
           onChange={(e) => setFillColumn(e.target.value)}
         >
-          {visible
-            .filter((c) => c.id !== 'sku')
-            .map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.label}
-              </option>
-            ))}
+          {fillOptions.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.label}
+            </option>
+          ))}
         </select>
         <input
           aria-label="Fill value"
@@ -367,7 +407,11 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
           onChange={(e) => setFillValue(e.target.value)}
           placeholder="Value for selected rows"
         />
-        <button className="btn" disabled={!selected.length || busy} onClick={fill}>
+        <button
+          className="btn"
+          disabled={!selected.length || !selectedFillColumn || busy}
+          onClick={fill}
+        >
           Fill selected rows
         </button>
       </div>

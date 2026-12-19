@@ -117,7 +117,7 @@ export function ShopPage() {
   const filterBody = (
     <>
       <div className="filter-heading">
-        <h3>Refine your garage</h3>
+        <h3>Filter products</h3>
         <button className="text-link" onClick={() => setParams({})}>
           Reset
         </button>

@@ -543,6 +543,15 @@ export function EventsPage() {
   if (resource.error) return <ErrorPanel error={resource.error} retry={resource.reload} />;
   if (resource.loading || !resource.data) return <PageLoading label="Opening events…" />;
 
+  const filteredEvents =
+    list.data?.items.filter(
+      (event) =>
+        (eventStatus === 'all' || Boolean(event.closed_at) === (eventStatus === 'closed')) &&
+        [event.name, event.event_date]
+          .join(' ')
+          .toLowerCase()
+          .includes(eventSearch.trim().toLowerCase()),
+    ) ?? [];
   if (!id)
     return (
       <>
@@ -573,7 +582,7 @@ export function EventsPage() {
               Event date
               <input name="date" type="date" required />
             </label>
-            <Amount name="float" label="Opening cash float (₹)" />
+            <Amount name="float" label="Starting cash (₹)" />
           </EntryForm>
         )}
         <section className="panel billing-form">
@@ -595,7 +604,7 @@ export function EventsPage() {
               <option value="closed">Closed</option>
             </select>
           </div>
-          {list.data?.items.length ? (
+          {filteredEvents.length ? (
             <div className="table-wrap">
               <table>
                 <thead>
@@ -607,34 +616,28 @@ export function EventsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {list.data.items
-                    .filter(
-                      (event) =>
-                        (eventStatus === 'all' ||
-                          Boolean(event.closed_at) === (eventStatus === 'closed')) &&
-                        [event.name, event.event_date]
-                          .join(' ')
-                          .toLowerCase()
-                          .includes(eventSearch.toLowerCase()),
-                    )
-                    .map((event) => (
-                      <tr key={event.id}>
-                        <td>{event.name}</td>
-                        <td>{event.event_date.slice(0, 10)}</td>
-                        <td>{event.closed_at ? 'Closed' : 'Open'}</td>
-                        <td>
-                          <Link className="btn btn-small" to={`/admin/events/${event.id}`}>
-                            Open event · {event.name}
-                          </Link>
-                        </td>
-                      </tr>
-                    ))}
+                  {filteredEvents.map((event) => (
+                    <tr key={event.id}>
+                      <td>{event.name}</td>
+                      <td>{event.event_date.slice(0, 10)}</td>
+                      <td>{event.closed_at ? 'Closed' : 'Open'}</td>
+                      <td>
+                        <Link className="btn btn-small" to={`/admin/events/${event.id}`}>
+                          Open event · {event.name}
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
           ) : (
             <p>
-              {seller ? 'No event assigned. Ask your Super Admin to add you.' : 'No events yet.'}
+              {list.data?.items.length
+                ? 'No matching events. Try another search or clear the status filter.'
+                : seller
+                  ? 'No event assigned. Ask your Super Admin to add you.'
+                  : 'No events yet.'}
             </p>
           )}
         </section>
@@ -660,23 +663,19 @@ export function EventsPage() {
     await mutate(`/admin/events/${id}/entries`, { ...fields, entryId: key }, csrfToken);
     detail.reload();
   };
-  const available = stock.filter((row) => row.taken > row.sold);
-  const sale =
-    !event.closed_at && available.length > 0 ? (
-      <BillingPage
-        key={event.id}
-        event={{ id: event.id, name: event.name, stock, active: seller || task === 'sell' }}
-      />
-    ) : (
-      <div className="panel">
-        <h2>Make a sale</h2>
-        <p>
-          {event.closed_at
-            ? 'This event is closed.'
-            : 'Add cars to this event before making a sale.'}
-        </p>
-      </div>
-    );
+  const sale = !event.closed_at ? (
+    <BillingPage
+      key={event.id}
+      event={{ id: event.id, name: event.name, stock, active: seller || task === 'sell' }}
+    />
+  ) : (
+    <div className="panel">
+      <h2>Make a sale</h2>
+      <p>
+        {event.closed_at ? 'This event is closed.' : 'Add cars to this event before making a sale.'}
+      </p>
+    </div>
+  );
   if (seller)
     return (
       <>
@@ -704,6 +703,35 @@ export function EventsPage() {
         )}
       </PageHeading>
       <div className="billing-page event-workspace" key={event.id}>
+        <div className="event-overview" aria-label="Event totals">
+          <div>
+            <small>Stock taken</small>
+            <strong>{stock.reduce((sum, row) => sum + row.taken, 0)}</strong>
+          </div>
+          <div>
+            <small>Sold</small>
+            <strong>{stock.reduce((sum, row) => sum + row.sold, 0)}</strong>
+          </div>
+          <div>
+            <small>{event.closed_at ? 'Returned' : 'Remaining'}</small>
+            <strong>
+              {event.closed_at
+                ? Object.values(event.closing?.countedStock ?? {}).reduce(
+                    (sum, count) => sum + count,
+                    0,
+                  )
+                : stock.reduce((sum, row) => sum + row.taken - row.sold, 0)}
+            </strong>
+          </div>
+          <div>
+            <small>Missing</small>
+            <strong>{event.closing?.missingUnits?.length ?? 0}</strong>
+          </div>
+          <div>
+            <small>Sales</small>
+            <strong>{money(cashSales + upiSales + cardSales)}</strong>
+          </div>
+        </div>
         {!event.closed_at && (
           <div className="event-steps" role="group" aria-label="Event tasks">
             <button
@@ -732,25 +760,17 @@ export function EventsPage() {
                 <small>Scan cars and issue a bill</small>
               </span>
             </button>
-            <button
-              type="button"
-              aria-pressed={task === 'bills'}
-              onClick={() => {
-                setTask('bills');
-                document.getElementById('event-bills')?.scrollIntoView({ block: 'start' });
-              }}
-            >
-              Bills
+            <button type="button" aria-pressed={task === 'bills'} onClick={() => setTask('bills')}>
+              <span>
+                <strong>Bill history</strong>
+                <small>View and edit bills</small>
+              </span>
             </button>
-            <button
-              type="button"
-              aria-pressed={task === 'money'}
-              onClick={() => {
-                setTask('money');
-                document.getElementById('event-money')?.scrollIntoView({ block: 'start' });
-              }}
-            >
-              Money
+            <button type="button" aria-pressed={task === 'money'} onClick={() => setTask('money')}>
+              <span>
+                <strong>Cash & expenses</strong>
+                <small>Review payments and costs</small>
+              </span>
             </button>
             <button
               type="button"
@@ -848,7 +868,7 @@ export function EventsPage() {
               />
             </label>
             <label>
-              Opening cash float (₹)
+              Starting cash (₹)
               <input
                 name="float"
                 type="number"
@@ -867,6 +887,7 @@ export function EventsPage() {
         <details
           id="event-money"
           className="panel billing-form event-money"
+          hidden={!event.closed_at && task !== 'money'}
           open={!!event.closed_at || task === 'money' || undefined}
         >
           <summary>Payment summary</summary>
@@ -874,7 +895,7 @@ export function EventsPage() {
             {event.event_date.slice(0, 10)} · {event.closed_at ? 'Closed' : 'Open'}
           </p>
           <ul>
-            <li>Opening cash float {money(event.cash_float_paise)}</li>
+            <li>Starting cash {money(event.cash_float_paise)}</li>
             <li>
               Cash sales {money(cashSales)} · Cash expenses {money(cashExpenses)}
             </li>
@@ -911,7 +932,10 @@ export function EventsPage() {
             </p>
           )}
         </details>
-        <section className="panel billing-form">
+        <section
+          className="panel billing-form"
+          hidden={!event.closed_at && task !== 'take' && task !== 'return'}
+        >
           <h2>Event stock</h2>
           {stock.length ? (
             <div className="table-wrap">
@@ -1000,7 +1024,11 @@ export function EventsPage() {
             <section id="event-sell" hidden={task !== 'sell'}>
               {sale}
             </section>
-            <details className="event-manual">
+            <details
+              className="event-manual"
+              hidden={task !== 'money'}
+              open={task === 'money' || undefined}
+            >
               <summary>Record an expense</summary>
               <EntryForm
                 title="Add an expense"
@@ -1026,8 +1054,8 @@ export function EventsPage() {
               </EntryForm>
             </details>
             {superAdmin && (
-              <details className="event-manual">
-                <summary>Correct event stock or cash</summary>
+              <details className="event-manual" hidden={task !== 'take'}>
+                <summary>Correct event stock</summary>
                 <EntryForm
                   title="Return a car to shop stock"
                   button="Remove car from event"
@@ -1059,6 +1087,11 @@ export function EventsPage() {
                     <input name="reason" minLength={2} maxLength={500} required />
                   </label>
                 </EntryForm>
+              </details>
+            )}
+            {superAdmin && (
+              <details className="event-manual" hidden={task !== 'money'}>
+                <summary>Correct cash</summary>
                 <EntryForm
                   title="Add or remove cash"
                   button="Save cash adjustment"
@@ -1094,9 +1127,13 @@ export function EventsPage() {
             )}
           </>
         )}
-        <section id="event-bills" className="panel billing-form">
-          <h2>Sales and expenses</h2>
-          {!sales.length && !expenses.length && <p>No entries yet.</p>}
+        <section
+          id="event-bills"
+          className="panel billing-form"
+          hidden={!event.closed_at && task !== 'bills'}
+        >
+          <h2>Issued event bills</h2>
+          {!sales.length && <p>No bills yet.</p>}
           <div className="table-wrap">
             <table>
               <thead>
@@ -1136,6 +1173,10 @@ export function EventsPage() {
               </tbody>
             </table>
           </div>
+        </section>
+        <section className="panel billing-form" hidden={!event.closed_at && task !== 'money'}>
+          <h2>Recorded expenses</h2>
+          {!expenses.length && <p>No expenses yet.</p>}
           <ul>
             {expenses.map((row) => (
               <li key={row.id}>

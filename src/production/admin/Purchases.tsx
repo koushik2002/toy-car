@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { money } from '../api';
 import { Empty, ErrorPanel } from '../ui';
 import { useResource } from '../useResource';
@@ -110,7 +111,15 @@ export function PurchasesPage() {
                               ? 'Unknown'
                               : money(i.quantity * i.purchase_price_paise)}
                           </td>
-                          <td>{p.record_only ? 'Recorded' : 'Received'}</td>
+                          <td>
+                            {p.record_only ? (
+                              'Recorded'
+                            ) : (
+                              <Link className="text-link" to={`/admin/labels?receipt=${p.id}`}>
+                                Print received labels
+                              </Link>
+                            )}
+                          </td>
                         </tr>
                       ))
                     : [
@@ -129,7 +138,13 @@ export function PurchasesPage() {
           </div>
         )}
       </div>
-      {add && <SupplierReceipt onClose={() => setAdd(false)} onDone={list.reload} />}
+      {add && (
+        <SupplierReceipt
+          onClose={() => setAdd(false)}
+          onDone={list.reload}
+          returnLabel="Back to purchases"
+        />
+      )}
     </>
   );
 }

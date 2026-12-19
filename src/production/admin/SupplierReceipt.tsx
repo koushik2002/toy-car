@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import pdfWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { mutate } from '../api';
+import { mutate, request } from '../api';
 import { Modal } from '../ui';
 import { rupeesToPaise, useRole } from './shared';
 
@@ -68,7 +68,89 @@ async function readInvoice(bytes: ArrayBuffer) {
   }
 }
 
-export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function ExistingProductField({
+  sku,
+  index,
+  update,
+}: {
+  sku: string;
+  index: number;
+  update: (sku: string) => void;
+}) {
+  const [matches, setMatches] = useState<{ sku: string; name: string }[]>([]);
+  const [label, setLabel] = useState('');
+  useEffect(() => {
+    if (sku.trim().length < 2) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void request<{ items: { sku: string; name: string }[] }>(
+        `/admin/products?limit=6&q=${encodeURIComponent(sku.trim())}`,
+        { signal: controller.signal },
+      ).then(
+        (r) => {
+          if (!controller.signal.aborted) setMatches(r.items);
+        },
+        () => {},
+      );
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [sku]);
+  const exact = matches.find((item) => item.sku.toUpperCase() === sku.trim().toUpperCase());
+  return (
+    <div className="receipt-product-lookup">
+      <label>
+        Tiny Kars SKU {index + 1}
+        <input
+          required
+          minLength={3}
+          maxLength={80}
+          value={sku}
+          placeholder="Search name or SKU"
+          onChange={(e) => {
+            setLabel('');
+            setMatches([]);
+            update(e.target.value);
+          }}
+        />
+      </label>
+      {exact || label ? (
+        <small>{exact?.name ?? label}</small>
+      ) : (
+        sku.trim().length >= 2 &&
+        matches.length > 0 && (
+          <div className="receipt-product-options">
+            {matches.map((item) => (
+              <button
+                key={item.sku}
+                type="button"
+                className="btn btn-small"
+                onClick={() => {
+                  setLabel(item.name);
+                  update(item.sku);
+                }}
+              >
+                {item.name} · {item.sku}
+              </button>
+            ))}
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
+export function SupplierReceipt({
+  onClose,
+  onDone,
+  returnLabel = 'Back to products',
+}: {
+  onClose: () => void;
+  onDone: () => void;
+  returnLabel?: string;
+}) {
   const { csrfToken } = useRole();
   const [source, setSource] = useState<{ hash: string; rows: string[] }>();
   const [lines, setLines] = useState<DraftLine[]>([]);
@@ -78,6 +160,7 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
     alreadyReceived: boolean;
     units?: number;
     recordOnly?: boolean;
+    receiptId?: string;
   }>();
   const [reviewed, setReviewed] = useState(false);
   const [recordOnly, setRecordOnly] = useState(false);
@@ -175,7 +258,7 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
   }
 
   return (
-    <Modal title="Receive stock from a PDF" onClose={onClose} className="wide-modal">
+    <Modal title="Add purchase" onClose={onClose} className="wide-modal">
       {result ? (
         <>
           <p role="status">
@@ -186,16 +269,25 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
                 : `${result.units} cars received. Their unique labels are ready to print.`}
           </p>
           <div className="cr-editor-actions">
-            <Link className="btn btn-primary" to="/admin/labels" onClick={onClose}>
-              Print labels
-            </Link>
+            {result.receiptId && !result.recordOnly && !result.alreadyReceived && (
+              <Link
+                className="btn btn-primary"
+                to={`/admin/labels?receipt=${result.receiptId}`}
+                onClick={onClose}
+              >
+                Print labels for this purchase
+              </Link>
+            )}
             <button type="button" className="btn" onClick={onClose}>
-              Back to products
+              {returnLabel}
             </button>
           </div>
         </>
       ) : (
         <>
+          <p>
+            Choose how to enter this vendor purchase. Review the quantities before receiving stock.
+          </p>
           <button
             className="btn"
             type="button"
@@ -347,16 +439,11 @@ export function SupplierReceipt({ onClose, onDone }: { onClose: () => void; onDo
                         </label>
                       )}
                       {line.mode === 'existing' ? (
-                        <label>
-                          Tiny Kars SKU {index + 1}
-                          <input
-                            required
-                            minLength={3}
-                            maxLength={80}
-                            value={line.sku}
-                            onChange={(event) => update(line.id, { sku: event.target.value })}
-                          />
-                        </label>
+                        <ExistingProductField
+                          sku={line.sku}
+                          index={index}
+                          update={(sku) => update(line.id, { sku })}
+                        />
                       ) : (
                         <>
                           <label>

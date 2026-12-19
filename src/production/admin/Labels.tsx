@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { Plus, Printer, Search, Trash2 } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { apiBase, request } from '../api';
 import { useUI } from '../ui';
 import type { AdminProduct } from './Products';
@@ -7,14 +8,18 @@ import { PageHeading } from './shared';
 import type { LabelLayout } from './Settings';
 import { useResource } from '../useResource';
 
+type PickProduct = { id: string; name: string };
 type Pick = {
-  product: AdminProduct;
-  units: { id: string; serialCode: string }[] | null;
+  product: PickProduct;
+  units: { id: string; serialCode: string }[];
+  selected: string[];
 };
 
 /** Builds an A4 sheet of model barcodes and, for numbered cars, one label per physical unit. */
 export function LabelsPage() {
   const ui = useUI();
+  const [params] = useSearchParams();
+  const receiptId = params.get('receipt');
   const [q, setQ] = useState('');
   const [results, setResults] = useState<AdminProduct[]>([]);
   const [picks, setPicks] = useState<Pick[]>([]);
@@ -34,6 +39,29 @@ export function LabelsPage() {
     return () => clearTimeout(id);
   }, [q]);
 
+  const receipt = useResource<{
+    units: { id: string; serialCode: string; productId: string; name: string }[];
+  }>(receiptId ? `/admin/supplier-receipts/${receiptId}/labels` : null);
+  useEffect(() => {
+    if (!receipt.data) return;
+    const groups = new Map<string, Pick>();
+    for (const unit of receipt.data.units) {
+      const group = groups.get(unit.productId) ?? {
+        product: { id: unit.productId, name: unit.name },
+        units: [],
+        selected: [],
+      };
+      group.units.push(unit);
+      group.selected.push(unit.id);
+      groups.set(unit.productId, group);
+    }
+    setPicks([...groups.values()]);
+  }, [receipt.data]);
+  function selectUnits(productId: string, selected: string[]) {
+    setPicks((current) =>
+      current.map((pick) => (pick.product.id === productId ? { ...pick, selected } : pick)),
+    );
+  }
   async function add(product: AdminProduct) {
     if (picks.some((pick) => pick.product.id === product.id)) return;
     await ui.run(async () => {
@@ -41,24 +69,47 @@ export function LabelsPage() {
         `/admin/products/${product.id}/units`,
       );
       const available = result.units.filter((unit) => unit.state === 'available');
-      setPicks((current) => [...current, { product, units: available }]);
+      setPicks((current) => [
+        ...current,
+        { product, units: available, selected: available.map((unit) => unit.id) },
+      ]);
     });
   }
   const labels = picks.flatMap((pick) =>
-    (pick.units || []).map((unit) => ({
-      key: unit.id,
-      src: `${apiBase}/admin/units/${unit.id}/label.svg`,
-      title: pick.product.name,
-      code: unit.serialCode,
-    })),
+    pick.units
+      .filter((unit) => pick.selected.includes(unit.id))
+      .map((unit) => ({
+        key: unit.id,
+        src: `${apiBase}/admin/units/${unit.id}/label.svg`,
+        title: pick.product.name,
+        code: unit.serialCode,
+      })),
   );
 
   return (
     <>
-      <PageHeading title="LABELS, READY TO STICK." />
+      <PageHeading title="Barcode labels">
+        <Link className="btn" to="/admin/settings?section=templates">
+          Edit label template
+        </Link>
+        <Link className="btn" to="/admin/settings?section=barcodes">
+          Reprint one barcode
+        </Link>
+      </PageHeading>
+      {receiptId && (
+        <p className="notice" role={receipt.error ? 'alert' : 'status'}>
+          {receipt.loading
+            ? 'Finding cars received in this purchase…'
+            : receipt.error
+              ? receipt.error.message
+              : receipt.data?.units.length
+                ? 'Labels from this purchase. Choose the exact cars to print below.'
+                : 'No available cars from this purchase. Use Reprint one barcode to retrieve a previous label.'}
+        </p>
+      )}
       <div className="cr-two-col cr-labels-tools">
         <div className="panel">
-          <h2>CHOOSE MODELS</h2>
+          <h2>1. Choose products</h2>
           <div className="search-input">
             <Search size={17} />
             <input
@@ -90,24 +141,69 @@ export function LabelsPage() {
           </div>
         </div>
         <div className="panel">
-          <h2>ON THIS SHEET · {labels.length} LABELS</h2>
+          <h2>2. Choose pieces · {labels.length} labels selected</h2>
           {!picks.length && <p className="muted">Add models from the list.</p>}
           <div className="cr-list">
             {picks.map((pick) => (
-              <div className="cr-list-row" key={pick.product.id}>
-                <span>
-                  <b>{pick.product.name}</b>
-                  <small>{pick.units?.length || 0} unique physical-unit labels</small>
-                </span>
-                <span className="table-actions">
-                  <button
-                    className="icon-btn"
-                    aria-label={`Remove ${pick.product.name}`}
-                    onClick={() => setPicks(picks.filter((item) => item !== pick))}
-                  >
-                    <Trash2 size={15} />
-                  </button>
-                </span>
+              <div key={pick.product.id} className="label-pick">
+                <div className="cr-list-row">
+                  <span>
+                    <b>{pick.product.name}</b>
+                    <small>
+                      {pick.selected.length} of {pick.units.length} labels selected
+                    </small>
+                  </span>
+                  <span className="table-actions">
+                    <button
+                      className="icon-btn"
+                      aria-label={`Remove ${pick.product.name}`}
+                      onClick={() => setPicks(picks.filter((item) => item !== pick))}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </span>
+                </div>
+                <details open={pick.units.length <= 15 || undefined}>
+                  <summary>Choose individual barcodes</summary>
+                  <div className="label-selection">
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() =>
+                        selectUnits(
+                          pick.product.id,
+                          pick.units.map((unit) => unit.id),
+                        )
+                      }
+                    >
+                      Select all
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() => selectUnits(pick.product.id, [])}
+                    >
+                      Select none
+                    </button>
+                    {pick.units.map((unit) => (
+                      <label className="check-row" key={unit.id}>
+                        <input
+                          type="checkbox"
+                          checked={pick.selected.includes(unit.id)}
+                          onChange={(e) =>
+                            selectUnits(
+                              pick.product.id,
+                              e.target.checked
+                                ? [...pick.selected, unit.id]
+                                : pick.selected.filter((id) => id !== unit.id),
+                            )
+                          }
+                        />
+                        {unit.serialCode}
+                      </label>
+                    ))}
+                  </div>
+                </details>
               </div>
             ))}
           </div>

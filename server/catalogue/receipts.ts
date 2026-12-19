@@ -25,6 +25,24 @@ export async function registerSupplierReceipts(
   pool: Pool,
   auth: IdentityConfig,
 ) {
+  app.get<{ Params: { id: string } }>(
+    '/api/admin/supplier-receipts/:id/labels',
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
+      const { id } = request.params;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
+        return reply.code(400).send({ error: { message: 'Invalid purchase reference.' } });
+      const result = await pool.query(
+        `SELECT u.id,u.serial_code AS "serialCode",p.id AS "productId",p.name
+       FROM inventory_units u JOIN catalogue_supplier_receipt_items i ON i.id=u.receipt_item_id
+       JOIN catalogue_products p ON p.id=u.product_id
+       WHERE i.receipt_id=$1 AND u.state='available' ORDER BY p.name,u.serial_code`,
+        [id],
+      );
+      return { units: result.rows };
+    },
+  );
   app.get('/api/admin/supplier-receipts', async (request, reply) => {
     if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
       return reply;
@@ -278,6 +296,7 @@ export async function registerSupplierReceipts(
         await client.query('COMMIT');
         return reply.code(201).send({
           alreadyReceived: false,
+          receiptId,
           units: request.body.recordOnly ? 0 : total,
           productIds,
           recordOnly: request.body.recordOnly ?? false,

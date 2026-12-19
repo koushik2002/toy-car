@@ -66,7 +66,7 @@ export function CustomersPage() {
   const items = list.data?.items || [];
   return (
     <>
-      <PageHeading title="MEET THE COLLECTORS." />
+      <PageHeading title="Customers" />
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />

@@ -260,7 +260,7 @@ export function ProductPage() {
                     className="btn btn-primary"
                     onClick={(event) => add(product, quantity, event.currentTarget)}
                   >
-                    <ShoppingBag size={18} /> Add to your garage
+                    <ShoppingBag size={18} /> Add to cart
                   </button>
                   <button
                     className="btn"

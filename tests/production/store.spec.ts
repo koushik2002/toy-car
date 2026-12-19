@@ -147,10 +147,10 @@ test.describe('shopper', () => {
     await expect(page.getByText('Delivery to 560001: ₹79.')).toBeVisible();
 
     await expect(page.getByRole('button', { name: 'Open cart, 0 items' })).toBeVisible();
-    await page.getByRole('button', { name: /Add to your garage/ }).click();
+    await page.getByRole('button', { name: /Add to cart/ }).click();
     await expect(page.getByRole('button', { name: 'Open cart, 1 items' })).toBeVisible();
     await page.getByRole('button', { name: 'Open cart, 1 items' }).click();
-    const drawer = page.getByRole('dialog', { name: 'Your garage (1)' });
+    const drawer = page.getByRole('dialog', { name: 'Shopping cart (1)' });
     await expect(drawer.getByText(/₹200 away from free delivery/)).toBeVisible();
     await drawer.getByRole('button', { name: 'Close dialog' }).click();
 
@@ -354,7 +354,7 @@ test.describe('control room (super admin)', () => {
 
   test('dashboard shows figures, charts and latest orders', async ({ page }) => {
     await page.goto('/admin');
-    await expect(page.getByRole('heading', { name: 'THE GARAGE, AT A GLANCE.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible();
     await expect(page.locator('.kpi')).toHaveCount(13);
     await expect(page.getByRole('heading', { name: 'ORDERS, LAST 30 DAYS' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'SALES BY BRAND' })).toBeVisible();
@@ -369,11 +369,15 @@ test.describe('control room (super admin)', () => {
     await page.getByRole('button', { name: 'Add purchase' }).click();
     await page.getByRole('button', { name: 'Enter purchase manually' }).click();
     await expect(page.getByLabel('Purchase date')).toBeVisible();
+    await page.getByLabel('Tiny Kars SKU 1').fill('Blue Sports');
+    await page.getByRole('button', { name: /Blue Sports Car · 482916-P000001/ }).click();
+    await expect(page.getByLabel('Tiny Kars SKU 1')).toHaveValue('482916-P000001');
     await page.getByRole('button', { name: 'Close dialog' }).click();
     await page.goto('/admin/inventory');
     await page.getByRole('tab', { name: 'Individual pieces' }).click();
     await expect(page.getByRole('button', { name: 'Open pack' }).first()).toBeVisible();
     await page.goto('/admin/settings');
+    await page.getByRole('button', { name: 'Label templates', exact: true }).click();
     await expect(page.getByRole('img', { name: 'Sample label preview' })).toBeVisible();
     const customize = page.getByRole('button', { name: 'Customize layout' });
     if (await customize.isVisible()) await customize.click();
@@ -462,7 +466,7 @@ test.describe('control room (super admin)', () => {
     await page.goto('/admin/events');
     await page.getByLabel('Event name').fill(name);
     await page.getByLabel('Event date').fill('2026-11-28');
-    await page.getByLabel('Opening cash float (₹)').fill('100');
+    await page.getByLabel('Starting cash (₹)').fill('100');
     await page.getByRole('button', { name: 'Create event' }).click();
     await expect(page.getByRole('heading', { name })).toBeVisible();
     const packing = page.getByLabel('Scan a car to take');
@@ -505,10 +509,13 @@ test.describe('control room (super admin)', () => {
     await sale.getByRole('button', { name: 'Issue event invoice' }).click();
     await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);
     await page.getByRole('link', { name: 'Next customer' }).click();
+    await page
+      .getByRole('button', { name: /Bill history/ })
+      .first()
+      .click();
     await expect(page.getByRole('link', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
-    await expect(page.getByText(/Taken 2 · Sold 1 · Remaining 1/)).toBeVisible();
     await expect(page.getByText(new RegExp(`^2 × ${product.name}`))).toBeVisible();
-    await page.getByText('Record an expense', { exact: true }).click();
+    await page.getByRole('button', { name: /Cash & expenses/ }).click();
     await page.getByLabel('Description', { exact: true }).fill('Table fee');
     await page.getByLabel('Expense (₹)').fill('25');
     await page.getByRole('button', { name: 'Save expense' }).click();
@@ -567,6 +574,11 @@ test.describe('control room (super admin)', () => {
     page.once('dialog', (dialog) => void dialog.accept('Found while unpacking equipment'));
     await found.getByRole('button', { name: 'Return found car to stock' }).click();
     await expect(found.getByText('available', { exact: true })).toBeVisible();
+    await page.goto('/admin/events');
+    await page.getByLabel('Search events').fill('No matching event ' + unique());
+    await expect(
+      page.getByText('No matching events. Try another search or clear the status filter.'),
+    ).toBeVisible();
   });
 
   test('receives a PDF as additional stock and prevents duplicate receipt', async ({ page }) => {
@@ -613,7 +625,14 @@ test.describe('control room (super admin)', () => {
     await expect(
       page.getByText('3 cars received. Their unique labels are ready to print.'),
     ).toBeVisible();
-    await page.getByRole('button', { name: 'Back to products' }).click();
+    await page.getByRole('link', { name: 'Print labels for this purchase' }).click();
+    await expect(page.locator('.label-sheet img')).toHaveCount(3);
+    const firstLabel = page.locator('.label-selection input[type=checkbox]').first();
+    await firstLabel.uncheck();
+    await expect(page.locator('.label-sheet img')).toHaveCount(2);
+    await firstLabel.check();
+    await expect(page.locator('.label-sheet img')).toHaveCount(3);
+    await page.goto('/admin/products');
     const draftResponse = await page.request.get(
       `/api/admin/products?q=${encodeURIComponent(draftName)}`,
     );
@@ -869,6 +888,18 @@ test.describe('seller billing desk', () => {
         await admin.close();
       }
     }
+    // A cashier may need to look at an event before finishing a sale.
+    await page
+      .getByRole('navigation', { name: 'Billing shortcuts' })
+      .getByRole('link', { name: 'Events' })
+      .click();
+    await page
+      .getByRole('navigation', { name: 'Event shortcuts' })
+      .getByRole('link', { name: 'Billing' })
+      .click();
+    await expect(page.getByLabel('Item quantity 1')).toHaveValue(String(scannedSerials.length));
+    await page.reload();
+    await expect(page.getByLabel('Item quantity 1')).toHaveValue(String(scannedSerials.length));
     await expect(page.getByText(/₹1,299 each/)).toBeVisible();
     await expect(page.getByRole('complementary', { name: 'Payment summary' })).toContainText(
       scannedSerials.length === 2 ? '₹2,598' : '₹1,299',

@@ -1191,3 +1191,275 @@
 .label-design-stage button:hover {
   border: 2px dashed #e45124;
 }
+
+.event-overview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.event-overview > div {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.event-overview small {
+  color: var(--muted);
+}
+.event-overview strong {
+  font-size: 1.3rem;
+}
+.event-workspace [hidden] {
+  display: none !important;
+}
+.bill-draft-status {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: #356352;
+}
+.label-pick {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.label-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-block: 10px;
+}
+.label-selection .check-row {
+  margin: 0;
+}
+
+.admin-mobile-menu {
+  display: none;
+}
+.settings-nav,
+.sheet-group-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.settings-nav [aria-pressed='true'],
+.sheet-group-tabs [aria-pressed='true'] {
+  border-color: var(--yellow);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+.billing-page [hidden] {
+  display: none !important;
+}
+.sheet-scroll-hint {
+  font-size: 13px;
+  color: var(--muted);
+}
+@media (max-width: 720px) {
+  .admin-mobile-menu {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 100%;
+    padding: 4px 0;
+  }
+  .admin-mobile-menu select {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+/* The team workspace uses the familiar contrast and density of a work spreadsheet. */
+.admin-workspace {
+  --bg: #f3f5f8;
+  --surface: #fff;
+  --surface-raised: #e9eef5;
+  --line: #ccd5e2;
+  --text: #18243b;
+  --muted: #4c5d74;
+  --red: #c92e39;
+  --yellow: #986200;
+  --green: #216a47;
+  --blue: #175eab;
+  color: var(--text);
+  background: var(--bg);
+  color-scheme: light;
+  min-height: calc(100vh - 66px);
+}
+.admin-workspace .admin-layout {
+  gap: 24px;
+  padding-top: 22px;
+}
+.admin-workspace .admin-sidebar {
+  background: #fff;
+}
+.admin-workspace .admin-sidebar nav > a {
+  font-size: 13px;
+  color: #47566d;
+  padding-block: 10px;
+}
+.admin-workspace .admin-sidebar nav > a.active {
+  color: #a51b27;
+  background: #fff0ee;
+  font-weight: 700;
+}
+.admin-workspace .admin-sidebar nav > a:hover {
+  color: #18243b;
+}
+.admin-workspace .admin-sidebar-title small,
+.admin-workspace .admin-sidebar-note small {
+  font-size: 11px;
+}
+.admin-workspace .admin-page-heading h1 {
+  font-family: 'DM Sans', sans-serif;
+  font-size: clamp(24px, 3vw, 34px);
+  letter-spacing: -0.7px;
+}
+.admin-workspace .admin-page-heading > .eyebrow {
+  display: none;
+}
+.admin-workspace .panel h2 {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 19px;
+  line-height: 1.3;
+}
+.admin-workspace :is(td, td b, .table-product b) {
+  color: var(--text);
+}
+.admin-workspace table {
+  font-size: 13px;
+}
+.admin-workspace th {
+  font-size: 11px;
+  padding: 10px;
+  background: #e9eef5;
+  color: #47566d;
+}
+.admin-workspace td {
+  padding: 10px;
+}
+.admin-workspace td small {
+  font-size: 11px;
+}
+.admin-workspace .table-actions .btn {
+  font-size: 12px;
+}
+.admin-workspace .search-input input,
+.admin-workspace .admin-toolbar > select {
+  font-size: 13px;
+}
+.admin-workspace .btn:not(.btn-primary):not(.btn-dark):not(.counter-billing *) {
+  color: #25374e;
+  background-color: #fff;
+}
+.admin-workspace .btn:not(.btn-primary):not(.btn-dark):not(.counter-billing *):hover {
+  background: #edf3fa;
+}
+.admin-workspace input:not([type='checkbox']):not([type='radio']),
+.admin-workspace textarea,
+.admin-workspace select {
+  background: white;
+  color: #18243b;
+}
+.admin-workspace input::placeholder {
+  color: #64748b;
+}
+.admin-workspace .event-steps button {
+  background: #fff;
+}
+.admin-workspace .event-steps button[aria-pressed='true'],
+.admin-workspace .settings-nav [aria-pressed='true'],
+.admin-workspace .sheet-group-tabs [aria-pressed='true'] {
+  background: #e5eefb;
+  color: #17447d;
+  border-color: #4f83be;
+  font-weight: 700;
+}
+.admin-workspace .event-steps svg {
+  color: #175eab;
+}
+.admin-workspace .product-sheet th,
+.admin-workspace .product-sheet td {
+  border: 1px solid #d5dde8;
+  padding: 5px;
+}
+.admin-workspace .product-sheet input:not([type='checkbox']) {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  font-size: 13px;
+  padding: 8px;
+}
+.admin-workspace .product-sheet input:focus {
+  border-color: #3978ae;
+  outline: 2px solid #b9d3ee;
+}
+.admin-workspace .product-sheet td.sheet-changed,
+.admin-workspace .product-sheet td.sheet-changed input {
+  background: #fff1c7;
+}
+.admin-workspace .product-sheet td[style*='sticky'],
+.admin-workspace .product-sheet th[style*='sticky'] {
+  background: #f3f5f8;
+  z-index: 1;
+}
+.receipt-product-lookup {
+  display: grid;
+  gap: 4px;
+}
+.receipt-product-options {
+  display: grid;
+  gap: 4px;
+}
+@media (max-width: 720px) {
+  .admin-workspace .admin-layout {
+    padding-top: 12px;
+  }
+  .admin-workspace .product-sheet td[style*='sticky'],
+  .admin-workspace .product-sheet th[style*='sticky'] {
+    position: static !important;
+  }
+  .admin-workspace .admin-sidebar nav > a {
+    font-size: 12px;
+  }
+}
+@media print {
+  .counter-header {
+    display: none !important;
+  }
+  .admin-workspace {
+    color-scheme: light;
+    background: white;
+  }
+}
+
+.admin-workspace .badge {
+  color: #40516b;
+  font-size: 11px;
+}
+.admin-workspace :is(.status-success, .status-delivered, .status-available) {
+  color: #246342;
+  background: #e9f6ee;
+}
+.admin-workspace :is(.status-failed, .status-cancelled, .status-refunded, .status-missing) {
+  color: #a72937;
+  background: #fce9eb;
+}
+.admin-workspace :is(.status-pending, .status-placed, .status-return-requested, .status-frozen) {
+  color: #795400;
+  background: #fff3d6;
+}
+.admin-workspace :is(.status-shipped, .status-out-for-delivery, .status-out_for_delivery) {
+  color: #215782;
+  background: #e9f3fc;
+}
+.admin-workspace :is(.status-confirmed, .status-packed) {
+  color: #60479d;
+  background: #f0eafd;
+}
+.admin-workspace .admin-nav-count {
+  color: #a51b27;
+}

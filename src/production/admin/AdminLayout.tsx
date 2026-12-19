@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useState } from 'react';
-import { Link, Navigate, NavLink, Outlet, useLocation } from 'react-router-dom';
+import { Link, Navigate, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowUpRight,
   Barcode,
@@ -33,7 +33,7 @@ const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][]
   ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
   ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
   ['events', 'Events', CalendarDays, ['seller', ...managers]],
-  ['customers', 'Collectors', Users, managers],
+  ['customers', 'Customers', Users, managers],
   ['offers', 'Offers & shipping', Tags, managers],
   ['finance', 'Loyalty & refunds', Wallet, managers],
   ['tally', 'Tally sync', RefreshCw, managers],
@@ -58,6 +58,7 @@ const roleNames: Record<Role, string> = {
 export function AdminLayout() {
   const { user, role, manager } = useRole();
   const location = useLocation();
+  const navigate = useNavigate();
   const [counts, setCounts] = useState<{ failedTallyJobs: number; openRequests: number }>();
   useEffect(() => {
     if (!manager) return;
@@ -93,12 +94,26 @@ export function AdminLayout() {
         <div className="admin-sidebar-title">
           <CircleDot size={23} />
           <div>
-            <b>THE CONTROL ROOM</b>
+            <b>ADMIN PANEL</b>
             <small>
               {user.name} · {roleNames[teamRole]}
             </small>
           </div>
         </div>
+        <label className="admin-mobile-menu">
+          Go to
+          <select
+            aria-label="Admin section"
+            value={section}
+            onChange={(e) => navigate(`/admin${e.target.value ? '/' + e.target.value : ''}`)}
+          >
+            {visible.map(([path, label]) => (
+              <option key={path} value={path}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
         <nav aria-label="Control room navigation">
           {visible.map(([path, label, Icon]) => {
             const count =

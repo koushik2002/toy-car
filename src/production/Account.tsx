@@ -427,7 +427,7 @@ export function AccountPage() {
           {link('/account/security', 'Security', <ShieldCheck size={17} />, current === 'security')}
           {!customer && (
             <Link to={teamHome(user)}>
-              <LayoutDashboard size={17} /> Control room
+              <LayoutDashboard size={17} /> Admin panel
             </Link>
           )}
           <button onClick={signOut} disabled={busy}>

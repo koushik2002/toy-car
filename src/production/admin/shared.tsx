@@ -4,7 +4,7 @@ import { useSession } from '../session';
 /** Demo control-room heading: small red kicker over a large display title. */
 export function PageHeading({
   title,
-  kicker = 'TINY KARS / CONTROL ROOM',
+  kicker = 'TINY KARS / ADMIN PANEL',
   children,
 }: {
   title: string;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Barcode,
@@ -108,13 +108,15 @@ type EventBilling = {
 export function BillingPage({ event }: { event?: EventBilling } = {}) {
   const ui = useUI();
   const navigate = useNavigate();
-  const { csrfToken, manager, superAdmin } = useRole();
-  const [view, setView] = useState<'counter' | 'history' | 'settings'>('counter');
+  const { user, csrfToken, manager, superAdmin } = useRole();
+  const [queryParams] = useSearchParams();
+  const [view, setView] = useState<'counter' | 'history' | 'settings'>(() =>
+    superAdmin && !event && queryParams.get('view') === 'settings' ? 'settings' : 'counter',
+  );
   const [historyQuery, setHistoryQuery] = useState('');
   const [stockFilter, setStockFilter] = useState('all');
-  const [from, setFrom] = useState(() =>
-    new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' }),
-  );
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+  const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [historyPayment, setHistoryPayment] = useState('');
   const [historyOffset, setHistoryOffset] = useState(0);
@@ -132,34 +134,80 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
     manager && !event && view === 'history' ? '/billing/eligible-orders' : null,
   );
   const active = useResource<{ settings: BillingSettings | null }>('/billing/settings/active');
-  const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '' });
-  const [cart, setCart] = useState({
-    lines: [] as Line[],
-    message: '',
-    failed: false,
-    scans: [] as string[],
+  const draftStorageKey = `tinykars.bill-draft.v1.${user?.id}.${event?.id ?? 'counter'}`;
+  const [draft] = useState(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(draftStorageKey) || 'null') as {
+        customer: { name: string; phone: string; email: string; address: string };
+        cart: { lines: Line[]; message: string; failed: boolean; scans: string[] };
+        payment: string;
+        split: { cash: string; upi: string; card: string };
+        shipping: string;
+        discount: string;
+        note: string;
+        billKey: string;
+      } | null;
+    } catch {
+      return null;
+    }
   });
+  const [customer, setCustomer] = useState(
+    draft?.customer ?? { name: '', phone: '', email: '', address: '' },
+  );
+  const [cart, setCart] = useState(
+    draft?.cart ?? {
+      lines: [] as Line[],
+      message: '',
+      failed: false,
+      scans: [] as string[],
+    },
+  );
   const { lines } = cart;
   const serialsNeeded = lines.some(
     (line) => line.product?.serialTracking && line.serialCodes.length !== line.quantity,
   );
   const setLines = (updateLines: (lines: Line[]) => Line[]) =>
     setCart((current) => ({ ...current, lines: updateLines(current.lines) }));
-  const [payment, setPayment] = useState('cash');
-  const [split, setSplit] = useState({ cash: '', upi: '', card: '' });
+  const [payment, setPayment] = useState(draft?.payment ?? 'cash');
+  const [split, setSplit] = useState(draft?.split ?? { cash: '', upi: '', card: '' });
   const submitting = useRef(false);
-  const [shipping, setShipping] = useState('0');
-  const [discount, setDiscount] = useState('0');
-  const [note, setNote] = useState('Thank you for collecting with Tiny Kars!');
+  const [shipping, setShipping] = useState(draft?.shipping ?? '0');
+  const [discount, setDiscount] = useState(draft?.discount ?? '0');
+  const [note, setNote] = useState(draft?.note ?? 'Thank you for collecting with Tiny Kars!');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   // Kept for the whole form so a double submit cannot issue two invoices.
-  const [billKey, setBillKey] = useState(newKey);
+  const [billKey, setBillKey] = useState(draft?.billKey ?? newKey);
   const scanner = useRef<HTMLInputElement>(null);
   const scanQueue = useRef(Promise.resolve());
   const [pending, setPending] = useState(0);
 
   const deskActive = event?.active ?? true;
+  useEffect(() => {
+    try {
+      if (!cart.lines.length && !Object.values(customer).some(Boolean)) {
+        sessionStorage.removeItem(draftStorageKey);
+      } else {
+        sessionStorage.setItem(
+          draftStorageKey,
+          JSON.stringify({ customer, cart, payment, split, shipping, discount, note, billKey }),
+        );
+      }
+    } catch {
+      /* Billing remains usable when browser storage is disabled. */
+    }
+  }, [
+    draftStorageKey,
+    deskActive,
+    customer,
+    cart,
+    payment,
+    split,
+    shipping,
+    discount,
+    note,
+    billKey,
+  ]);
   useEffect(() => {
     if (deskActive && view === 'counter' && window.matchMedia('(pointer: fine)').matches)
       scanner.current?.focus();
@@ -385,7 +433,12 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
         csrfToken,
       );
       ui.toast('Bill generated. Stock updated and queued for Tally.');
-      setBillKey(newKey());
+      try {
+        sessionStorage.removeItem(draftStorageKey);
+      } catch {
+        /* Storage unavailable. */
+      }
+      reset();
       navigate(`/admin/billing/invoices/${result.invoice.id}`);
     } catch (reason) {
       setError((reason as Error).message);
@@ -449,6 +502,12 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
             </button>
           )}
         </div>
+        {view === 'counter' && lines.length > 0 && (
+          <p className="bill-draft-status" role="status">
+            Unfinished bill saved in this tab ·{' '}
+            {lines.reduce((sum, line) => sum + line.quantity, 0)} pieces
+          </p>
+        )}
         {view === 'counter' && (
           <div className="counter-workspace">
             <section className="counter-entry" aria-label="Add products">
@@ -780,7 +839,9 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
                 <button
                   className="btn counter-clear"
                   type="button"
-                  onClick={reset}
+                  onClick={() => {
+                    if (!lines.length || window.confirm('Clear this unfinished bill?')) reset();
+                  }}
                   disabled={busy || pending > 0}
                 >
                   Clear bill
@@ -822,10 +883,30 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
             )}
             <div className="panel table-panel">
               <h2>Issued bills</h2>
-              <p className="muted">
-                Most recent 200 bills. Use search to find a bill in this list.
-              </p>
+              <p className="muted">Search all bills or choose a date range.</p>
               <div className="admin-toolbar">
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={() => {
+                    setFrom(today);
+                    setTo(today);
+                    setHistoryOffset(0);
+                  }}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={() => {
+                    setFrom('');
+                    setTo('');
+                    setHistoryOffset(0);
+                  }}
+                >
+                  All dates
+                </button>
                 <input
                   aria-label="Search bills"
                   value={historyQuery}

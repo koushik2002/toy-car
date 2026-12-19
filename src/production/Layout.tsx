@@ -106,7 +106,7 @@ export function useOverview() {
 function teamLink(role: string | undefined) {
   if (role === 'seller') return { to: '/admin/billing', label: 'Billing desk' };
   if (role === 'staff') return { to: '/admin/orders', label: 'Order desk' };
-  if (role === 'admin' || role === 'super_admin') return { to: '/admin', label: 'Control room' };
+  if (role === 'admin' || role === 'super_admin') return { to: '/admin', label: 'Admin panel' };
   return null;
 }
 
@@ -162,7 +162,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
   const billingDesk = location.pathname === '/admin/billing';
   const eventsDesk = /^\/admin\/events(?:\/|$)/.test(location.pathname);
-  if (team && (billingDesk || eventsDesk)) {
+  if (team && /^\/admin(?:\/|$)/.test(location.pathname)) {
     return (
       <>
         <a className="skip-link" href="#main-content">
@@ -171,12 +171,22 @@ export function Layout({ children }: { children: ReactNode }) {
         <header className="counter-header">
           <div className="container">
             <Logo />
-            <nav aria-label={billingDesk ? 'Billing shortcuts' : 'Event shortcuts'}>
+            <nav
+              aria-label={
+                billingDesk
+                  ? 'Billing shortcuts'
+                  : eventsDesk
+                    ? 'Event shortcuts'
+                    : 'Admin shortcuts'
+              }
+            >
               {billingDesk ? (
                 <Link to="/admin/events">Events</Link>
-              ) : (
+              ) : eventsDesk ? (
                 <Link to="/admin/billing">Billing</Link>
-              )}
+              ) : user?.role === 'admin' || user?.role === 'super_admin' ? (
+                <Link to="/admin">Dashboard</Link>
+              ) : null}
               <Link to="/shop">
                 Customer view <ArrowUpRight size={15} />
               </Link>
@@ -186,7 +196,7 @@ export function Layout({ children }: { children: ReactNode }) {
             </nav>
           </div>
         </header>
-        <main id="main-content" tabIndex={-1}>
+        <main id="main-content" className="admin-workspace" tabIndex={-1}>
           {children}
         </main>
       </>
@@ -316,7 +326,7 @@ export function Layout({ children }: { children: ReactNode }) {
             >
               <ShoppingBag size={22} />
               <i>{cart.count}</i>
-              <span>Your garage</span>
+              <span>Shopping cart</span>
             </button>
             <button
               className="icon-btn mobile-menu"
@@ -465,7 +475,7 @@ export function Layout({ children }: { children: ReactNode }) {
             <Link to={browsable ? '/shop' : loginTo}>All collectibles</Link>
             <Link to={browsable ? '/shop?sort=newest' : loginTo}>New arrivals</Link>
             <Link to={browsable ? '/shop?rare=true' : loginTo}>Rare finds</Link>
-            <Link to="/cart">Your garage</Link>
+            <Link to="/cart">Shopping cart</Link>
           </div>
           <div>
             <h3>THE COLLECTOR'S CORNER</h3>
@@ -631,10 +641,10 @@ export function CartDrawer() {
   const ui = useUI();
   const { user } = useSession();
   return (
-    <Modal title={`Your garage (${cart.count})`} onClose={ui.closeCart} className="drawer">
+    <Modal title={`Shopping cart (${cart.count})`} onClose={ui.closeCart} className="drawer">
       <div className="drawer-body">
         {!cart.count ? (
-          <Empty title="Room for your next obsession" detail="Add a model to start your garage.">
+          <Empty title="Room for your next obsession" detail="Add a model to your shopping cart.">
             <Link className="btn btn-primary" to="/shop" onClick={ui.closeCart}>
               Explore collectibles <ArrowRight size={16} />
             </Link>
@@ -660,7 +670,7 @@ export function CartDrawer() {
                 {user ? 'Head to checkout' : 'Sign in to check out'} <ArrowRight size={18} />
               </Link>
               <Link className="text-link" to="/cart" onClick={ui.closeCart}>
-                View full garage
+                View shopping cart
               </Link>
             </div>
           </>

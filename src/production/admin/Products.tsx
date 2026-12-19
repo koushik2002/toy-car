@@ -158,7 +158,7 @@ export function ProductsPage() {
 
   return (
     <>
-      <PageHeading title="THE COLLECTIBLES.">
+      <PageHeading title="Products">
         {superAdmin && (
           <button className="btn" onClick={() => setSheet(!sheet)}>
             {sheet ? 'Product list' : 'Edit products'}

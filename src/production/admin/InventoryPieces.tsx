@@ -87,7 +87,7 @@ export function InventoryPieces({ search }: { search: string }) {
                           className="btn btn-small"
                           onClick={() => setEditing(u)}
                         >
-                          Edit details
+                          Edit stock details
                         </button>
                       )}
                       {superAdmin && (
@@ -95,7 +95,7 @@ export function InventoryPieces({ search }: { search: string }) {
                           className="btn btn-small"
                           to={`/admin/settings?serial=${encodeURIComponent(u.serialCode)}`}
                         >
-                          Edit piece
+                          Barcode & freeze
                         </Link>
                       )}
                       {u.state === 'available' && (
@@ -370,7 +370,7 @@ function PieceDetails({
     }
   }
   return (
-    <Modal title={'Edit piece ' + unit.serialCode} onClose={onClose}>
+    <Modal title={'Barcode & freeze ' + unit.serialCode} onClose={onClose}>
       <form className="billing-form" onSubmit={save}>
         <label>
           Rack

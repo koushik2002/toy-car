@@ -1,4 +1,4 @@
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Barcode, Download, LockKeyhole, Printer, Search, UnlockKeyhole } from 'lucide-react';
 import { apiBase, dateTime, mutate, request, send } from '../api';
@@ -31,7 +31,8 @@ export type LabelLayout = {
 export function SettingsPage() {
   const ui = useUI();
   const { csrfToken, superAdmin } = useRole();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const section = params.get('section') ?? 'barcodes';
   const [q, setQ] = useState(params.get('serial') ?? '');
   const [search, setSearch] = useState('');
   const [units, setUnits] = useState<Unit[] | null>(null);
@@ -174,179 +175,206 @@ export function SettingsPage() {
     <>
       <PageHeading title="SETTINGS" />
       <div className="billing-page">
-        <HomepageSettings />
-        <section className="panel">
-          <span className="eyebrow red">BARCODE CENTRE</span>
-          <h2>Every physical car, individually traceable.</h2>
-          <p className="muted">
-            Find a unique serial, reprint the same damaged label, or freeze one selected car. Use
-            the normal print dialog for Windows or macOS cable-connected thermal printers.
-          </p>
-          <div className="search-input">
-            <Search size={17} />
-            <input
-              aria-label="Search unique serials"
-              placeholder="Scan serial or search model / SKU"
-              value={q}
-              onChange={(event) => setQ(event.target.value)}
-            />
-          </div>
-        </section>
-        {editing && (
+        <div className="settings-nav" role="group" aria-label="Settings sections">
+          {(
+            [
+              ['barcodes', 'Barcodes & reprints'],
+              ['templates', 'Label templates'],
+              ['homepage', 'Homepage products'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              className="btn"
+              aria-pressed={section === key}
+              onClick={() => setParams({ section: key })}
+            >
+              {label}
+            </button>
+          ))}
+          <Link className="btn" to="/admin/billing?view=settings">
+            Bill template & settings
+          </Link>
+        </div>
+        <div hidden={section !== 'homepage'}>
+          <HomepageSettings />
+        </div>
+        <div hidden={section !== 'barcodes'}>
           <section className="panel">
-            <h2>Change barcode</h2>
-            <p>
-              {editing.name} · {editing.sku}
+            <h2>Find a barcode</h2>
+            <p className="muted">
+              Find a unique serial, reprint the same damaged label, or freeze one selected car. Use
+              the normal print dialog for Windows or macOS cable-connected thermal printers.
             </p>
-            <form onSubmit={changeSerial} className="billing-form">
-              <p>
-                Current barcode <strong>{editing.serialCode}</strong>
-              </p>
-              <label>
-                New barcode{' '}
-                <input
-                  required
-                  maxLength={80}
-                  pattern="[A-Za-z0-9_-]+"
-                  value={newSerial}
-                  onChange={(e) => setNewSerial(e.target.value)}
-                />
-              </label>
-              <label>
-                Reason{' '}
-                <input
-                  required
-                  minLength={2}
-                  maxLength={500}
-                  value={editReason}
-                  onChange={(e) => setEditReason(e.target.value)}
-                />
-              </label>
-              {editError && (
-                <p role="alert" className="form-error">
-                  {editError}
-                </p>
-              )}
-              <div className="billing-actions">
-                <button className="btn btn-primary" disabled={!!busy}>
-                  Save barcode
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!!busy}
-                  onClick={() => setEditing(null)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
+            <div className="search-input">
+              <Search size={17} />
+              <input
+                aria-label="Search unique serials"
+                placeholder="Scan serial or search model / SKU"
+                value={q}
+                onChange={(event) => setQ(event.target.value)}
+              />
+            </div>
           </section>
-        )}
-        <section className="panel table-panel">
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Unique serial</th>
-                  <th>Product</th>
-                  <th>Status</th>
-                  <th>Reprints</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {units?.map((unit) => (
-                  <tr key={unit.id}>
-                    <td>
-                      <b>{unit.serialCode}</b>
-                      <small>{unit.sku}</small>
-                    </td>
-                    <td>
-                      {unit.name}
-                      <small>
-                        {unit.brand} · {unit.series}
-                      </small>
-                    </td>
-                    <td>
-                      <Badge
-                        status={unit.state === 'available' ? 'live' : 'pending'}
-                        label={unit.state}
-                      />
-                      {unit.frozenReason && <small>{unit.frozenReason}</small>}
-                    </td>
-                    <td>
-                      {unit.reprintCount}
-                      {unit.lastReprintedAt && <small>Last {dateTime(unit.lastReprintedAt)}</small>}
-                    </td>
-                    <td>
-                      <div className="table-actions">
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          disabled={!!busy}
-                          onClick={() => {
-                            setEditing(unit);
-                            setNewSerial(unit.serialCode);
-                            setEditReason('');
-                            setEditError('');
-                          }}
-                        >
-                          Edit barcode
-                        </button>
-                        <a
-                          className="icon-btn"
-                          href={`${apiBase}/admin/units/${unit.id}/label.svg`}
-                          download={`${unit.serialCode}.svg`}
-                          aria-label={`Download ${unit.serialCode}`}
-                        >
-                          <Download size={16} />
-                        </a>
-                        <button
-                          className="btn btn-small"
-                          disabled={busy === unit.id}
-                          onClick={() => void reprint(unit)}
-                        >
-                          <Printer size={15} /> Reprint
-                        </button>
-                        {unit.state === 'available' && (
-                          <button
-                            className="btn btn-small"
-                            disabled={busy === unit.id}
-                            onClick={() => void freeze(unit, true)}
-                          >
-                            <LockKeyhole size={15} /> Freeze
-                          </button>
-                        )}
-                        {unit.state === 'frozen' && (
-                          <button
-                            className="btn btn-small"
-                            disabled={busy === unit.id}
-                            onClick={() => void freeze(unit, false)}
-                          >
-                            <UnlockKeyhole size={15} /> Unfreeze
-                          </button>
-                        )}
-                        {unit.state === 'missing' && (
-                          <button
-                            className="btn btn-small"
-                            disabled={busy === unit.id}
-                            onClick={() => void recover(unit)}
-                          >
-                            Return found car to stock
-                          </button>
-                        )}
-                      </div>
-                    </td>
+          {editing && (
+            <section className="panel">
+              <h2>Change barcode</h2>
+              <p>
+                {editing.name} · {editing.sku}
+              </p>
+              <form onSubmit={changeSerial} className="billing-form">
+                <p>
+                  Current barcode <strong>{editing.serialCode}</strong>
+                </p>
+                <label>
+                  New barcode{' '}
+                  <input
+                    required
+                    maxLength={80}
+                    pattern="[A-Za-z0-9_-]+"
+                    value={newSerial}
+                    onChange={(e) => setNewSerial(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Reason{' '}
+                  <input
+                    required
+                    minLength={2}
+                    maxLength={500}
+                    value={editReason}
+                    onChange={(e) => setEditReason(e.target.value)}
+                  />
+                </label>
+                {editError && (
+                  <p role="alert" className="form-error">
+                    {editError}
+                  </p>
+                )}
+                <div className="billing-actions">
+                  <button className="btn btn-primary" disabled={!!busy}>
+                    Save barcode
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!!busy}
+                    onClick={() => setEditing(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+          <section className="panel table-panel">
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Unique serial</th>
+                    <th>Product</th>
+                    <th>Status</th>
+                    <th>Reprints</th>
+                    <th>Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          {units && !units.length && <Empty title="No serial matches this search" />}
-          {!units && <p className="muted">Loading unique serials…</p>}
-        </section>
-        <section className="panel">
+                </thead>
+                <tbody>
+                  {units?.map((unit) => (
+                    <tr key={unit.id}>
+                      <td>
+                        <b>{unit.serialCode}</b>
+                        <small>{unit.sku}</small>
+                      </td>
+                      <td>
+                        {unit.name}
+                        <small>
+                          {unit.brand} · {unit.series}
+                        </small>
+                      </td>
+                      <td>
+                        <Badge
+                          status={unit.state === 'available' ? 'live' : 'pending'}
+                          label={unit.state}
+                        />
+                        {unit.frozenReason && <small>{unit.frozenReason}</small>}
+                      </td>
+                      <td>
+                        {unit.reprintCount}
+                        {unit.lastReprintedAt && (
+                          <small>Last {dateTime(unit.lastReprintedAt)}</small>
+                        )}
+                      </td>
+                      <td>
+                        <div className="table-actions">
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            disabled={!!busy}
+                            onClick={() => {
+                              setEditing(unit);
+                              setNewSerial(unit.serialCode);
+                              setEditReason('');
+                              setEditError('');
+                            }}
+                          >
+                            Edit barcode
+                          </button>
+                          <a
+                            className="icon-btn"
+                            href={`${apiBase}/admin/units/${unit.id}/label.svg`}
+                            download={`${unit.serialCode}.svg`}
+                            aria-label={`Download ${unit.serialCode}`}
+                            title="Download barcode"
+                          >
+                            <Download size={16} /> Download
+                          </a>
+                          <button
+                            className="btn btn-small"
+                            disabled={busy === unit.id}
+                            onClick={() => void reprint(unit)}
+                          >
+                            <Printer size={15} /> Reprint
+                          </button>
+                          {unit.state === 'available' && (
+                            <button
+                              className="btn btn-small"
+                              disabled={busy === unit.id}
+                              onClick={() => void freeze(unit, true)}
+                            >
+                              <LockKeyhole size={15} /> Freeze
+                            </button>
+                          )}
+                          {unit.state === 'frozen' && (
+                            <button
+                              className="btn btn-small"
+                              disabled={busy === unit.id}
+                              onClick={() => void freeze(unit, false)}
+                            >
+                              <UnlockKeyhole size={15} /> Unfreeze
+                            </button>
+                          )}
+                          {unit.state === 'missing' && (
+                            <button
+                              className="btn btn-small"
+                              disabled={busy === unit.id}
+                              onClick={() => void recover(unit)}
+                            >
+                              Return found car to stock
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {units && !units.length && <Empty title="No serial matches this search" />}
+            {!units && <p className="muted">Loading unique serials…</p>}
+          </section>
+        </div>
+        <section className="panel" hidden={section !== 'templates'}>
           <h2>
             <Barcode size={18} /> Label templates
           </h2>

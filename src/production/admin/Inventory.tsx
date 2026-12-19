@@ -70,7 +70,7 @@ export function InventoryPage() {
   const total = products.data?.total || 0;
   return (
     <>
-      <PageHeading title="EVERY MODEL ACCOUNTED FOR." />
+      <PageHeading title="Inventory" />
       <div className="collection-tabs" role="tablist" aria-label="Inventory views">
         <button
           role="tab"

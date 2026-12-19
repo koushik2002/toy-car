@@ -114,7 +114,7 @@ export function DashboardPage() {
   const brands = d.brandSales.map((row) => ({ brand: row.brand, revenue: row.revenuePaise / 100 }));
   return (
     <>
-      <PageHeading title="THE GARAGE, AT A GLANCE." />
+      <PageHeading title="Dashboard" />
       <p className="muted">
         Sales, purchases and stock. Gross profit covers invoices with complete cost records, before
         unrecorded expenses and refunds. Bills with credit or void corrections are excluded.
@@ -149,13 +149,13 @@ export function DashboardPage() {
                 <CartesianGrid stroke="#252c38" vertical={false} />
                 <XAxis
                   dataKey="day"
-                  tick={{ fill: '#a8b0bf', fontSize: 10 }}
+                  tick={{ fill: '#4c5d74', fontSize: 10 }}
                   interval={6}
                   tickLine={false}
                 />
                 <YAxis
                   allowDecimals={false}
-                  tick={{ fill: '#a8b0bf', fontSize: 10 }}
+                  tick={{ fill: '#4c5d74', fontSize: 10 }}
                   tickLine={false}
                 />
                 <Tooltip contentStyle={tooltip} />
@@ -180,14 +180,14 @@ export function DashboardPage() {
                 <BarChart data={brands} margin={{ top: 20, right: 10, bottom: 20, left: 0 }}>
                   <XAxis
                     dataKey="brand"
-                    tick={{ fill: '#a8b0bf', fontSize: 9 }}
+                    tick={{ fill: '#4c5d74', fontSize: 9 }}
                     angle={-25}
                     textAnchor="end"
                     interval={0}
                   />
                   <YAxis
                     tickFormatter={(v) => (Number(v) >= 1000 ? `${Number(v) / 1000}k` : String(v))}
-                    tick={{ fill: '#a8b0bf', fontSize: 10 }}
+                    tick={{ fill: '#4c5d74', fontSize: 10 }}
                   />
                   <Tooltip
                     formatter={(value) => money(Number(value) * 100)}
