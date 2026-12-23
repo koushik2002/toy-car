@@ -2294,7 +2294,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
       (await entry({ ...closing, countedStock: { [eventProduct]: 0, [secondProduct]: 1 } }))
         .statusCode,
     ).toBe(409);
-    expect((await entry({ ...closing, cashPaise: 15000 })).statusCode).toBe(409);
+    // A cash difference no longer needs an explanation; it is recorded as the difference.
     const closed = await entry(closing);
     expect(closed.statusCode, closed.body).toBe(200);
     expect(await stock()).toBe(2);
@@ -2355,6 +2355,181 @@ suite('production catalogue and identity against PostgreSQL', () => {
         )
       ).rows[0].count,
     ).toBe(2);
+
+    // Events are spreadsheet-style: nothing is mandatory and owners add their own columns.
+    const blankId = randomUUID();
+    const blankPath = `/api/admin/events/${blankId}`;
+    const blank = await app.inject({
+      method: 'POST',
+      url: '/api/admin/events',
+      headers: managerHeaders,
+      payload: { id: blankId },
+    });
+    expect(blank.statusCode, blank.body).toBe(201);
+    const blankDetail = await app.inject({ method: 'GET', url: blankPath, headers: ownerHeaders });
+    expect(blankDetail.json().event).toMatchObject({
+      name: null,
+      event_date: null,
+      cash_float_paise: 0,
+    });
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/admin/events', headers: ownerHeaders }))
+        .json()
+        .items.find((item: { id: string }) => item.id === blankId),
+    ).toMatchObject({ name: null, cars_taken: 0, sales_paise: 0 });
+    const columnsPath = '/api/admin/event-columns/stock';
+    const rack = { id: 'custom-rack-1', label: 'Rack', type: 'text', visible: true };
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: columnsPath,
+          headers: managerHeaders,
+          payload: {
+            columns: [rack, { ...rack, id: 'custom-rack-2', label: ' rack ' }],
+            hidden: [],
+          },
+        })
+      ).statusCode,
+    ).toBe(400);
+    const savedColumns = await app.inject({
+      method: 'PUT',
+      url: columnsPath,
+      headers: managerHeaders,
+      payload: { columns: [rack], hidden: ['sold'] },
+    });
+    expect(savedColumns.statusCode, savedColumns.body).toBe(200);
+    expect(
+      (await app.inject({ method: 'GET', url: columnsPath, headers: ownerHeaders })).json(),
+    ).toEqual({ columns: [rack], hidden: ['sold'] });
+    expect(
+      (await app.inject({ method: 'GET', url: columnsPath, headers: sellerHeaders })).statusCode,
+    ).toBe(403);
+    const loose = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
+       VALUES($1,$2,'Loose Model','Acme','Billing',5000,5000,5,now())`,
+      [loose, `EVENT-LOOSE-${loose}`],
+    );
+    const blankEntry = (payload: Record<string, unknown>, headers = ownerHeaders) =>
+      app.inject({
+        method: 'POST',
+        url: `${blankPath}/entries`,
+        headers,
+        payload: { entryId: randomUUID(), ...payload },
+      });
+    expect(
+      (
+        await blankEntry({
+          kind: 'stock',
+          productId: loose,
+          quantity: 2,
+          customFields: { 'custom-rack-1': 'R7' },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `${blankPath}/stock-fields`,
+          headers: managerHeaders,
+          payload: { rows: [{ productId: loose, customFields: { 'custom-rack-1': 'R8' } }] },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const withExpense = await blankEntry({ kind: 'expense', amountPaise: 700, method: 'upi' });
+    expect(withExpense.statusCode, withExpense.body).toBe(200);
+    expect(
+      (await blankEntry({ kind: 'cash-adjustment', direction: 'in', amountPaise: 100 })).statusCode,
+    ).toBe(200);
+    const listed = (
+      await app.inject({ method: 'GET', url: blankPath, headers: ownerHeaders })
+    ).json();
+    expect(listed.stock[0].custom_fields).toEqual({ 'custom-rack-1': 'R8' });
+    expect(listed.expenses[0]).toMatchObject({ description: null, amount_paise: 700 });
+    expect(listed.cashAdjustments[0]).toMatchObject({ reason: null, delta_paise: 100 });
+    const expensePath = `${blankPath}/expenses/${listed.expenses[0].id}`;
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: expensePath,
+          headers: managerHeaders,
+          payload: {
+            description: 'Stall',
+            amountPaise: 900,
+            customFields: { 'custom-rack-1': 'x' },
+          },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (await app.inject({ method: 'GET', url: blankPath, headers: ownerHeaders })).json()
+        .expenses[0],
+    ).toMatchObject({ description: 'Stall', amount_paise: 900 });
+    expect(
+      (await app.inject({ method: 'DELETE', url: expensePath, headers: managerHeaders }))
+        .statusCode,
+    ).toBe(200);
+    // Removing a stock line needs the super admin; an event with data cannot be deleted.
+    expect(
+      (await blankEntry({ kind: 'stock-remove', productId: loose }, managerHeaders)).statusCode,
+    ).toBe(403);
+    expect((await blankEntry({ kind: 'stock-remove', productId: loose })).statusCode).toBe(200);
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [loose])).rows[0]
+        .available,
+    ).toBe(5);
+    expect(
+      (await app.inject({ method: 'DELETE', url: blankPath, headers: ownerHeaders })).statusCode,
+    ).toBe(409);
+    // Closing without counting totals or writing a note records "as expected", not an error.
+    expect((await blankEntry({ kind: 'stock', productId: loose, quantity: 1 })).statusCode).toBe(
+      200,
+    );
+    const bareClose = await blankEntry({ kind: 'close', countedStock: { [loose]: 0 } });
+    expect(bareClose.statusCode, bareClose.body).toBe(409);
+    const quietClose = await blankEntry({ kind: 'close', countedStock: { [loose]: 1 } });
+    expect(quietClose.statusCode, quietClose.body).toBe(200);
+    expect(
+      (await app.inject({ method: 'GET', url: blankPath, headers: ownerHeaders })).json().event
+        .closing,
+    ).toMatchObject({ cashDifference: 0, upiDifference: 0, note: '', uncounted: ['cash', 'upi'] });
+    const emptyId = randomUUID();
+    await app.inject({
+      method: 'POST',
+      url: '/api/admin/events',
+      headers: ownerHeaders,
+      payload: { id: emptyId, name: '', customFields: { 'custom-rack-1': 'Hall' } },
+    });
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/admin/events/${emptyId}`,
+          headers: ownerHeaders,
+        })
+      ).json().event,
+    ).toMatchObject({ name: null, custom_fields: { 'custom-rack-1': 'Hall' } });
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: `/api/admin/events/${emptyId}`,
+          headers: managerHeaders,
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: `/api/admin/events/${emptyId}`,
+          headers: ownerHeaders,
+        })
+      ).statusCode,
+    ).toBe(200);
   });
 
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
@@ -2645,6 +2820,596 @@ suite('production catalogue and identity against PostgreSQL', () => {
       ]);
     } finally {
       await webhookApp.close();
+    }
+  });
+  it('lets only the super admin edit any bill while admins and sellers keep to today', async () => {
+    const password = 'sheet billing password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const accounts = {
+      owner: { id: randomUUID(), role: 'super_admin' },
+      manager: { id: randomUUID(), role: 'admin' },
+      seller: { id: randomUUID(), role: 'seller' },
+      driver: { id: randomUUID(), role: 'staff' },
+    } as Record<string, { id: string; role: string; headers?: Record<string, string> }>;
+    for (const [name, account] of Object.entries(accounts)) {
+      const email = `sheet-${name}-${randomUUID()}@example.com`;
+      await pool.query(
+        `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+         VALUES($1,$2,$3,$4,$5,now())`,
+        [account.id, `Sheet ${name}`, email, hash, account.role],
+      );
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      account.headers = {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    }
+    const owner = accounts.owner.headers!,
+      manager = accounts.manager.headers!,
+      seller = accounts.seller.headers!,
+      driver = accounts.driver.headers!;
+    const previousSettings = (
+      await pool.query<{ id: string }>('SELECT id FROM billing_settings WHERE active')
+    ).rows[0]?.id;
+    await pool.query('UPDATE billing_settings SET active=false WHERE active');
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       VALUES($1,'Sheet Test Shop','SH',0,true,$2,now())`,
+      [randomUUID(), accounts.owner.id],
+    );
+    const tracked = randomUUID(),
+      loose = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
+       VALUES($1,$2,'Sheet Tracked','Acme','Sheet',10000,10000,3,now(),true),
+             ($3,$4,'Sheet Loose','Acme','Sheet',5000,5000,5,now(),false)`,
+      [tracked, `SHEET-T-${tracked}`, loose, `SHEET-L-${loose}`],
+    );
+    const unitIds = [randomUUID(), randomUUID(), randomUUID()];
+    for (const [index, unitId] of unitIds.entries())
+      await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+        unitId,
+        tracked,
+        `SHEETU-${tracked}-${index}`,
+      ]);
+    const serial = (index: number) => `SHEETU-${tracked}-${index}`;
+    const states = async () =>
+      (
+        await pool.query<{ serial_code: string; state: string; sale_reference: string | null }>(
+          'SELECT serial_code,state,sale_reference FROM inventory_units WHERE product_id=$1 ORDER BY serial_code',
+          [tracked],
+        )
+      ).rows;
+    const available = async (id: string) =>
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [id])).rows[0]
+        .available;
+
+    // Nothing is mandatory: no customer, no payment, no coupon.
+    const blank = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: seller,
+      payload: {
+        channel: 'offline',
+        items: [{ productId: loose, quantity: 1 }],
+        idempotencyKey: randomUUID(),
+      },
+    });
+    expect(blank.statusCode, blank.body).toBe(201);
+    expect(blank.json().invoice).toMatchObject({
+      customer_name: '',
+      payment_method: '',
+      coupon_code: '',
+      total_paise: 5000,
+    });
+    expect(blank.json().invoice.bill_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    // A bill still needs a product.
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/billing/invoices',
+          headers: seller,
+          payload: { channel: 'offline', items: [], idempotencyKey: randomUUID() },
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    // Only the super admin may choose an old bill date when creating.
+    const oldPayload = (key: string) => ({
+      channel: 'offline',
+      billDate: '2024-01-05',
+      customerName: 'Long ago',
+      paymentMethod: 'cash',
+      items: [
+        { productId: tracked, quantity: 1, serialCodes: [serial(0)] },
+        { productId: loose, quantity: 2 },
+      ],
+      idempotencyKey: key,
+    });
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/billing/invoices',
+          headers: manager,
+          payload: oldPayload(randomUUID()),
+        })
+      ).statusCode,
+    ).toBe(403);
+    const old = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: owner,
+      payload: oldPayload(randomUUID()),
+    });
+    expect(old.statusCode, old.body).toBe(201);
+    const oldId = old.json().invoice.id as string;
+    expect(old.json().invoice).toMatchObject({ bill_date: '2024-01-05', total_paise: 20000 });
+    expect(await available(tracked)).toBe(2);
+    expect(await available(loose)).toBe(2);
+
+    // Older bills are closed to admins, sellers and delivery staff, but open to the super admin.
+    for (const headers of [manager, seller, driver]) {
+      for (const url of [
+        `/api/billing/invoices/${oldId}`,
+        `/api/billing/invoices/${oldId}/download`,
+      ])
+        expect((await app.inject({ method: 'GET', url, headers })).statusCode).toBe(403);
+    }
+    expect(
+      (await app.inject({ method: 'GET', url: `/api/billing/invoices/${oldId}`, headers: owner }))
+        .statusCode,
+    ).toBe(200);
+    const listFor = async (headers: Record<string, string>) =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: '/api/billing/invoices?from=2000-01-01',
+          headers,
+        })
+      ).json().items as { id: string }[];
+    expect((await listFor(owner)).some((row) => row.id === oldId)).toBe(true);
+    expect((await listFor(manager)).some((row) => row.id === oldId)).toBe(false);
+    expect((await listFor(manager)).some((row) => row.id === blank.json().invoice.id)).toBe(true);
+    const edit = (id: string, headers: Record<string, string>, body: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/billing/invoices/${id}/edit`,
+        headers,
+        payload: { revisionId: randomUUID(), ...body },
+      });
+    const baseEdit = {
+      expectedRevision: 0,
+      expectedTotalPaise: 20000,
+      customerName: 'Long ago',
+      items: [
+        { productId: tracked, quantity: 1, serialCodes: [serial(0)] },
+        { productId: loose, quantity: 2 },
+      ],
+    };
+    expect((await edit(oldId, manager, baseEdit)).statusCode).toBe(403);
+    expect((await edit(oldId, seller, baseEdit)).statusCode).toBe(403);
+    expect((await edit(oldId, driver, baseEdit)).statusCode).toBe(403);
+
+    // The super admin changes every field: number, date, customer, lines, coupon and payments.
+    const oldNumber = old.json().invoice.invoice_number as string;
+    const mismatch = await edit(oldId, owner, {
+      ...baseEdit,
+      invoiceNumber: 'SH-OLD-1',
+      couponCode: 'DIWALI',
+      couponDiscountPaise: 500,
+      expectedTotalPaise: 24500,
+      items: [
+        {
+          productId: tracked,
+          quantity: 2,
+          serialCodes: [serial(1), serial(2)],
+          unitPricePaise: 11000,
+        },
+        { productId: loose, quantity: 1, unitPricePaise: 3000 },
+      ],
+      paymentMethod: 'split',
+      paymentBreakdown: { cash: 1000, upi: 1000, card: 0 },
+    });
+    // 22000 + 3000 - 500 = 24500 but only 2000 was assigned to a payment mode.
+    expect(mismatch.statusCode, mismatch.body).toBe(400);
+    expect(mismatch.json().error.message).toContain('short');
+    expect(await states()).toEqual([
+      expect.objectContaining({ serial_code: serial(0), state: 'sold' }),
+      expect.objectContaining({ serial_code: serial(1), state: 'available' }),
+      expect.objectContaining({ serial_code: serial(2), state: 'available' }),
+    ]);
+    const edited = await edit(oldId, owner, {
+      ...baseEdit,
+      invoiceNumber: 'SH-OLD-1',
+      billDate: '2023-12-31',
+      customerName: 'Renamed Buyer',
+      customerPhone: '9000000001',
+      note: 'Corrected after audit',
+      couponCode: 'DIWALI',
+      couponDiscountPaise: 500,
+      expectedTotalPaise: 24500,
+      items: [
+        {
+          productId: tracked,
+          quantity: 2,
+          serialCodes: [serial(1), serial(2)],
+          unitPricePaise: 11000,
+          customFields: { 'custom-colour': 'Red' },
+        },
+        { productId: loose, quantity: 1, unitPricePaise: 3000, lineDiscountPaise: 0 },
+      ],
+      paymentMethod: 'split',
+      paymentBreakdown: { cash: 14500, upi: 10000, card: 0 },
+      reason: 'Audit correction',
+    });
+    expect(edited.statusCode, edited.body).toBe(200);
+    const after = (
+      await app.inject({ method: 'GET', url: `/api/billing/invoices/${oldId}`, headers: owner })
+    ).json().invoice;
+    expect(after).toMatchObject({
+      invoice_number: 'SH-OLD-1',
+      bill_date: '2023-12-31',
+      customer_name: 'Renamed Buyer',
+      customer_phone: '9000000001',
+      coupon_code: 'DIWALI',
+      coupon_discount_paise: 500,
+      discount_paise: 500,
+      subtotal_paise: 25000,
+      total_paise: 24500,
+      payment_method: 'split',
+      revision: 1,
+    });
+    expect(after.items).toEqual([
+      expect.objectContaining({
+        sku: `SHEET-T-${tracked}`,
+        quantity: 2,
+        unit_price_paise: 11000,
+        custom_fields: { 'custom-colour': 'Red' },
+        serial_codes: [serial(1), serial(2)],
+      }),
+      expect.objectContaining({ quantity: 1, unit_price_paise: 3000 }),
+    ]);
+    expect(after.revisions).toEqual([
+      expect.objectContaining({
+        revision: 1,
+        reason: 'Audit correction',
+        settled_delta_paise: 4500,
+        previous: expect.objectContaining({
+          invoice_number: oldNumber,
+          bill_date: '2024-01-05',
+          customer_name: 'Long ago',
+          total_paise: 20000,
+        }),
+      }),
+    ]);
+    // Cars swapped back and forth, loose stock follows the quantity, sold cars carry the new number.
+    expect(await states()).toEqual([
+      expect.objectContaining({ serial_code: serial(0), state: 'available', sale_reference: null }),
+      expect.objectContaining({
+        serial_code: serial(1),
+        state: 'sold',
+        sale_reference: 'SH-OLD-1',
+      }),
+      expect.objectContaining({
+        serial_code: serial(2),
+        state: 'sold',
+        sale_reference: 'SH-OLD-1',
+      }),
+    ]);
+    expect(await available(tracked)).toBe(1);
+    expect(await available(loose)).toBe(3);
+    expect(
+      (
+        await pool.query(
+          "SELECT 1 FROM identity_audit_log WHERE action='invoice.revised' AND entity_id=$1",
+          [oldId],
+        )
+      ).rowCount,
+    ).toBe(1);
+    // A stale form, an unknown car and a duplicate number are all refused without changing anything.
+    expect((await edit(oldId, owner, { ...baseEdit, expectedRevision: 0 })).statusCode).toBe(409);
+    expect(
+      (
+        await edit(oldId, owner, {
+          ...baseEdit,
+          expectedRevision: 1,
+          invoiceNumber: blank.json().invoice.invoice_number,
+          expectedTotalPaise: 24500,
+          items: after.items.map(
+            (item: {
+              product_id: string;
+              quantity: number;
+              serial_codes: string[];
+              unit_price_paise: number;
+            }) => ({
+              productId: item.product_id,
+              quantity: item.quantity,
+              serialCodes: item.serial_codes.length ? item.serial_codes : undefined,
+              unitPricePaise: item.unit_price_paise,
+            }),
+          ),
+          paymentMethod: 'split',
+          paymentBreakdown: { cash: 14500, upi: 10000, card: 0 },
+        })
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      (
+        await edit(oldId, owner, {
+          ...baseEdit,
+          expectedRevision: 1,
+          expectedTotalPaise: 10000,
+          items: [{ productId: tracked, quantity: 1, serialCodes: ['NO-SUCH-CAR'] }],
+        })
+      ).statusCode,
+    ).toBe(409);
+
+    // Admin and seller edit today's bill only; some fields stay super-admin only.
+    const todayId = blank.json().invoice.id as string;
+    const today = {
+      expectedRevision: 0,
+      expectedTotalPaise: 10000,
+      items: [{ productId: loose, quantity: 2 }],
+      paymentMethod: 'upi',
+    };
+    expect(
+      (
+        await edit(todayId, seller, {
+          ...today,
+          couponDiscountPaise: 100,
+          expectedTotalPaise: 9900,
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect((await edit(todayId, manager, { ...today, invoiceNumber: 'SH-HACK' })).statusCode).toBe(
+      403,
+    );
+    expect((await edit(todayId, manager, { ...today, billDate: '2024-01-01' })).statusCode).toBe(
+      403,
+    );
+    const byManager = await edit(todayId, manager, {
+      ...today,
+      customerName: 'Walk-in',
+      couponDiscountPaise: 1000,
+      expectedTotalPaise: 9000,
+    });
+    expect(byManager.statusCode, byManager.body).toBe(200);
+    const bySeller = await edit(todayId, seller, {
+      expectedRevision: 1,
+      expectedTotalPaise: 15000,
+      items: [{ productId: loose, quantity: 3 }],
+      couponDiscountPaise: 1000,
+      paymentMethod: '',
+    });
+    expect(bySeller.statusCode, bySeller.body).toBe(409);
+    const bySeller2 = await edit(todayId, seller, {
+      expectedRevision: 1,
+      expectedTotalPaise: 14000,
+      items: [{ productId: loose, quantity: 3 }],
+      couponDiscountPaise: 1000,
+      paymentMethod: '',
+    });
+    expect(bySeller2.statusCode, bySeller2.body).toBe(200);
+    expect(await available(loose)).toBe(1);
+    const todayBill = (
+      await app.inject({ method: 'GET', url: `/api/billing/invoices/${todayId}`, headers: manager })
+    ).json().invoice;
+    expect(todayBill).toMatchObject({ total_paise: 14000, payment_method: '', revision: 2 });
+    expect(todayBill.revisions).toHaveLength(2);
+
+    // Custom columns: define, store per line, then deleting the column removes its values.
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/api/billing/sheet-columns',
+          headers: seller,
+          payload: { columns: [] },
+        })
+      ).statusCode,
+    ).toBe(403);
+    const columns = [{ id: 'custom-colour', label: 'Colour', type: 'text', visible: true }];
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/api/billing/sheet-columns',
+          headers: manager,
+          payload: { columns: [...columns, { ...columns[0], id: 'custom-two', label: 'colour' }] },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/api/billing/sheet-columns',
+          headers: manager,
+          payload: { columns },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({ method: 'GET', url: '/api/billing/sheet-columns', headers: seller })
+      ).json().columns,
+    ).toEqual(columns);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/api/billing/sheet-columns',
+          headers: manager,
+          payload: { columns: [] },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({ method: 'GET', url: `/api/billing/invoices/${oldId}`, headers: owner })
+      ).json().invoice.items[0].custom_fields,
+    ).toEqual({});
+
+    // Event bills: the same rule set, with the event's own stock kept consistent.
+    const eventId = randomUUID();
+    await pool.query(
+      `INSERT INTO billing_events(id,name,event_date,created_by,cash_float_paise)
+       VALUES($1,'Sheet event',(now() AT TIME ZONE 'Asia/Kolkata')::date,$2,0)`,
+      [eventId, accounts.owner.id],
+    );
+    const eventSerials = [`SHEETE-${tracked}-0`, `SHEETE-${tracked}-1`];
+    for (const code of eventSerials)
+      await pool.query(
+        `INSERT INTO inventory_units(id,product_id,serial_code,state,sale_reference)
+         VALUES($1,$2,$3,'reserved',$4)`,
+        [randomUUID(), tracked, code, eventId],
+      );
+    await pool.query(
+      'INSERT INTO billing_event_stock(event_id,product_id,taken,sold) VALUES($1,$2,2,0)',
+      [eventId, tracked],
+    );
+    const eventStates = async () =>
+      (
+        await pool.query<{ serial_code: string; state: string }>(
+          'SELECT serial_code,state FROM inventory_units WHERE serial_code=ANY($1::text[]) ORDER BY serial_code',
+          [eventSerials],
+        )
+      ).rows.map((row) => row.state);
+    const eventBill = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: owner,
+      payload: {
+        channel: 'offline',
+        eventId,
+        items: [{ productId: tracked, quantity: 1, serialCodes: [eventSerials[0]] }],
+        idempotencyKey: randomUUID(),
+      },
+    });
+    expect(eventBill.statusCode, eventBill.body).toBe(201);
+    // Unspecified payment on an event bill is recorded as cash so the cash-up still adds up.
+    expect(eventBill.json().invoice).toMatchObject({ payment_method: 'cash' });
+    const eventBillId = eventBill.json().invoice.id as string;
+    const swapped = await edit(eventBillId, owner, {
+      expectedRevision: 0,
+      expectedTotalPaise: 10000,
+      items: [{ productId: tracked, quantity: 1, serialCodes: [eventSerials[1]] }],
+      paymentMethod: 'cash',
+    });
+    expect(swapped.statusCode, swapped.body).toBe(200);
+    expect(await eventStates()).toEqual(['reserved', 'sold']);
+    expect(
+      (await pool.query('SELECT sold FROM billing_event_stock WHERE event_id=$1', [eventId]))
+        .rows[0].sold,
+    ).toBe(1);
+    // Event bills follow the same date rule: after the bill date moves into the past only the
+    // super admin can touch it.
+    expect(
+      (
+        await edit(eventBillId, owner, {
+          expectedRevision: 1,
+          expectedTotalPaise: 10000,
+          billDate: '2024-02-02',
+          items: [{ productId: tracked, quantity: 1, serialCodes: [eventSerials[1]] }],
+          paymentMethod: 'cash',
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await edit(eventBillId, manager, {
+          expectedRevision: 2,
+          expectedTotalPaise: 10000,
+          items: [{ productId: tracked, quantity: 1, serialCodes: [eventSerials[1]] }],
+          paymentMethod: 'cash',
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: `/api/billing/invoices/${eventBillId}/revisions`,
+          headers: manager,
+          payload: {
+            revisionId: randomUUID(),
+            expectedRevision: 2,
+            customerName: 'Nope',
+            customerPhone: '',
+            serialCodes: [eventSerials[1]],
+            paymentMethod: 'cash',
+            discountPaise: 0,
+            expectedTotalPaise: 10000,
+            settledDeltaPaise: 0,
+            reason: 'Late edit',
+          },
+        })
+      ).statusCode,
+    ).toBe(403);
+    // A closed event: the super admin can still swap a car and the cash-up follows the payment.
+    await pool.query(
+      `UPDATE inventory_units SET state='available',sale_reference=NULL WHERE serial_code=$1`,
+      [eventSerials[0]],
+    );
+    await pool.query('UPDATE catalogue_products SET available=available+1 WHERE id=$1', [tracked]);
+    await pool.query(`UPDATE billing_events SET closed_at=now(),closing=$2 WHERE id=$1`, [
+      eventId,
+      JSON.stringify({
+        cashCounted: 10000,
+        upiCounted: 0,
+        cardCounted: 0,
+        cashSales: 10000,
+        upiSales: 0,
+        cardSales: 0,
+        cashDifference: 0,
+        upiDifference: 0,
+        cardDifference: 0,
+        countedStock: { [tracked]: 1 },
+        returnedSerials: { [tracked]: [eventSerials[0]] },
+        note: '',
+      }),
+    ]);
+    expect(
+      (
+        await edit(eventBillId, manager, {
+          expectedRevision: 2,
+          expectedTotalPaise: 10000,
+          items: [{ productId: tracked, quantity: 1, serialCodes: [eventSerials[1]] }],
+          paymentMethod: 'cash',
+        })
+      ).statusCode,
+    ).toBe(403);
+    const closedEdit = await edit(eventBillId, owner, {
+      expectedRevision: 2,
+      expectedTotalPaise: 10000,
+      items: [{ productId: tracked, quantity: 1, serialCodes: [eventSerials[0]] }],
+      paymentMethod: 'upi',
+    });
+    expect(closedEdit.statusCode, closedEdit.body).toBe(200);
+    expect(await eventStates()).toEqual(['sold', 'available']);
+    const closedRow = (
+      await pool.query<{ closing: Record<string, unknown> }>(
+        'SELECT closing FROM billing_events WHERE id=$1',
+        [eventId],
+      )
+    ).rows[0].closing;
+    expect(closedRow).toMatchObject({
+      cashSales: 0,
+      upiSales: 10000,
+      cashDifference: 10000,
+      returnedSerials: { [tracked]: [eventSerials[1]] },
+    });
+    if (previousSettings) {
+      await pool.query('UPDATE billing_settings SET active=false WHERE active');
+      await pool.query('UPDATE billing_settings SET active=true WHERE id=$1', [previousSettings]);
     }
   });
 });

@@ -27,11 +27,11 @@ const idParams = {
 } as const;
 const productFields = {
   name: { type: 'string', minLength: 1, maxLength: 200 },
-  brand: { type: 'string', minLength: 1, maxLength: 100 },
-  series: { type: 'string', minLength: 1, maxLength: 100 },
+  brand: { type: 'string', maxLength: 100 },
+  series: { type: 'string', maxLength: 100 },
   manufactureYear: { anyOf: [{ type: 'integer', minimum: 1886, maximum: 2100 }, { type: 'null' }] },
   scale: { type: 'string', maxLength: 50 },
-  condition: { type: 'string', minLength: 1, maxLength: 50 },
+  condition: { type: 'string', maxLength: 50 },
   pricePaise: { type: 'integer', minimum: 0, maximum: 2147483647 },
   purchasePricePaise: {
     anyOf: [{ type: 'integer', minimum: 0, maximum: 2147483647 }, { type: 'null' }],
@@ -51,15 +51,15 @@ const productFields = {
 } as const;
 type ProductBody = {
   sku?: string;
-  name: string;
-  brand: string;
-  series: string;
+  name?: string;
+  brand?: string;
+  series?: string;
   manufactureYear?: number | null;
   scale?: string;
   condition?: string;
-  pricePaise: number;
+  pricePaise?: number;
   purchasePricePaise?: number | null;
-  mrpPaise: number;
+  mrpPaise?: number;
   rare?: boolean;
   description?: string;
   offer?: string | null;
@@ -345,9 +345,11 @@ export async function registerAdminCatalogueRoutes(
                 'A product changed since this sheet was opened. Reload and review the changes.',
               );
             const v = row.values;
+            if (typeof v.brand === 'string') v.brand = v.brand.trim() || 'Unknown';
             if (v.serialTracking !== undefined) invalid('Serial tracking is managed by inventory.');
             const sku = String(v.sku ?? before.sku).toUpperCase();
-            if (Number(v.mrpPaise ?? before.mrp_paise) < Number(v.pricePaise ?? before.price_paise))
+            const stickerNow = Number(v.mrpPaise ?? before.mrp_paise);
+            if (stickerNow > 0 && stickerNow < Number(v.pricePaise ?? before.price_paise))
               invalid(sku + ': sticker price must be at least the selling price.');
             if (sku !== String(before.sku).toUpperCase()) {
               const conflict = await client.query(
@@ -412,7 +414,7 @@ export async function registerAdminCatalogueRoutes(
     if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
     return {
       items: (
-        await pool.query(`SELECT p.id,p.name,p.sku,p.price_paise AS "pricePaise",
+        await pool.query(`SELECT p.id,p.name,p.sku,p.price_paise AS "pricePaise",p.available,
       (SELECT i.url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY i.slot LIMIT 1) AS photo
       FROM catalogue_homepage_features f JOIN catalogue_products p ON p.id=f.product_id ORDER BY f.position`)
       ).rows,
@@ -652,9 +654,11 @@ export async function registerAdminCatalogueRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['name', 'brand', 'series', 'pricePaise', 'mrpPaise'],
+          // Nothing is required: a blank name becomes "Untitled model" that must be named before
+          // it can be published, blank brand/series get neutral defaults, and prices default to 0.
           properties: {
             ...productFields,
+            name: { type: 'string', maxLength: 200 },
             sku: { type: 'string', minLength: 3, maxLength: 80, pattern: '^[A-Za-z0-9._-]+$' },
           },
         },
@@ -664,14 +668,13 @@ export async function registerAdminCatalogueRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
       const b = request.body;
-      if (!b.name.trim() || !b.brand.trim() || !b.series.trim())
-        return fail(
-          reply,
-          400,
-          'INVALID_PRODUCT',
-          'Product name, brand and series cannot be blank.',
-        );
-      if (b.mrpPaise < b.pricePaise)
+      const name = b.name?.trim() ?? '';
+      const brand = b.brand?.trim() || 'Unknown';
+      const series = b.series?.trim() || 'General';
+      const pricePaise = b.pricePaise ?? 0;
+      const mrpPaise = b.mrpPaise ?? 0;
+      // A sticker price of 0 means "not set"; only a real sticker price must cover the selling price.
+      if (mrpPaise > 0 && mrpPaise < pricePaise)
         return fail(reply, 400, 'INVALID_PRICE', 'MRP cannot be lower than the selling price.');
       let item: string;
       try {
@@ -679,9 +682,9 @@ export async function registerAdminCatalogueRoutes(
           const id = randomUUID();
           let sku: string;
           if (b.sku) {
-            await ensureSeriesPrefix(client, b.brand, b.series);
+            await ensureSeriesPrefix(client, brand, series);
             sku = b.sku.toUpperCase();
-          } else sku = await nextProductCode(client, b.brand, b.series);
+          } else sku = await nextProductCode(client, brand, series);
           await client.query(
             `INSERT INTO catalogue_products(id,sku,name,brand,series,manufacture_year,scale,condition,
         price_paise,mrp_paise,rare,description,offer,variant_group,variant_label,serial_tracking,
@@ -690,14 +693,14 @@ export async function registerAdminCatalogueRoutes(
             [
               id,
               sku,
-              b.name.trim(),
-              b.brand.trim(),
-              b.series.trim(),
+              name || 'Untitled model',
+              brand,
+              series,
               b.manufactureYear ?? null,
               b.scale || '',
               b.condition || 'New',
-              b.pricePaise,
-              b.mrpPaise,
+              pricePaise,
+              mrpPaise,
               b.rare || false,
               b.description || '',
               b.offer || null,
@@ -716,6 +719,10 @@ export async function registerAdminCatalogueRoutes(
               'UPDATE catalogue_products SET purchase_price_paise=$2 WHERE id=$1',
               [id, b.purchasePricePaise],
             );
+          if (!name)
+            await client.query('UPDATE catalogue_products SET requires_review=true WHERE id=$1', [
+              id,
+            ]);
           await audit(client, request, 'product.created', session.user.id, id);
           return id;
         });
@@ -745,6 +752,8 @@ export async function registerAdminCatalogueRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
+      if (request.body.brand !== undefined)
+        request.body.brand = request.body.brand.trim() || 'Unknown';
       if (request.body.serialTracking === false)
         return fail(
           reply,
@@ -795,7 +804,7 @@ export async function registerAdminCatalogueRoutes(
           return 'stock';
         const price = request.body.pricePaise ?? row.rows[0].price_paise;
         const mrp = request.body.mrpPaise ?? row.rows[0].mrp_paise;
-        if (mrp < price) return 'price';
+        if (mrp > 0 && mrp < price) return 'price';
         const entries = Object.entries(request.body).filter(([key]) => fields[key]);
         const values = entries.map(([, value]) => value);
         const setters = entries.map(([key], index) => `${fields[key]}=$${index + 2}`);
@@ -841,12 +850,13 @@ export async function registerAdminCatalogueRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
       const result = await tx(pool, async (client) => {
-        const rows = await client.query<{ requires_review: boolean }>(
-          'SELECT requires_review FROM catalogue_products WHERE id=$1 FOR UPDATE',
+        const rows = await client.query<{ requires_review: boolean; price_paise: number }>(
+          'SELECT requires_review,price_paise FROM catalogue_products WHERE id=$1 FOR UPDATE',
           [request.params.id],
         );
         if (!rows.rowCount) return 'missing';
         if (rows.rows[0].requires_review) return 'review';
+        if (rows.rows[0].price_paise <= 0) return 'price';
         const media = await client.query<{ count: string }>(
           'SELECT count(*)::text AS count FROM catalogue_product_images WHERE product_id=$1',
           [request.params.id],
@@ -867,6 +877,13 @@ export async function registerAdminCatalogueRoutes(
           'IMAGES_INCOMPLETE',
           'Add five real product images before publishing.',
         );
+      if (result === 'price')
+        return fail(
+          reply,
+          409,
+          'PRICE_REQUIRED',
+          'Set a selling price before publishing, so the model is not sold for nothing.',
+        );
       if (result === 'review')
         return fail(
           reply,
@@ -875,6 +892,60 @@ export async function registerAdminCatalogueRoutes(
           'Replace the temporary import identifier with the real product name before publishing.',
         );
       return { product: await loadProduct(pool, request.params.id) };
+    },
+  );
+
+  // Removes a model that was never published and has no stock, pieces or history. Anything else
+  // must be archived instead, so past bills, purchases and counts keep pointing at it.
+  app.delete<{ Params: { id: string } }>(
+    '/api/admin/products/:id',
+    { schema: { tags: ['Admin catalogue'], params: idParams } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      let outcome: 'ok' | 'missing' | 'published' | 'stock' | 'history';
+      try {
+        outcome = await tx(pool, async (client) => {
+          const row = await client.query<{ published_at: string | null; available: number }>(
+            'SELECT published_at,available FROM catalogue_products WHERE id=$1 FOR UPDATE',
+            [request.params.id],
+          );
+          if (!row.rowCount) return 'missing' as const;
+          if (row.rows[0].published_at) return 'published' as const;
+          if (row.rows[0].available > 0) return 'stock' as const;
+          if (
+            (
+              await client.query('SELECT 1 FROM inventory_units WHERE product_id=$1 LIMIT 1', [
+                request.params.id,
+              ])
+            ).rowCount
+          )
+            return 'history' as const;
+          await client.query('DELETE FROM catalogue_products WHERE id=$1', [request.params.id]);
+          await audit(client, request, 'product.deleted', session.user.id, request.params.id);
+          return 'ok' as const;
+        });
+      } catch (error) {
+        // A bill, purchase or count still points at this model.
+        if ((error as { code?: string }).code === '23503') outcome = 'history';
+        else throw error;
+      }
+      if (outcome === 'missing') return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
+      if (outcome === 'published')
+        return fail(
+          reply,
+          409,
+          'PRODUCT_PUBLISHED',
+          'Archive this live model first, then it can be deleted.',
+        );
+      if (outcome === 'stock' || outcome === 'history')
+        return fail(
+          reply,
+          409,
+          'PRODUCT_HAS_HISTORY',
+          'This model has stock or history, so it cannot be deleted. Keep it archived to hide it from the shop.',
+        );
+      return { deleted: true };
     },
   );
 
@@ -1001,22 +1072,25 @@ export async function registerAdminCatalogueRoutes(
       );
   });
 
-  app.put<{ Body: LabelLayout & { templateName?: string } }>(
+  app.put<{
+    Body: Partial<LabelLayout> &
+      Pick<LabelLayout, 'width_mm' | 'height_mm'> & { templateName?: string };
+  }>(
     '/api/admin/unit-label-layout',
     {
       schema: {
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['brand', 'website', 'social', 'width_mm', 'height_mm'],
+          required: ['width_mm', 'height_mm'],
           properties: {
-            brand: { type: 'string', minLength: 1, maxLength: 18, pattern: '\\S' },
+            brand: { type: 'string', maxLength: 18 },
             website: { type: 'string', maxLength: 25 },
             social: { type: 'string', maxLength: 27 },
             width_mm: { type: 'integer', minimum: 40, maximum: 100 },
             height_mm: { type: 'integer', minimum: 20, maximum: 60 },
             elements: elementsSchema,
-            templateName: { type: 'string', minLength: 1, maxLength: 100 },
+            templateName: { type: 'string', maxLength: 100 },
           },
         },
       },
@@ -1024,22 +1098,21 @@ export async function registerAdminCatalogueRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
-      const { brand, website, social, width_mm, height_mm, elements, templateName } = request.body;
-      const validation = labelError(request.body);
+      const { width_mm, height_mm, elements, templateName } = request.body;
+      // Brand and the two text lines are optional; a missing line prints as nothing.
+      const [brand, website, social] = [
+        request.body.brand,
+        request.body.website,
+        request.body.social,
+      ].map((line) => line?.trim() ?? '');
+      const validation = labelError({ brand, website, social, width_mm, height_mm, elements });
       if (validation) return fail(reply, 400, 'LABEL_LAYOUT_INVALID', validation);
       await tx(pool, async (client) => {
         await client.query(
           'UPDATE catalogue_unit_label_layout SET brand=$1,website=$2,social=$3,width_mm=$4,height_mm=$5,elements=$6 WHERE singleton=true',
-          [
-            brand.trim(),
-            website.trim(),
-            social.trim(),
-            width_mm,
-            height_mm,
-            elements ? JSON.stringify(elements) : null,
-          ],
+          [brand, website, social, width_mm, height_mm, elements ? JSON.stringify(elements) : null],
         );
-        if (templateName)
+        if (templateName?.trim())
           await client.query(
             'INSERT INTO catalogue_label_templates(id,name,layout,created_by) VALUES($1,$2,$3,$4)',
             [
@@ -1080,14 +1153,14 @@ export async function registerAdminCatalogueRoutes(
     };
   });
 
-  app.post<{ Body: LabelLayout }>(
+  app.post<{ Body: Partial<LabelLayout> & Pick<LabelLayout, 'width_mm' | 'height_mm'> }>(
     '/api/admin/label-preview',
     {
       schema: {
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['brand', 'website', 'social', 'width_mm', 'height_mm', 'elements'],
+          required: ['width_mm', 'height_mm'],
           properties: {
             brand: { type: 'string', maxLength: 18 },
             website: { type: 'string', maxLength: 25 },
@@ -1101,16 +1174,22 @@ export async function registerAdminCatalogueRoutes(
     },
     async (request, reply) => {
       if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
+      const layout: LabelLayout = {
+        ...request.body,
+        brand: request.body.brand ?? '',
+        website: request.body.website ?? '',
+        social: request.body.social ?? '',
+      };
       return {
-        svg: request.body.elements
-          ? renderDesignedLabel(request.body, sampleUnit)
-          : brandedUnitLabel(sampleUnit.serial_code, request.body),
-        warning: labelError(request.body),
+        svg: layout.elements
+          ? renderDesignedLabel(layout, sampleUnit)
+          : brandedUnitLabel(sampleUnit.serial_code, layout),
+        warning: labelError(layout),
       };
     },
   );
 
-  app.post<{ Params: { id: string }; Body: { reason: string } }>(
+  app.post<{ Params: { id: string }; Body: { reason?: string } }>(
     '/api/admin/units/:id/recover',
     {
       schema: {
@@ -1118,17 +1197,14 @@ export async function registerAdminCatalogueRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['reason'],
-          properties: { reason: { type: 'string', minLength: 3, maxLength: 500, pattern: '\\S' } },
+          properties: { reason: { type: 'string', maxLength: 500 } },
         },
       },
     },
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
-      const reason = request.body.reason.trim();
-      if (reason.length < 3)
-        return fail(reply, 400, 'REASON_REQUIRED', 'Enter a reason for returning the car.');
+      const reason = request.body.reason?.trim() || 'Returned to stock';
       const saved = await tx(pool, async (client) => {
         const {
           rows: [unit],
@@ -1206,6 +1282,7 @@ export async function registerAdminCatalogueRoutes(
         stock_type: string;
         stock_source: string;
         purchase_price_paise: number | null;
+        custom_fields: Record<string, string>;
         sale_reference: string | null;
         created_at: string;
         product_id: string;
@@ -1216,7 +1293,7 @@ export async function registerAdminCatalogueRoutes(
         reprint_count: string;
         last_reprinted_at: string | null;
       }>(
-        `SELECT u.id,u.serial_code,u.state,u.frozen_reason,u.rack,u.notes,u.condition_note,u.stock_type,u.stock_source,u.purchase_price_paise,u.sale_reference,u.created_at,p.id AS product_id,
+        `SELECT u.id,u.serial_code,u.state,u.frozen_reason,u.rack,u.notes,u.condition_note,u.stock_type,u.stock_source,u.purchase_price_paise,u.custom_fields,u.sale_reference,u.created_at,p.id AS product_id,
           p.sku,p.name,p.brand,p.series,count(r.id)::text AS reprint_count,
           max(r.created_at)::text AS last_reprinted_at
          FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id
@@ -1238,6 +1315,7 @@ export async function registerAdminCatalogueRoutes(
           stockType: row.stock_type,
           stockSource: row.stock_source,
           purchasePricePaise: row.purchase_price_paise,
+          customFields: row.custom_fields,
           saleReference: row.sale_reference,
           createdAt: row.created_at,
           productId: row.product_id,
@@ -1255,14 +1333,18 @@ export async function registerAdminCatalogueRoutes(
   app.patch<{
     Params: { id: string };
     Body: {
-      rack: string;
-      notes: string;
-      conditionNote: string;
-      stockSource: 'Vendor' | 'Other' | 'Unknown' | 'Opened pack';
-      previousRack: string;
-      previousNotes: string;
-      previousCondition: string;
-      previousSource: string;
+      rack?: string;
+      notes?: string;
+      conditionNote?: string;
+      stockSource?: 'Vendor' | 'Other' | 'Unknown' | 'Opened pack';
+      stockType?: 'Regular' | 'Custom';
+      purchasePricePaise?: number | null;
+      previousRack?: string;
+      previousNotes?: string;
+      previousCondition?: string;
+      previousSource?: string;
+      previousStockType?: string;
+      previousPurchasePricePaise?: number | null;
     };
   }>(
     '/api/admin/units/:id/details',
@@ -1272,25 +1354,34 @@ export async function registerAdminCatalogueRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: [
-            'rack',
-            'notes',
-            'conditionNote',
-            'stockSource',
-            'previousRack',
-            'previousNotes',
-            'previousCondition',
-            'previousSource',
-          ],
+          // Send only the fields being changed, each with the value it had when it was loaded.
+          minProperties: 1,
+          dependencies: {
+            rack: ['previousRack'],
+            notes: ['previousNotes'],
+            conditionNote: ['previousCondition'],
+            stockSource: ['previousSource'],
+            stockType: ['previousStockType'],
+            purchasePricePaise: ['previousPurchasePricePaise'],
+          },
           properties: {
             rack: { type: 'string', maxLength: 100 },
             notes: { type: 'string', maxLength: 500 },
             conditionNote: { type: 'string', maxLength: 100 },
             stockSource: { enum: ['Vendor', 'Other', 'Unknown', 'Opened pack'] },
+            stockType: { enum: ['Regular', 'Custom'] },
+            // null is listed first so the validator does not coerce a missing cost into 0.
+            purchasePricePaise: {
+              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 100000000 }],
+            },
             previousRack: { type: 'string', maxLength: 100 },
             previousNotes: { type: 'string', maxLength: 500 },
             previousCondition: { type: 'string', maxLength: 100 },
             previousSource: { type: 'string' },
+            previousStockType: { type: 'string' },
+            previousPurchasePricePaise: {
+              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0 }],
+            },
           },
         },
       },
@@ -1303,27 +1394,45 @@ export async function registerAdminCatalogueRoutes(
         const {
           rows: [before],
         } = await client.query(
-          'SELECT rack,notes,condition_note,stock_source FROM inventory_units WHERE id=$1 FOR UPDATE',
+          'SELECT rack,notes,condition_note,stock_source,stock_type,purchase_price_paise,state FROM inventory_units WHERE id=$1 FOR UPDATE',
           [request.params.id],
         );
         if (!before) return 'missing';
-        if (
-          before.rack !== b.previousRack ||
-          before.notes !== b.previousNotes ||
-          before.condition_note !== b.previousCondition ||
-          before.stock_source !== b.previousSource
-        )
-          return 'stale';
-        await client.query(
-          'UPDATE inventory_units SET rack=$2,notes=$3,condition_note=$4,stock_source=$5 WHERE id=$1',
-          [request.params.id, b.rack, b.notes, b.conditionNote, b.stockSource],
-        );
+        const asked: [string, unknown, unknown, unknown][] = [
+          ['rack', b.rack, b.previousRack, before.rack],
+          ['notes', b.notes, b.previousNotes, before.notes],
+          ['condition_note', b.conditionNote, b.previousCondition, before.condition_note],
+          ['stock_source', b.stockSource, b.previousSource, before.stock_source],
+          ['stock_type', b.stockType, b.previousStockType, before.stock_type],
+          [
+            'purchase_price_paise',
+            b.purchasePricePaise,
+            b.previousPurchasePricePaise,
+            before.purchase_price_paise,
+          ],
+        ];
+        const changing = asked.filter(([, next]) => next !== undefined);
+        if (changing.some(([, , previous, current]) => previous !== current)) return 'stale';
+        // A sold piece's cost is already part of an invoice and its profit figures.
+        if (b.purchasePricePaise !== undefined && before.state === 'sold') return 'sold';
+        const sets = changing.map(([column], i) => `${column}=$${i + 2}`);
+        await client.query(`UPDATE inventory_units SET ${sets.join(',')} WHERE id=$1`, [
+          request.params.id,
+          ...changing.map(([, next]) => next),
+        ]);
         await audit(client, request, 'unit.details_updated', session.user.id, request.params.id, {
           before,
           changes: b,
         });
         return 'ok';
       });
+      if (result === 'sold')
+        return fail(
+          reply,
+          409,
+          'UNIT_SOLD',
+          'This piece is already sold, so its purchase cost can no longer be changed.',
+        );
       if (result !== 'ok')
         return fail(reply, 409, 'UNIT_CHANGED', 'The piece changed. Refresh before editing.');
       return { saved: true };
@@ -1432,7 +1541,7 @@ export async function registerAdminCatalogueRoutes(
 
   app.post<{
     Params: { id: string };
-    Body: { targetProductId: string; previousProductId: string; reason: string; entryId: string };
+    Body: { targetProductId: string; previousProductId: string; reason?: string; entryId: string };
   }>(
     '/api/admin/units/:id/transfer',
     {
@@ -1441,11 +1550,11 @@ export async function registerAdminCatalogueRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['targetProductId', 'previousProductId', 'reason', 'entryId'],
+          required: ['targetProductId', 'previousProductId', 'entryId'],
           properties: {
             targetProductId: { type: 'string', format: 'uuid' },
             previousProductId: { type: 'string', format: 'uuid' },
-            reason: { type: 'string', minLength: 3, maxLength: 500 },
+            reason: { type: 'string', maxLength: 500 },
             entryId: { type: 'string', format: 'uuid' },
           },
         },
@@ -1494,7 +1603,7 @@ export async function registerAdminCatalogueRoutes(
               request.params.id,
               delta,
               updated.available,
-              b.reason,
+              b.reason?.trim() || 'Moved to another model',
               key,
               session.user.id,
             ],
@@ -1673,7 +1782,7 @@ export async function registerAdminCatalogueRoutes(
 
   app.patch<{
     Params: { id: string };
-    Body: { serialCode: string; previousSerial: string; reason: string };
+    Body: { serialCode: string; previousSerial: string; reason?: string };
   }>(
     '/api/admin/units/:id/serial',
     {
@@ -1683,11 +1792,11 @@ export async function registerAdminCatalogueRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['serialCode', 'previousSerial', 'reason'],
+          required: ['serialCode', 'previousSerial'],
           properties: {
             serialCode: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' },
             previousSerial: { type: 'string', minLength: 1, maxLength: 80 },
-            reason: { type: 'string', minLength: 2, maxLength: 500 },
+            reason: { type: 'string', maxLength: 500 },
           },
         },
       },
@@ -1731,7 +1840,7 @@ export async function registerAdminCatalogueRoutes(
         await audit(client, request, 'unit.serial_changed', session.user.id, request.params.id, {
           previousSerial: previous,
           serialCode: code,
-          reason: request.body.reason.trim(),
+          reason: request.body.reason?.trim() ?? '',
         });
         return { status: 'ok' };
       });
@@ -1766,7 +1875,7 @@ export async function registerAdminCatalogueRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          properties: { reason: { type: 'string', minLength: 2, maxLength: 500 } },
+          properties: { reason: { type: 'string', maxLength: 500 } },
         },
       },
     },

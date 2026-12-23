@@ -1,0 +1,938 @@
+/* Purchases: spreadsheet list, spreadsheet entry and owner-defined columns.
+   Colours come only from the workspace tokens in control-room.css. */
+
+/* ---- Toolbar ---------------------------------------------------------------------------- */
+.pg-panel {
+  padding: 14px;
+}
+.pg-toolbar {
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.pg-toolbar .search-input {
+  flex: 0 1 300px;
+  height: 36px;
+  max-width: 320px;
+}
+.admin-workspace .pg-toolbar .search-input input {
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.pg-date {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pg-date input {
+  height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-size: 13px;
+}
+.pg-spacer {
+  flex: 1;
+}
+.pg-toolbar .btn-primary {
+  height: 36px;
+}
+
+/* ---- Shared grid ------------------------------------------------------------------------ */
+.pg-scroll {
+  overflow: auto;
+  width: 100%;
+  border: 1px solid var(--ws-cell-border);
+  border-radius: 4px;
+  background: var(--surface);
+  scrollbar-width: thin;
+}
+.pg-scroll:focus-visible {
+  outline: 2px solid var(--ws-focus-ring);
+}
+.pg-list-scroll {
+  max-height: calc(100dvh - 250px);
+  min-height: 220px;
+}
+.admin-workspace .pg-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.admin-workspace .pg-table th,
+.admin-workspace .pg-table td {
+  border-right: 1px solid var(--ws-cell-border);
+  border-bottom: 1px solid var(--ws-cell-border);
+  padding: 5px 8px;
+  height: 30px;
+  line-height: 1.3;
+  white-space: nowrap;
+  vertical-align: middle;
+  text-align: left;
+  color: var(--text);
+}
+.admin-workspace .pg-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--ws-th-bg);
+  color: var(--ws-nav);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  text-transform: none;
+}
+.admin-workspace .pg-table tbody tr:hover > td {
+  background: var(--ws-hover);
+}
+.admin-workspace .pg-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--surface-raised);
+  font-weight: 700;
+  color: var(--text);
+}
+.admin-workspace .pg-table .pg-num {
+  text-align: right;
+}
+.pg-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+.pg-muted,
+.admin-workspace .pg-table .pg-muted {
+  color: var(--muted);
+}
+.pg-clip {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.admin-workspace .pg-table tr.pg-first > td {
+  border-top: 2px solid var(--line);
+}
+.admin-workspace .pg-table tbody tr.pg-first:first-child > td {
+  border-top: 0;
+}
+
+/* Product stays visible while the list scrolls sideways. */
+.admin-workspace .pg-table .pg-pin {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: inset -1px 0 0 var(--line);
+  min-width: 180px;
+  max-width: 260px;
+}
+.admin-workspace .pg-table th.pg-pin,
+.admin-workspace .pg-table tfoot .pg-pin {
+  z-index: 3;
+  background: var(--ws-th-bg);
+}
+.admin-workspace .pg-table tfoot .pg-pin {
+  background: var(--surface-raised);
+}
+
+/* Inline-editable custom cells in the list. */
+.admin-workspace .pg-table td.pg-custom {
+  padding: 0;
+  min-width: 120px;
+  max-width: 260px;
+  background: var(--ws-input-bg);
+}
+.pg-cellbtn {
+  display: block;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: inherit;
+  cursor: text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pg-cellbtn:hover {
+  box-shadow: inset 0 0 0 1px var(--ws-selected-border);
+}
+.pg-cellbtn:focus-visible {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: -2px;
+}
+.pg-placeholder {
+  color: var(--ws-placeholder);
+  opacity: 0;
+}
+.pg-cellbtn:hover .pg-placeholder,
+.pg-cellbtn:focus-visible .pg-placeholder {
+  opacity: 1;
+}
+.admin-workspace .pg-table td.pg-custom input {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+  outline: 2px solid var(--ws-focus);
+  outline-offset: -2px;
+  background: var(--ws-input-bg);
+}
+.admin-workspace .pg-table td.pg-saving {
+  background: var(--ws-changed);
+}
+.admin-workspace .pg-table td.pg-bad {
+  background: var(--bad-bg);
+  box-shadow: inset 0 0 0 1px var(--bad-text);
+}
+.pg-cellmsg {
+  display: block;
+  padding: 0 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--bad-text);
+  white-space: normal;
+}
+
+/* ---- Add purchase (entry grid) ---------------------------------------------------------- */
+.modal.pg-modal {
+  width: min(1320px, 100%);
+  padding: 18px 20px;
+}
+.pg-modal .modal-heading {
+  margin-bottom: 12px;
+}
+.pg-modal .modal-heading h2 {
+  font-size: 22px;
+}
+.pg-entry {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.pg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px 12px;
+  padding: 10px 12px 14px;
+  border: 1px solid var(--ws-cell-border);
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+.pg-head > label:not(.pg-upload) {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ws-nav);
+}
+.pg-head > label:not(.pg-upload) input {
+  height: 34px;
+  min-width: 150px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.pg-head > label.pg-grow {
+  flex: 1 1 200px;
+}
+.pg-head > label.pg-grow input {
+  width: 100%;
+}
+.pg-head > label.pg-bad input {
+  border-color: var(--bad-text);
+  background: var(--bad-bg);
+}
+.pg-head > label {
+  position: relative;
+}
+.pg-head .pg-cellmsg {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  padding: 1px 0 0;
+  font-size: 10px;
+}
+.pg-mode > div {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--ws-input-bg);
+}
+.pg-mode label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  height: 32px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pg-mode label + label {
+  border-left: 1px solid var(--line);
+}
+.pg-mode label:has(input:checked) {
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+}
+.pg-mode input {
+  accent-color: var(--ws-focus);
+  margin: 0;
+}
+.pg-upload {
+  position: relative;
+  height: 34px;
+  margin: 0 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.pg-upload input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  left: 0;
+  bottom: 0;
+}
+.pg-upload:focus-within {
+  outline: 2px solid var(--ws-focus);
+}
+.pg-pdfnote {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pg-pdfnote details {
+  display: inline;
+}
+.pg-pdfnote summary {
+  display: inline;
+  cursor: pointer;
+  color: var(--blue);
+}
+.pg-gridbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 12px 0 6px;
+  font-size: 11.5px;
+}
+.pg-entry-scroll {
+  max-height: min(56dvh, 560px);
+}
+.admin-workspace .pg-entry-table td {
+  padding: 0;
+  background: var(--ws-input-bg);
+}
+.admin-workspace .pg-entry-table tbody td.pg-ro {
+  padding: 5px 8px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.admin-workspace .pg-entry-table :is(input, select) {
+  display: block;
+  width: 100%;
+  min-width: 90px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: inherit;
+}
+.admin-workspace .pg-entry-table :is(input, select):focus {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: -2px;
+  background: var(--ws-input-bg);
+}
+.admin-workspace .pg-entry-table .pg-narrow :is(input) {
+  min-width: 78px;
+  width: 90px;
+}
+.admin-workspace .pg-entry-table .pg-sku-col {
+  min-width: 170px;
+}
+.admin-workspace .pg-entry-table .pg-name-col {
+  min-width: 220px;
+}
+.admin-workspace .pg-entry-table .pg-rownum,
+.admin-workspace .pg-entry-table tbody td.pg-rownum {
+  width: 34px;
+  min-width: 34px;
+  padding: 0 6px;
+  text-align: center;
+  color: var(--muted);
+  background: var(--ws-th-bg);
+  font-size: 11px;
+}
+.admin-workspace .pg-entry-table tbody tr.pg-newrow td.pg-rownum {
+  box-shadow: inset 3px 0 0 var(--info-text);
+}
+.admin-workspace .pg-entry-table tbody tr:hover > td {
+  background: var(--ws-input-bg);
+}
+.admin-workspace .pg-entry-table tbody tr:hover > td.pg-ro,
+.admin-workspace .pg-entry-table tbody tr:hover > td.pg-rownum {
+  background: var(--ws-hover);
+}
+.admin-workspace .pg-entry-table td.pg-bad,
+.admin-workspace .pg-entry-table tbody tr:hover > td.pg-bad {
+  background: var(--bad-bg);
+  box-shadow: inset 0 0 0 1px var(--bad-text);
+}
+.admin-workspace .pg-entry-table tfoot td {
+  padding: 4px 8px;
+}
+.pg-total {
+  font-size: 13px;
+}
+.pg-remove {
+  width: 34px;
+  text-align: center;
+}
+.pg-iconbtn {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pg-iconbtn:hover {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+.pg-iconbtn:focus-visible {
+  outline: 2px solid var(--ws-focus);
+}
+.pg-lookup {
+  position: relative;
+}
+.pg-tag {
+  display: block;
+  padding: 0 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--info-text);
+}
+.pg-options {
+  position: fixed;
+  z-index: 20;
+  margin: 2px 0 0;
+  padding: 4px;
+  list-style: none;
+  min-width: 280px;
+  max-width: 420px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: var(--ws-shadow);
+}
+.pg-options button {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+.pg-options button:hover,
+.pg-options [aria-selected='true'] button {
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+}
+.pg-message {
+  margin: 8px 0 0;
+}
+.pg-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--ws-cell-border);
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+.pg-summary p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+.pg-summary.pg-confirm {
+  border-color: var(--ws-selected-border);
+  background: var(--ws-selected-bg);
+}
+.pg-summary.pg-confirm p {
+  color: var(--ws-selected-text);
+}
+.pg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-left: auto;
+}
+
+/* ---- Column manager --------------------------------------------------------------------- */
+.pg-colmenu {
+  position: relative;
+  flex: none;
+}
+.pg-colmenu > .btn {
+  white-space: nowrap;
+}
+.pg-colpanel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  width: min(400px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--ws-shadow);
+}
+.pg-coladd {
+  display: flex;
+  gap: 6px;
+}
+.pg-colpanel input:not([type='checkbox']),
+.pg-colpanel select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 13px;
+  min-width: 0;
+}
+.pg-coladd input {
+  flex: 1;
+}
+.pg-colpanel :is(input, select):focus-visible {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: 1px;
+}
+.pg-collist {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+.pg-collist li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 50px auto auto;
+  align-items: center;
+  gap: 6px;
+}
+.pg-coltype {
+  font-size: 11px;
+  color: var(--muted);
+}
+.pg-colshow {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--text);
+}
+.admin-workspace .btn.pg-coldelete:hover {
+  color: var(--bad-text);
+  background: var(--bad-bg);
+}
+.pg-colerror {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--bad-text);
+}
+.pg-colhint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .pg-panel {
+    padding: 10px;
+  }
+  .pg-toolbar .search-input {
+    max-width: none;
+    flex: 1 1 100%;
+  }
+  .pg-spacer {
+    display: none;
+  }
+  .pg-date {
+    flex: 1 1 150px;
+  }
+  .pg-date input {
+    flex: 1;
+    min-width: 0;
+  }
+  .pg-toolbar .btn-primary {
+    margin-left: auto;
+  }
+  .admin-workspace .pg-table .pg-pin {
+    position: static;
+    min-width: 150px;
+  }
+  .pg-list-scroll {
+    max-height: 70dvh;
+  }
+  .modal.pg-modal {
+    padding: 14px 12px;
+  }
+  .pg-head > label:not(.pg-upload) {
+    flex: 1 1 140px;
+  }
+  .pg-head > label:not(.pg-upload) input {
+    width: 100%;
+    min-width: 0;
+  }
+  .pg-upload {
+    margin-left: 0;
+  }
+  .pg-gridbar {
+    flex-wrap: wrap;
+  }
+}
+
+/* ---- Purchases page: sheet on top, history below ---------------------------------------- */
+.pg-panel + .pg-panel {
+  margin-top: 16px;
+}
+.admin-workspace .pg-section-title {
+  margin: 0 0 10px;
+  font-size: 16px;
+  color: var(--text);
+}
+.pg-toolbar .pg-section-title {
+  margin: 0 8px 0 0;
+}
+.pg-head > label.pg-grow-sm {
+  flex: 1 1 160px;
+}
+.pg-head > label.pg-grow-sm input {
+  width: 100%;
+}
+.admin-workspace .pg-entry-table .pg-date-col input {
+  min-width: 96px;
+  width: 104px;
+}
+.admin-workspace .pg-entry-table .pg-vendor-col input {
+  min-width: 130px;
+}
+.admin-workspace .pg-entry-table tbody td.pg-calc {
+  color: var(--text);
+  font-weight: 600;
+}
+.pg-saved {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.pg-saved .pg-iconbtn {
+  margin-left: auto;
+  color: var(--ok-text);
+}
+
+/* History: a heading per day, a named block per purchase, then its lines. */
+.admin-workspace .pg-history tr.pg-dayrow th {
+  position: static;
+  padding: 10px 8px 6px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: none;
+}
+.pg-sticky {
+  position: sticky;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.pg-dayrow small {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.admin-workspace .pg-history tr.pg-purchaserow td {
+  padding: 4px 8px;
+  background: var(--ws-th-bg);
+  border-top: 2px solid var(--line);
+}
+.admin-workspace .pg-history tbody tr.pg-purchaserow:hover > td {
+  background: var(--ws-th-bg);
+}
+.pg-purchasehead {
+  white-space: normal;
+}
+.pg-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pg-chip {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 11px;
+  font-weight: 700;
+}
+.pg-inline {
+  display: inline-block;
+  vertical-align: middle;
+}
+.admin-workspace .pg-table td.pg-custom .pg-inline {
+  display: block;
+}
+.pg-inline.pg-saving {
+  background: var(--ws-changed);
+}
+.pg-inline.pg-bad {
+  background: var(--bad-bg);
+  box-shadow: inset 0 0 0 1px var(--bad-text);
+}
+.pg-name .pg-cellbtn {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  min-height: 28px;
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+.pg-inline input {
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 4px;
+  font: inherit;
+  outline: 2px solid var(--ws-focus);
+  outline-offset: -2px;
+  background: var(--ws-input-bg);
+  color: var(--text);
+}
+.pg-name input {
+  width: min(420px, 70vw);
+  font-size: 14px;
+  font-weight: 700;
+}
+.admin-workspace .pg-table td.pg-custom .pg-inline input {
+  width: 100%;
+  border-radius: 0;
+}
+.admin-workspace .pg-history tbody td.pg-pin {
+  max-width: 280px;
+}
+@media (max-width: 720px) {
+  .pg-sticky {
+    max-width: calc(100vw - 72px);
+  }
+}
+
+/* ---- Products-style sheet chrome (bar, columns panel, edit mode) ------------------------- */
+.pg-sheet {
+  margin-bottom: 16px;
+}
+.pg-sheet .pg-entry {
+  padding: 12px 14px 14px;
+}
+.pg-sheet .psheet-actions,
+.pg-editbar .psheet-actions {
+  flex-wrap: wrap;
+}
+.pg-sheet .psheet-bar .pg-mode > div {
+  height: 32px;
+}
+.pg-sheet .psheet-bar .pg-mode label {
+  height: 30px;
+  font-size: 12px;
+}
+.pg-sheetfoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+.admin-workspace .pg-sheetfoot .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pg-saved + .pg-panel,
+.pg-sheet + .pg-panel {
+  margin-top: 16px;
+}
+.pg-saved {
+  margin: 0 0 16px;
+}
+.pg-columns {
+  margin: 12px 14px;
+}
+.pg-panel > .pg-columns {
+  margin: 0 0 12px;
+}
+.pg-colname {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+.pg-colmove {
+  display: inline-flex;
+}
+.admin-workspace .pg-colmove .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+.pg-editbar {
+  position: static;
+  margin: 0 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.admin-workspace .pg-toolbar .btn.is-on {
+  border-color: var(--ws-selected-border);
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+}
+.admin-workspace .pg-toolbar .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.admin-workspace .pg-history td.pg-editcell {
+  padding: 0;
+  background: var(--ws-input-bg);
+}
+.admin-workspace .pg-history td.pg-editcell input {
+  display: block;
+  width: 100%;
+  min-width: 96px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: inherit;
+}
+.admin-workspace .pg-history td.pg-editcell input:focus {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: -2px;
+}
+.admin-workspace .pg-history td.pg-changed,
+.admin-workspace .pg-history tbody tr:hover > td.pg-changed {
+  background: var(--ws-changed);
+}
+.pg-lock {
+  display: inline-flex;
+  vertical-align: middle;
+  color: var(--muted);
+  cursor: help;
+}
+.pg-headedits {
+  gap: 6px 10px;
+}
+.pg-headedit {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ws-nav);
+}
+.pg-headedit input {
+  height: 28px;
+  min-width: 0;
+  width: 150px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.pg-headedit.pg-headname input {
+  width: 240px;
+  font-weight: 700;
+}
+.pg-headedit.pg-changed input {
+  background: var(--ws-changed);
+}
+.pg-options {
+  overflow-y: auto;
+}
+@media (max-width: 720px) {
+  .pg-headedit,
+  .pg-headedit input,
+  .pg-headedit.pg-headname input {
+    width: 100%;
+  }
+  .pg-sheet .pg-entry {
+    padding: 10px;
+  }
+}

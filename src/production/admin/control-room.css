@@ -182,7 +182,7 @@
   margin: 12px 0;
 }
 .cr-row-error td {
-  color: #ff9aa2;
+  color: var(--bad-text);
 }
 
 /* Orders */
@@ -504,7 +504,7 @@
   gap: 8px;
   padding: 14px;
   margin-bottom: 16px;
-  background: #171e29;
+  background: var(--surface-raised);
   border: 1px solid var(--line);
   border-radius: 8px;
 }
@@ -528,7 +528,7 @@
   overflow-wrap: anywhere;
 }
 .event-scan > p.form-error {
-  color: #ff9ba2;
+  color: var(--bad-text);
 }
 .event-stock-group,
 .event-return-item {
@@ -540,8 +540,8 @@
 .event-missing {
   margin-block: 12px;
   padding: 14px;
-  background: #271c25;
-  border: 1px solid #71515d;
+  background: var(--bad-bg);
+  border: 1px solid var(--bad-text);
   border-radius: 8px;
 }
 .event-missing .check-row {
@@ -1272,7 +1272,8 @@
   }
 }
 
-/* The team workspace uses the familiar contrast and density of a work spreadsheet. */
+/* The team workspace uses the familiar contrast and density of a work spreadsheet, in a light or a
+   dark palette (data-theme on the workspace). Every colour below comes from these tokens. */
 .admin-workspace {
   --bg: #f3f5f8;
   --surface: #fff;
@@ -1284,30 +1285,95 @@
   --yellow: #986200;
   --green: #216a47;
   --blue: #175eab;
+  --ws-nav: #47566d;
+  --ws-nav-active: #a51b27;
+  --ws-nav-active-bg: #fff0ee;
+  --ws-th-bg: #e9eef5;
+  --ws-btn-text: #25374e;
+  --ws-hover: #edf3fa;
+  --ws-input-bg: #fff;
+  --ws-placeholder: #64748b;
+  --ws-selected-bg: #e5eefb;
+  --ws-selected-text: #17447d;
+  --ws-selected-border: #4f83be;
+  --ws-cell-border: #d5dde8;
+  --ws-focus: #3978ae;
+  --ws-focus-ring: #b9d3ee;
+  --ws-changed: #fff1c7;
+  --ws-shadow: 0 1px 2px #18243b14, 0 4px 14px #18243b0d;
+  --ok-text: #246342;
+  --ok-bg: #e9f6ee;
+  --bad-text: #a72937;
+  --bad-bg: #fce9eb;
+  --warn-text: #795400;
+  --warn-bg: #fff3d6;
+  --info-text: #215782;
+  --info-bg: #e9f3fc;
+  --violet-text: #60479d;
+  --violet-bg: #f0eafd;
   color: var(--text);
   background: var(--bg);
   color-scheme: light;
   min-height: calc(100vh - 66px);
+}
+.admin-workspace[data-theme='dark'] {
+  --bg: #0e131b;
+  --surface: #161d28;
+  --surface-raised: #1d2633;
+  --line: #2c3747;
+  --text: #e8edf4;
+  --muted: #9fadc0;
+  --red: #ff6b74;
+  --yellow: #f2b544;
+  --green: #5ad198;
+  --blue: #7ab3ff;
+  --ws-nav: #b3c0d1;
+  --ws-nav-active: #ff8a92;
+  --ws-nav-active-bg: #3a1c22;
+  --ws-th-bg: #1b2431;
+  --ws-btn-text: #dfe6f0;
+  --ws-hover: #232e3d;
+  --ws-input-bg: #0f151e;
+  --ws-placeholder: #7f8ea4;
+  --ws-selected-bg: #1d3150;
+  --ws-selected-text: #cfe1ff;
+  --ws-selected-border: #4f83be;
+  --ws-cell-border: #2c3747;
+  --ws-focus: #7ab3ff;
+  --ws-focus-ring: #24456f;
+  --ws-changed: #4a3b12;
+  --ws-shadow: 0 1px 2px #0006, 0 6px 18px #0004;
+  --ok-text: #7ee2a8;
+  --ok-bg: #173527;
+  --bad-text: #ffa0a8;
+  --bad-bg: #3d1b20;
+  --warn-text: #f7cf6b;
+  --warn-bg: #3a2f12;
+  --info-text: #8cc4ff;
+  --info-bg: #16304a;
+  --violet-text: #c9b6ff;
+  --violet-bg: #2c2346;
+  color-scheme: dark;
 }
 .admin-workspace .admin-layout {
   gap: 24px;
   padding-top: 22px;
 }
 .admin-workspace .admin-sidebar {
-  background: #fff;
+  background: var(--surface);
 }
 .admin-workspace .admin-sidebar nav > a {
   font-size: 13px;
-  color: #47566d;
+  color: var(--ws-nav);
   padding-block: 10px;
 }
 .admin-workspace .admin-sidebar nav > a.active {
-  color: #a51b27;
-  background: #fff0ee;
+  color: var(--ws-nav-active);
+  background: var(--ws-nav-active-bg);
   font-weight: 700;
 }
 .admin-workspace .admin-sidebar nav > a:hover {
-  color: #18243b;
+  color: var(--text);
 }
 .admin-workspace .admin-sidebar-title small,
 .admin-workspace .admin-sidebar-note small {
@@ -1335,8 +1401,8 @@
 .admin-workspace th {
   font-size: 11px;
   padding: 10px;
-  background: #e9eef5;
-  color: #47566d;
+  background: var(--ws-th-bg);
+  color: var(--ws-nav);
 }
 .admin-workspace td {
   padding: 10px;
@@ -1352,38 +1418,38 @@
   font-size: 13px;
 }
 .admin-workspace .btn:not(.btn-primary):not(.btn-dark):not(.counter-billing *) {
-  color: #25374e;
-  background-color: #fff;
+  color: var(--ws-btn-text);
+  background-color: var(--surface);
 }
 .admin-workspace .btn:not(.btn-primary):not(.btn-dark):not(.counter-billing *):hover {
-  background: #edf3fa;
+  background: var(--ws-hover);
 }
 .admin-workspace input:not([type='checkbox']):not([type='radio']),
 .admin-workspace textarea,
 .admin-workspace select {
-  background: white;
-  color: #18243b;
+  background: var(--ws-input-bg);
+  color: var(--text);
 }
-.admin-workspace input::placeholder {
-  color: #64748b;
+.admin-workspace :is(input, textarea)::placeholder {
+  color: var(--ws-placeholder);
 }
 .admin-workspace .event-steps button {
-  background: #fff;
+  background: var(--surface);
 }
 .admin-workspace .event-steps button[aria-pressed='true'],
 .admin-workspace .settings-nav [aria-pressed='true'],
 .admin-workspace .sheet-group-tabs [aria-pressed='true'] {
-  background: #e5eefb;
-  color: #17447d;
-  border-color: #4f83be;
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+  border-color: var(--ws-selected-border);
   font-weight: 700;
 }
 .admin-workspace .event-steps svg {
-  color: #175eab;
+  color: var(--blue);
 }
 .admin-workspace .product-sheet th,
 .admin-workspace .product-sheet td {
-  border: 1px solid #d5dde8;
+  border: 1px solid var(--ws-cell-border);
   padding: 5px;
 }
 .admin-workspace .product-sheet input:not([type='checkbox']) {
@@ -1394,16 +1460,16 @@
   padding: 8px;
 }
 .admin-workspace .product-sheet input:focus {
-  border-color: #3978ae;
-  outline: 2px solid #b9d3ee;
+  border-color: var(--ws-focus);
+  outline: 2px solid var(--ws-focus-ring);
 }
 .admin-workspace .product-sheet td.sheet-changed,
 .admin-workspace .product-sheet td.sheet-changed input {
-  background: #fff1c7;
+  background: var(--ws-changed);
 }
 .admin-workspace .product-sheet td[style*='sticky'],
 .admin-workspace .product-sheet th[style*='sticky'] {
-  background: #f3f5f8;
+  background: var(--bg);
   z-index: 1;
 }
 .receipt-product-lookup {
@@ -1437,29 +1503,88 @@
 }
 
 .admin-workspace .badge {
-  color: #40516b;
+  color: var(--ws-nav);
   font-size: 11px;
 }
 .admin-workspace :is(.status-success, .status-delivered, .status-available) {
-  color: #246342;
-  background: #e9f6ee;
+  color: var(--ok-text);
+  background: var(--ok-bg);
 }
 .admin-workspace :is(.status-failed, .status-cancelled, .status-refunded, .status-missing) {
-  color: #a72937;
-  background: #fce9eb;
+  color: var(--bad-text);
+  background: var(--bad-bg);
 }
 .admin-workspace :is(.status-pending, .status-placed, .status-return-requested, .status-frozen) {
-  color: #795400;
-  background: #fff3d6;
+  color: var(--warn-text);
+  background: var(--warn-bg);
 }
 .admin-workspace :is(.status-shipped, .status-out-for-delivery, .status-out_for_delivery) {
-  color: #215782;
-  background: #e9f3fc;
+  color: var(--info-text);
+  background: var(--info-bg);
 }
 .admin-workspace :is(.status-confirmed, .status-packed) {
-  color: #60479d;
-  background: #f0eafd;
+  color: var(--violet-text);
+  background: var(--violet-bg);
 }
 .admin-workspace .admin-nav-count {
-  color: #a51b27;
+  color: var(--ws-nav-active);
+}
+
+/* Storefront tab and toggle styles were written for the dark shop; keep them legible here. */
+.admin-workspace .collection-tabs > button {
+  color: var(--muted);
+}
+.admin-workspace .collection-tabs > button.active,
+.admin-workspace .collection-tabs > button:hover {
+  color: var(--text);
+}
+.admin-workspace .collection-tabs > button.active:after {
+  background: var(--red);
+}
+.counter-header .theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid #3a4558;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.counter-header .theme-toggle:hover {
+  background: #ffffff14;
+}
+.counter-header .theme-toggle:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+/* Phones: the team top bar keeps its icons and drops the text labels so it never scrolls sideways. */
+@media (max-width: 560px) {
+  .counter-header .counter-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .counter-header nav a,
+  .counter-header .theme-toggle {
+    min-width: 40px;
+    min-height: 40px;
+    justify-content: center;
+  }
+  .counter-header .theme-toggle {
+    padding: 0 10px;
+  }
+}
+
+.admin-workspace .user-avatar {
+  background: var(--bad-bg);
+  border-color: var(--bad-text);
+  color: var(--bad-text);
+  font-size: 11px;
 }

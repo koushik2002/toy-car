@@ -1,0 +1,284 @@
+/* Events spreadsheets. Colours come only from the workspace theme tokens. */
+.esheet {
+  padding: 0;
+  overflow: hidden;
+  margin-bottom: 16px;
+}
+.esheet-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.esheet-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.esheet-title b {
+  font-size: 15px;
+}
+.esheet-title span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.esheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.admin-workspace .esheet-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.esheet-columns {
+  margin: 12px 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+.esheet-columns-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.esheet-columns ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 6px 14px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+}
+.esheet-columns li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.admin-workspace .esheet-columns li > input:not([type='checkbox']) {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.esheet-name {
+  flex: 1;
+  font-size: 13px;
+}
+.esheet-type {
+  color: var(--muted);
+  font-size: 12px;
+}
+.esheet-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.admin-workspace .esheet-add input {
+  flex: 1 1 200px;
+  height: 34px;
+  font-size: 13px;
+}
+.admin-workspace .esheet-add select {
+  width: auto;
+  height: 34px;
+  font-size: 13px;
+}
+.admin-workspace .esheet-add .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.esheet-error {
+  margin: 8px 14px;
+}
+.admin-workspace .esheet .esheet-wrap {
+  max-height: 68vh;
+  overflow: auto;
+  border: 0;
+}
+.admin-workspace .esheet table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.admin-workspace .esheet th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  white-space: nowrap;
+}
+.admin-workspace .esheet td {
+  padding: 2px;
+  background: var(--surface);
+  vertical-align: middle;
+}
+.admin-workspace .esheet td input:not([type='checkbox']),
+.admin-workspace .esheet td select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 13px;
+}
+.admin-workspace .esheet td input:hover,
+.admin-workspace .esheet td select:hover {
+  border-color: var(--line);
+}
+.admin-workspace .esheet td input.num,
+.admin-workspace .esheet td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.esheet-static {
+  display: block;
+  padding: 0 8px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.esheet-static i {
+  color: var(--muted);
+  font-style: normal;
+}
+.esheet-static small {
+  display: block;
+  color: var(--muted);
+}
+.admin-workspace .esheet td.sheet-changed,
+.admin-workspace .esheet td.sheet-changed input {
+  background: var(--ws-changed);
+}
+.admin-workspace .esheet tr.is-new td {
+  background: var(--info-bg);
+}
+.admin-workspace .esheet tr.is-removed td {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+.admin-workspace .esheet tr.is-removed .esheet-static,
+.admin-workspace .esheet tr.is-removed input {
+  text-decoration: line-through;
+}
+.esheet-del {
+  width: 44px;
+  min-width: 44px;
+  text-align: center;
+}
+.esheet-empty {
+  margin: 0;
+  padding: 14px;
+}
+.esheet-save {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--ws-shadow);
+}
+.esheet-count {
+  margin-right: auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+  font-weight: 700;
+}
+.esheet-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.esheet-pill {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.esheet-pill.is-open {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+.esheet-pill.is-closed {
+  background: var(--surface-raised);
+  color: var(--muted);
+}
+.esheet-pill.is-bad {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+.esheet-pill.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.esheet-sum {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0;
+  margin: 0;
+  padding: 0;
+}
+.esheet-sum > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--ws-cell-border);
+  font-size: 13px;
+}
+.esheet-sum dt {
+  color: var(--muted);
+}
+.esheet-sum dd {
+  margin: 0;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.esheet-scan {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.esheet-hint {
+  margin: 0;
+  padding: 8px 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+@media (max-width: 720px) {
+  .esheet-actions {
+    width: 100%;
+  }
+  .esheet-save .esheet-count {
+    flex-basis: 100%;
+  }
+}
+
+.admin-workspace .esheet-actions .esheet-filter {
+  width: auto;
+  min-width: 150px;
+  height: 32px;
+  margin: 0;
+  padding: 0 10px;
+  font-size: 13px;
+}

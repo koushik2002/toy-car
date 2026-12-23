@@ -5,6 +5,12 @@ import type { ServerConfig } from '../config.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { RazorpayClient } from './razorpay.js';
+import {
+  customFieldsSchema,
+  registerSheetColumns,
+  splitCustomFields,
+  writeAudit,
+} from './finance-sheets.js';
 
 type LoyaltyPolicy = {
   id: string;
@@ -15,6 +21,8 @@ type LoyaltyPolicy = {
   active: boolean;
   created_at: Date;
   activated_at: Date | null;
+  name?: string | null;
+  custom_fields?: Record<string, string>;
 };
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
@@ -31,6 +39,8 @@ function exposePolicy(row: LoyaltyPolicy) {
     active: row.active,
     createdAt: row.created_at,
     activatedAt: row.activated_at,
+    name: row.name ?? null,
+    customFields: row.custom_fields ?? {},
   };
 }
 
@@ -106,31 +116,55 @@ export async function registerFinanceRoutes(
         amountPaise: row.amount_paise,
         method: row.method,
         status: row.status,
-        reason: row.reason,
+        reason: row.reason ?? '',
         createdAt: row.created_at,
         completedAt: row.completed_at,
       })),
     });
   });
 
+  registerSheetColumns(app, pool, auth, {
+    sheet: 'loyalty',
+    path: '/api/admin/loyalty-columns',
+    builtin: ['earn', 'value', 'minimum', 'maximum', 'status', 'created'],
+    table: 'commerce_loyalty_policies',
+    label: 'loyalty',
+  });
+  registerSheetColumns(app, pool, auth, {
+    sheet: 'refunds',
+    path: '/api/admin/refund-columns',
+    builtin: ['order', 'collector', 'amount', 'method', 'status', 'reason', 'created'],
+    table: 'commerce_refunds',
+    label: 'refunds',
+  });
+
   app.get(
     '/api/admin/loyalty-policies',
     { schema: { tags: ['Admin loyalty'] } },
     async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
       const result = await pool.query<LoyaltyPolicy>(
-        'SELECT * FROM commerce_loyalty_policies ORDER BY created_at DESC,id DESC LIMIT 100',
+        'SELECT * FROM commerce_loyalty_policies ORDER BY created_at DESC,id DESC LIMIT 200',
       );
-      return { items: result.rows.map(exposePolicy) };
+      return reply
+        .header('Cache-Control', 'no-store')
+        .send({ items: result.rows.map(exposePolicy) });
     },
   );
 
+  const nullableName = { anyOf: [{ type: 'null' }, { type: 'string', maxLength: 100 }] } as const;
+  const nullableMax = {
+    anyOf: [{ type: 'null' }, { type: 'integer', minimum: 1, maximum: 2147483647 }],
+  } as const;
   app.post<{
     Body: {
-      earnPointsPer100Rupees: number;
+      name?: string | null;
+      earnPointsPer100Rupees?: number | null;
       redeemPaisePerPoint: number;
-      minimumRedeemPoints?: number;
+      minimumRedeemPoints?: number | null;
       maximumRedeemPoints?: number | null;
+      customFields?: Record<string, string>;
     };
   }>(
     '/api/admin/loyalty-policies',
@@ -140,14 +174,18 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['earnPointsPer100Rupees', 'redeemPaisePerPoint'],
+          required: ['redeemPaisePerPoint'],
           properties: {
-            earnPointsPer100Rupees: { type: 'integer', minimum: 0, maximum: 100000 },
-            redeemPaisePerPoint: { type: 'integer', minimum: 1, maximum: 100000 },
-            minimumRedeemPoints: { type: 'integer', minimum: 0, maximum: 2147483647 },
-            maximumRedeemPoints: {
-              anyOf: [{ type: 'integer', minimum: 1, maximum: 2147483647 }, { type: 'null' }],
+            name: nullableName,
+            earnPointsPer100Rupees: {
+              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 100000 }],
             },
+            redeemPaisePerPoint: { type: 'integer', minimum: 1, maximum: 100000 },
+            minimumRedeemPoints: {
+              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 2147483647 }],
+            },
+            maximumRedeemPoints: nullableMax,
+            customFields: customFieldsSchema,
           },
         },
       },
@@ -162,21 +200,202 @@ export async function registerFinanceRoutes(
         b.maximumRedeemPoints < (b.minimumRedeemPoints || 0)
       )
         return fail(reply, 400, 'INVALID_POLICY', 'Maximum points must meet the minimum.');
-      const result = await pool.query<LoyaltyPolicy>(
-        `INSERT INTO commerce_loyalty_policies
+      let custom: Record<string, string>;
+      try {
+        custom = (await splitCustomFields(pool, 'loyalty', b.customFields)).set;
+      } catch (error) {
+        return fail(reply, 400, 'UNKNOWN_COLUMN', (error as Error).message);
+      }
+      const id = randomUUID();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query<LoyaltyPolicy>(
+          `INSERT INTO commerce_loyalty_policies
           (id,earn_points_per_100_rupees,redeem_paise_per_point,minimum_redeem_points,
-           maximum_redeem_points,created_by)
-         VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
-        [
-          randomUUID(),
-          b.earnPointsPer100Rupees,
-          b.redeemPaisePerPoint,
-          b.minimumRedeemPoints || 0,
-          b.maximumRedeemPoints ?? null,
+           maximum_redeem_points,created_by,name,custom_fields)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+          [
+            id,
+            b.earnPointsPer100Rupees ?? 0,
+            b.redeemPaisePerPoint,
+            b.minimumRedeemPoints || 0,
+            b.maximumRedeemPoints ?? null,
+            session.user.id,
+            b.name?.trim() || null,
+            JSON.stringify(custom),
+          ],
+        );
+        await writeAudit(client, session.user.id, 'loyalty_policy.created', id, request.id, {
+          earnPointsPer100Rupees: b.earnPointsPer100Rupees ?? 0,
+          redeemPaisePerPoint: b.redeemPaisePerPoint,
+        });
+        await client.query('COMMIT');
+        return reply.code(201).send({ policy: exposePolicy(result.rows[0]) });
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  );
+
+  // Edits a loyalty rule in place (even the active one); old and new values are audit-logged.
+  app.patch<{
+    Params: { id: string };
+    Body: {
+      name?: string | null;
+      earnPointsPer100Rupees?: number;
+      redeemPaisePerPoint?: number;
+      minimumRedeemPoints?: number | null;
+      maximumRedeemPoints?: number | null;
+      customFields?: Record<string, string>;
+    };
+  }>(
+    '/api/admin/loyalty-policies/:id',
+    {
+      schema: {
+        tags: ['Admin loyalty'],
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            name: nullableName,
+            earnPointsPer100Rupees: { type: 'integer', minimum: 0, maximum: 100000 },
+            redeemPaisePerPoint: { type: 'integer', minimum: 1, maximum: 100000 },
+            minimumRedeemPoints: {
+              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 2147483647 }],
+            },
+            maximumRedeemPoints: nullableMax,
+            customFields: customFieldsSchema,
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const b = request.body;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query<LoyaltyPolicy>(
+          'SELECT * FROM commerce_loyalty_policies WHERE id=$1 FOR UPDATE',
+          [request.params.id],
+        );
+        if (!found.rowCount) {
+          await client.query('ROLLBACK');
+          return fail(reply, 404, 'POLICY_NOT_FOUND', 'Loyalty policy not found.');
+        }
+        const c = found.rows[0];
+        const next = {
+          earn: b.earnPointsPer100Rupees ?? c.earn_points_per_100_rupees,
+          value: b.redeemPaisePerPoint ?? c.redeem_paise_per_point,
+          minimum:
+            b.minimumRedeemPoints === undefined
+              ? c.minimum_redeem_points
+              : (b.minimumRedeemPoints ?? 0),
+          maximum:
+            b.maximumRedeemPoints === undefined ? c.maximum_redeem_points : b.maximumRedeemPoints,
+        };
+        if (next.maximum !== null && next.maximum < next.minimum) {
+          await client.query('ROLLBACK');
+          return fail(reply, 400, 'INVALID_POLICY', 'Maximum points must meet the minimum.');
+        }
+        const { set, clear } = await splitCustomFields(client, 'loyalty', b.customFields);
+        const result = await client.query<LoyaltyPolicy>(
+          `UPDATE commerce_loyalty_policies SET earn_points_per_100_rupees=$2,
+             redeem_paise_per_point=$3,minimum_redeem_points=$4,maximum_redeem_points=$5,name=$6,
+             custom_fields=(custom_fields - $7::text[]) || $8::jsonb
+           WHERE id=$1 RETURNING *`,
+          [
+            request.params.id,
+            next.earn,
+            next.value,
+            next.minimum,
+            next.maximum,
+            b.name === undefined ? (c.name ?? null) : b.name?.trim() || null,
+            clear,
+            JSON.stringify(set),
+          ],
+        );
+        await writeAudit(client, session.user.id, 'loyalty_policy.updated', c.id, request.id, {
+          active: c.active,
+          before: {
+            earn: c.earn_points_per_100_rupees,
+            value: c.redeem_paise_per_point,
+            minimum: c.minimum_redeem_points,
+            maximum: c.maximum_redeem_points,
+          },
+          after: next,
+          set,
+          clear,
+        });
+        await client.query('COMMIT');
+        return { policy: exposePolicy(result.rows[0]) };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        const known = error as Error & { httpStatus?: number };
+        if (known.httpStatus) return fail(reply, known.httpStatus, 'UNKNOWN_COLUMN', known.message);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  );
+
+  // An inactive loyalty rule can be deleted (customers' balances are ledger entries, not rules).
+  app.delete<{ Params: { id: string } }>(
+    '/api/admin/loyalty-policies/:id',
+    { schema: { tags: ['Admin loyalty'], params: idParams } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query<LoyaltyPolicy>(
+          'SELECT * FROM commerce_loyalty_policies WHERE id=$1 FOR UPDATE',
+          [request.params.id],
+        );
+        if (!found.rowCount) {
+          await client.query('ROLLBACK');
+          return fail(reply, 404, 'POLICY_NOT_FOUND', 'Loyalty policy not found.');
+        }
+        if (found.rows[0].active) {
+          await client.query('ROLLBACK');
+          return fail(
+            reply,
+            409,
+            'POLICY_IN_USE',
+            'This rule is live. Activate another rule first, then delete this one.',
+          );
+        }
+        await client.query('DELETE FROM commerce_loyalty_policies WHERE id=$1', [
+          request.params.id,
+        ]);
+        await writeAudit(
+          client,
           session.user.id,
-        ],
-      );
-      return reply.code(201).send({ policy: exposePolicy(result.rows[0]) });
+          'loyalty_policy.deleted',
+          request.params.id,
+          request.id,
+          {
+            earn: found.rows[0].earn_points_per_100_rupees,
+            value: found.rows[0].redeem_paise_per_point,
+          },
+        );
+        await client.query('COMMIT');
+        return { deleted: true };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
     },
   );
 
@@ -203,6 +422,14 @@ export async function registerFinanceRoutes(
           'UPDATE commerce_loyalty_policies SET active=true,activated_at=now() WHERE id=$1 RETURNING *',
           [request.params.id],
         );
+        await writeAudit(
+          client,
+          session.user.id,
+          'loyalty_policy.activated',
+          request.params.id,
+          request.id,
+          {},
+        );
         await client.query('COMMIT');
         return { policy: exposePolicy(result.rows[0]) };
       } catch (error) {
@@ -218,7 +445,7 @@ export async function registerFinanceRoutes(
     Body: {
       customerId: string;
       points: number;
-      reason: string;
+      reason?: string;
       idempotencyKey: string;
     };
   }>(
@@ -229,7 +456,7 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['customerId', 'points', 'reason', 'idempotencyKey'],
+          required: ['customerId', 'points', 'idempotencyKey'],
           properties: {
             customerId: { type: 'string', format: 'uuid' },
             points: {
@@ -238,7 +465,7 @@ export async function registerFinanceRoutes(
               maximum: 2147483647,
               not: { const: 0 },
             },
-            reason: { type: 'string', minLength: 3, maxLength: 500 },
+            reason: { type: 'string', maxLength: 500 },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -248,8 +475,10 @@ export async function registerFinanceRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
       const b = request.body;
+      const client = await pool.connect();
       try {
-        const result = await pool.query(
+        await client.query('BEGIN');
+        const result = await client.query(
           `INSERT INTO commerce_loyalty_entries
             (id,customer_id,points,kind,reason,source_key,created_by)
            VALUES($1,$2,$3,'adjustment',$4,$5,$6) RETURNING id,created_at`,
@@ -257,16 +486,27 @@ export async function registerFinanceRoutes(
             randomUUID(),
             b.customerId,
             b.points,
-            b.reason.trim(),
+            b.reason?.trim() || null,
             `adjustment:${b.idempotencyKey}`,
             session.user.id,
           ],
         );
+        await writeAudit(client, session.user.id, 'loyalty.adjusted', b.customerId, request.id, {
+          points: b.points,
+          reason: b.reason?.trim() || null,
+          entryId: result.rows[0].id,
+        });
+        await client.query('COMMIT');
         return reply.code(201).send({ entry: result.rows[0] });
       } catch (error) {
-        if ((error as { code?: string }).code === '23505')
+        await client.query('ROLLBACK');
+        const code = (error as { code?: string }).code;
+        if (code === '23505')
           return fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This adjustment was already submitted.');
+        if (code === '23503') return fail(reply, 404, 'CUSTOMER_NOT_FOUND', 'Customer not found.');
         throw error;
+      } finally {
+        client.release();
       }
     },
   );
@@ -275,7 +515,7 @@ export async function registerFinanceRoutes(
     Body: {
       customerId: string;
       amountPaise: number;
-      reason: string;
+      reason?: string;
       idempotencyKey: string;
     };
   }>(
@@ -286,7 +526,7 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['customerId', 'amountPaise', 'reason', 'idempotencyKey'],
+          required: ['customerId', 'amountPaise', 'idempotencyKey'],
           properties: {
             customerId: { type: 'string', format: 'uuid' },
             amountPaise: {
@@ -295,7 +535,7 @@ export async function registerFinanceRoutes(
               maximum: 2147483647,
               not: { const: 0 },
             },
-            reason: { type: 'string', minLength: 3, maxLength: 500 },
+            reason: { type: 'string', maxLength: 500 },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -313,8 +553,10 @@ export async function registerFinanceRoutes(
         if (balance.rows[0].balance + b.amountPaise < 0)
           return fail(reply, 409, 'INSUFFICIENT_CREDIT', 'The wallet cannot become negative.');
       }
+      const client = await pool.connect();
       try {
-        const result = await pool.query(
+        await client.query('BEGIN');
+        const result = await client.query(
           `INSERT INTO commerce_wallet_entries
             (id,customer_id,amount_paise,kind,reason,source_key,created_by)
            VALUES($1,$2,$3,'adjustment',$4,$5,$6) RETURNING id,created_at`,
@@ -322,16 +564,27 @@ export async function registerFinanceRoutes(
             randomUUID(),
             b.customerId,
             b.amountPaise,
-            b.reason.trim(),
+            b.reason?.trim() || null,
             `adjustment:${b.idempotencyKey}`,
             session.user.id,
           ],
         );
+        await writeAudit(client, session.user.id, 'wallet.adjusted', b.customerId, request.id, {
+          amountPaise: b.amountPaise,
+          reason: b.reason?.trim() || null,
+          entryId: result.rows[0].id,
+        });
+        await client.query('COMMIT');
         return reply.code(201).send({ entry: result.rows[0] });
       } catch (error) {
-        if ((error as { code?: string }).code === '23505')
+        await client.query('ROLLBACK');
+        const code = (error as { code?: string }).code;
+        if (code === '23505')
           return fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This adjustment was already submitted.');
+        if (code === '23503') return fail(reply, 404, 'CUSTOMER_NOT_FOUND', 'Customer not found.');
         throw error;
+      } finally {
+        client.release();
       }
     },
   );
@@ -340,18 +593,140 @@ export async function registerFinanceRoutes(
     if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
       return reply;
     const result = await pool.query(
-      `SELECT r.*,u.email FROM commerce_refunds r JOIN identity_users u ON u.id=r.customer_id
-       ORDER BY r.created_at DESC,r.id DESC LIMIT 200`,
+      `SELECT r.*,u.email,u.name AS customer_name,o.order_number
+         FROM commerce_refunds r JOIN identity_users u ON u.id=r.customer_id
+         JOIN commerce_orders o ON o.id=r.order_id
+       ORDER BY r.created_at DESC,r.id DESC LIMIT 500`,
     );
-    return { items: result.rows };
+    return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
   });
+
+  // The owner's own columns on a refund row. Amounts, methods and statuses never change here.
+  app.patch<{ Params: { id: string }; Body: { customFields: Record<string, string> } }>(
+    '/api/admin/refunds/:id',
+    {
+      schema: {
+        tags: ['Admin refunds'],
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['customFields'],
+          properties: { customFields: customFieldsSchema },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      let parts;
+      try {
+        parts = await splitCustomFields(pool, 'refunds', request.body.customFields);
+      } catch (error) {
+        return fail(reply, 400, 'UNKNOWN_COLUMN', (error as Error).message);
+      }
+      const result = await pool.query<{ custom_fields: Record<string, string> }>(
+        `UPDATE commerce_refunds SET custom_fields=(custom_fields - $2::text[]) || $3::jsonb
+         WHERE id=$1 RETURNING custom_fields`,
+        [request.params.id, parts.clear, JSON.stringify(parts.set)],
+      );
+      if (!result.rowCount) return fail(reply, 404, 'REFUND_NOT_FOUND', 'Refund not found.');
+      await writeAudit(
+        pool,
+        session.user.id,
+        'refund.notes_updated',
+        request.params.id,
+        request.id,
+        parts,
+      );
+      return { saved: true, customFields: result.rows[0].custom_fields };
+    },
+  );
+
+  // One row per collector with the points and store credit they hold now (view for admins).
+  app.get<{ Querystring: { q?: string } }>(
+    '/api/admin/finance-balances',
+    {
+      schema: {
+        tags: ['Admin finance'],
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { q: { type: 'string', maxLength: 200 } },
+        },
+      },
+    },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
+      const query = request.query.q?.trim() || '';
+      const result = await pool.query(
+        `SELECT u.id,u.name,u.email,
+           COALESCE((SELECT SUM(points) FROM commerce_loyalty_entries WHERE customer_id=u.id),0)::integer AS points,
+           COALESCE((SELECT SUM(amount_paise) FROM commerce_wallet_entries WHERE customer_id=u.id),0)::integer AS wallet_paise
+         FROM identity_users u
+         WHERE u.role='customer' AND u.disabled_at IS NULL
+           AND ($1='' OR u.name ILIKE '%' || $1 || '%' OR u.email ILIKE '%' || $1 || '%')
+         ORDER BY u.name,u.email LIMIT 300`,
+        [query],
+      );
+      return reply.header('Cache-Control', 'no-store').send({
+        items: result.rows.map((row) => ({
+          id: row.id,
+          name: row.name,
+          email: row.email,
+          points: row.points,
+          walletPaise: row.wallet_paise,
+        })),
+      });
+    },
+  );
+
+  // Every points and store-credit ledger entry, newest first. The ledger is append-only.
+  app.get(
+    '/api/admin/finance-ledger',
+    { schema: { tags: ['Admin finance'] } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
+      const result = await pool.query(
+        `SELECT * FROM (
+           SELECT l.id,'points' AS ledger,l.points AS amount,l.kind,l.reason,l.created_at,
+                  u.name,u.email,o.order_number,a.email AS by_email
+             FROM commerce_loyalty_entries l JOIN identity_users u ON u.id=l.customer_id
+             LEFT JOIN commerce_orders o ON o.id=l.order_id
+             LEFT JOIN identity_users a ON a.id=l.created_by
+           UNION ALL
+           SELECT w.id,'credit',w.amount_paise,w.kind,w.reason,w.created_at,
+                  u.name,u.email,o.order_number,a.email
+             FROM commerce_wallet_entries w JOIN identity_users u ON u.id=w.customer_id
+             LEFT JOIN commerce_orders o ON o.id=w.order_id
+             LEFT JOIN identity_users a ON a.id=w.created_by
+         ) entries ORDER BY created_at DESC,id DESC LIMIT 500`,
+      );
+      return reply.header('Cache-Control', 'no-store').send({
+        items: result.rows.map((row) => ({
+          id: row.id,
+          ledger: row.ledger,
+          amount: row.amount,
+          kind: row.kind,
+          reason: row.reason,
+          createdAt: row.created_at,
+          name: row.name,
+          email: row.email,
+          orderNumber: row.order_number,
+          byEmail: row.by_email,
+        })),
+      });
+    },
+  );
 
   app.post<{
     Body: {
       orderId: string;
       amountPaise: number;
       method: 'store_credit' | 'source';
-      reason: string;
+      reason?: string;
       idempotencyKey: string;
     };
   }>(
@@ -362,12 +737,12 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['orderId', 'amountPaise', 'method', 'reason', 'idempotencyKey'],
+          required: ['orderId', 'amountPaise', 'method', 'idempotencyKey'],
           properties: {
             orderId: { type: 'string', format: 'uuid' },
             amountPaise: { type: 'integer', minimum: 1, maximum: 2147483647 },
             method: { type: 'string', enum: ['store_credit', 'source'] },
-            reason: { type: 'string', minLength: 3, maxLength: 500 },
+            reason: { type: 'string', maxLength: 500 },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -380,6 +755,7 @@ export async function registerFinanceRoutes(
       ]);
       if (!session) return reply;
       const b = request.body;
+      const reason = b.reason?.trim() || null;
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -458,12 +834,19 @@ export async function registerFinanceRoutes(
             b.amountPaise,
             b.method,
             status,
-            b.reason.trim(),
+            reason,
             providerRefundId,
             b.idempotencyKey,
             session.user.id,
           ],
         );
+        await writeAudit(client, session.user.id, 'refund.created', refundId, request.id, {
+          orderId: b.orderId,
+          amountPaise: b.amountPaise,
+          method: b.method,
+          status,
+          reason,
+        });
         if (b.method === 'store_credit')
           await client.query(
             `INSERT INTO commerce_wallet_entries
@@ -474,7 +857,7 @@ export async function registerFinanceRoutes(
               order.rows[0].customer_id,
               b.orderId,
               b.amountPaise,
-              b.reason.trim(),
+              reason,
               `refund:${refundId}`,
               session.user.id,
             ],
@@ -490,7 +873,7 @@ export async function registerFinanceRoutes(
           await client.query(
             `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
              VALUES($1,$2,'refunded',$3,$4,$5)`,
-            [randomUUID(), b.orderId, b.reason.trim(), session.user.id, `refund:${refundId}`],
+            [randomUUID(), b.orderId, reason ?? '', session.user.id, `refund:${refundId}`],
           );
           await client.query(
             `INSERT INTO commerce_loyalty_entries
@@ -634,6 +1017,10 @@ export async function registerFinanceRoutes(
               completed_at=CASE WHEN $2 IN ('succeeded','failed') THEN now() END WHERE id=$1`,
             [row.id, next],
           );
+        await writeAudit(client, session.user.id, 'refund.refreshed', row.id, request.id, {
+          from: locked.rows[0].status,
+          to: next,
+        });
         if (next === 'succeeded') {
           const totals = await client.query<{ refunded: number; total_paise: number }>(
             `SELECT COALESCE(SUM(r.amount_paise) FILTER (WHERE r.status='succeeded'),0)::integer AS refunded,

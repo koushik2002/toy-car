@@ -1,0 +1,222 @@
+/* Barcode labels and the label designer. The label artwork itself stays black on white, because
+   it stands for the printed label; everything around it follows the admin theme. */
+.lbl-tools {
+  align-items: flex-start;
+}
+.admin-workspace .lbl-tools .lbl-date {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.admin-workspace .lbl-tools .lbl-date input {
+  width: 148px;
+  height: 40px;
+  box-sizing: border-box;
+  font-size: 13px;
+}
+.admin-workspace .lbl-tools select {
+  max-width: 220px;
+}
+.lbl-bar > p {
+  flex: 1 1 260px;
+  margin: 0;
+}
+.admin-workspace .lbl-sheet-table {
+  max-height: 56vh;
+}
+.admin-workspace .psheet .product-sheet th.lbl-check,
+.admin-workspace .psheet .product-sheet td.lbl-check {
+  width: 38px;
+  min-width: 38px;
+  text-align: center;
+}
+.admin-workspace .psheet .product-sheet tr.lbl-picked td {
+  background: var(--ws-selected-bg);
+}
+.admin-workspace .psheet .product-sheet tr.lbl-picked td input {
+  color: var(--ws-selected-text);
+}
+.admin-workspace .psheet .lbl-sheet-table td input.num {
+  width: 72px;
+}
+.admin-workspace .psheet .lbl-sheet-table td:has(> input.num) {
+  text-align: right;
+}
+.lbl-queue {
+  display: grid;
+  gap: 8px;
+  margin-block: 16px;
+}
+.lbl-queue-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.lbl-queue h2,
+.lbl-queue p {
+  margin: 0;
+}
+.admin-workspace .lbl-printer {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.admin-workspace .lbl-printer select {
+  width: auto;
+  min-width: 220px;
+  height: 36px;
+}
+.lbl-paper {
+  display: inline-block;
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+.lbl-paper img {
+  display: block;
+  width: min(100%, 340px);
+}
+.lbl-sample {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}
+.lbl-sample h2,
+.lbl-sample p {
+  margin: 0;
+}
+/* The preview sheet is paper: keep it white in both themes, with a visible edge. */
+.admin-workspace .label-sheet {
+  border: 1px solid var(--line);
+}
+
+/* Label designer */
+.lbl-designer {
+  gap: 12px;
+  margin: 4px 0;
+}
+.lbl-designer-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.lbl-designer h3,
+.lbl-designer p {
+  margin: 0;
+}
+.lbl-designer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.admin-workspace .lbl-designer-tools .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.lbl-stage-wrap {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+.admin-workspace .label-design-stage {
+  border-color: var(--ws-selected-border);
+  box-shadow: var(--ws-shadow);
+}
+.admin-workspace .label-design-stage button.selected,
+.admin-workspace .label-design-stage button:hover {
+  border-color: var(--red);
+}
+.lbl-stage-wrap .form-error {
+  margin: 0;
+}
+.lbl-elements {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.admin-workspace .lbl-elements .product-sheet {
+  max-height: 360px;
+}
+.admin-workspace .psheet .lbl-elements td input:not([type='checkbox']),
+.admin-workspace .psheet .lbl-elements td select {
+  min-width: 0;
+}
+.admin-workspace .psheet .lbl-elements td input.num {
+  width: 66px;
+}
+.admin-workspace .psheet .lbl-elements td > b {
+  display: block;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.admin-workspace .psheet .lbl-elements td:has(b) {
+  padding: 2px;
+}
+.admin-workspace .psheet .lbl-elements tr.lbl-picked td {
+  background: var(--ws-selected-bg);
+}
+.admin-workspace .psheet .lbl-elements tr.lbl-picked td input,
+.admin-workspace .psheet .lbl-elements tr.lbl-picked td select,
+.admin-workspace .psheet .lbl-elements tr.lbl-picked td b {
+  color: var(--ws-selected-text);
+}
+.admin-workspace .psheet .lbl-elements td.lbl-check,
+.admin-workspace .psheet .lbl-elements th.lbl-check {
+  text-align: center;
+}
+@media (max-width: 720px) {
+  .admin-workspace .lbl-tools .lbl-date {
+    flex: 1 1 140px;
+  }
+  .admin-workspace .lbl-tools .lbl-date input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+  .admin-workspace .lbl-tools select {
+    flex: 1 1 140px;
+    max-width: none;
+  }
+  .admin-workspace .lbl-printer {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .admin-workspace .lbl-printer select {
+    flex: 1;
+    min-width: 0;
+  }
+}
+@media (min-width: 761px) {
+  .lbl-tools {
+    margin-top: 56px;
+  }
+}
+.admin-workspace .lbl-tools .search-input {
+  flex: 1 1 200px;
+  max-width: 250px;
+}
+.admin-workspace .lbl-tools select {
+  min-width: 0;
+  width: 150px;
+}
+.admin-workspace .lbl-tools .lbl-date input {
+  width: 136px;
+}

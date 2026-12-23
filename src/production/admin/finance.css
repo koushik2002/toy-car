@@ -1,0 +1,133 @@
+/* Offers and finance sheets: built on the shared psheet / csheet look in products.css. */
+.admin-workspace .fsheet .psheet-bar {
+  align-items: center;
+}
+.fsheet-filters {
+  display: flex;
+  flex: 1 1 280px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.admin-workspace .fsheet-filters .search-input {
+  flex: 1 1 220px;
+  max-width: 340px;
+}
+.admin-workspace .fsheet-filters select {
+  width: auto;
+  height: 36px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.admin-workspace .fsheet .psheet-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.admin-workspace .psheet .csheet td.fsheet-na {
+  color: var(--muted);
+  background: var(--surface);
+}
+.admin-workspace .psheet .csheet td.num,
+.admin-workspace .psheet .csheet th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.admin-workspace .psheet .csheet td:has(> select) {
+  padding: 2px;
+}
+.admin-workspace .psheet .csheet select {
+  width: 100%;
+  min-width: 110px;
+  color: var(--text);
+}
+.admin-workspace .psheet .csheet td.psheet-rowact {
+  white-space: nowrap;
+}
+.admin-workspace .psheet .csheet td.psheet-rowact .btn + .icon-btn,
+.admin-workspace .psheet .csheet td.psheet-rowact .icon-btn + .btn {
+  margin-left: 4px;
+}
+.admin-workspace .psheet .csheet td.psheet-rowact .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.fsheet-pair {
+  display: grid;
+  gap: 16px;
+}
+.fsheet-section-head {
+  margin: 22px 0 8px;
+}
+.fsheet-section-head h2 {
+  margin: 0;
+}
+.fsheet-section-head p {
+  margin: 4px 0 0;
+}
+.admin-workspace .fsheet-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+.admin-workspace .fsheet-tabs button {
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+.admin-workspace .fsheet-tabs button[aria-selected='true'] {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--surface);
+}
+.fsheet-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.fsheet-stats b {
+  color: var(--text);
+}
+@media (max-width: 720px) {
+  .admin-workspace .fsheet-filters .search-input {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .admin-workspace .fsheet .psheet-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+/* Cells keep a readable width so a code, a date or a rule name is never cut off. */
+.admin-workspace .psheet .csheet td input:not([type='checkbox']),
+.admin-workspace .psheet .csheet td select {
+  min-width: 96px;
+}
+.admin-workspace .psheet .csheet td input[type='date'] {
+  min-width: 150px;
+}
+.admin-workspace .psheet .csheet td:first-child input {
+  min-width: 150px;
+}
+.admin-workspace .psheet .csheet td select {
+  min-width: 150px;
+}
+.admin-workspace .psheet .csheet th,
+.admin-workspace .psheet .csheet td {
+  vertical-align: middle;
+}
+.admin-workspace .psheet .csheet td:not(:has(> input, > select)) {
+  white-space: nowrap;
+}

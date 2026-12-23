@@ -1,0 +1,51 @@
+.admin-workspace .team-sheets {
+  display: grid;
+  gap: 18px;
+}
+.admin-workspace .team-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 14px 0;
+  font-size: 15px;
+}
+.admin-workspace .team-lede {
+  margin: 4px 0 0;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.admin-workspace .psheet .csheet tr.team-off td {
+  color: var(--muted);
+}
+.admin-workspace .psheet .csheet tr.team-off td input {
+  color: var(--muted);
+}
+.admin-workspace .psheet .csheet td.team-act {
+  width: auto;
+  min-width: 0;
+  text-align: right;
+  white-space: nowrap;
+}
+.admin-workspace .psheet .csheet td.team-act .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.admin-workspace .psheet .csheet td .team-role {
+  font-weight: 600;
+}
+.admin-workspace .team-add-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  align-items: center;
+}
+.admin-workspace .team-add-inline input {
+  flex: 1 1 160px;
+  min-width: 0;
+  height: 34px;
+}

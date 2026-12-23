@@ -30,7 +30,7 @@ export function renderEventReport(report: EventReport) {
   const doc = new PDFDocument({
     size: 'A4',
     margin: 48,
-    info: { Title: `Tiny Kars - ${event.name}` },
+    info: { Title: `Tiny Kars - ${event.name ?? 'Event'}` },
   });
   const section = (title: string) => {
     if (doc.y + 75 > doc.page.height - doc.page.margins.bottom) doc.addPage();
@@ -38,8 +38,11 @@ export function renderEventReport(report: EventReport) {
     doc.moveDown(0.25).font('Helvetica').fontSize(10);
   };
   doc.font('Helvetica-Bold').fontSize(20).text('Tiny Kars event report');
-  doc.fontSize(16).text(event.name);
-  doc.font('Helvetica').fontSize(10).text(event.event_date);
+  doc.fontSize(16).text(event.name ?? '—');
+  doc
+    .font('Helvetica')
+    .fontSize(10)
+    .text(event.event_date ?? '—');
   doc.text(
     event.closed_at
       ? `Closed ${dateTime.format(event.closed_at)} IST`
@@ -63,7 +66,7 @@ export function renderEventReport(report: EventReport) {
   );
   for (const row of cashAdjustments) {
     doc.text(
-      `${row.delta_paise > 0 ? 'Cash added' : 'Cash removed'}: ${money(Math.abs(row.delta_paise))} - ${row.reason}`,
+      `${row.delta_paise > 0 ? 'Cash added' : 'Cash removed'}: ${money(Math.abs(row.delta_paise))} - ${row.reason ?? '—'}`,
     );
   }
   doc.text(`Expected net UPI: ${money(upiSales - upiExpenses)}`);
@@ -108,7 +111,7 @@ export function renderEventReport(report: EventReport) {
       );
     doc
       .font('Helvetica')
-      .text(`${sale.customer_name}   |   ${dateTime.format(sale.created_at)} IST`);
+      .text(`${sale.customer_name || '—'}   |   ${dateTime.format(sale.created_at)} IST`);
     for (const item of sale.items) {
       doc.text(
         `${item.name} (${item.sku}) - ${item.quantity} x ${money(item.unit_price_paise)} = ${money(item.line_total_paise)}`,
@@ -124,7 +127,7 @@ export function renderEventReport(report: EventReport) {
   if (!expenses.length) doc.text('No expenses recorded.');
   for (const expense of expenses) {
     doc.text(
-      `${expense.description}   |   ${expense.method.toUpperCase()}   |   ${money(expense.amount_paise)}`,
+      `${expense.description ?? '—'}   |   ${expense.method.toUpperCase()}   |   ${money(expense.amount_paise)}`,
     );
     doc.text(`${dateTime.format(expense.created_at)} IST`);
   }

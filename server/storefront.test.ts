@@ -1499,6 +1499,640 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     expect(lookup.json().items[0]).not.toHaveProperty('purchasePricePaise');
   });
 
+  it('keeps owner-defined purchase columns and edits one line at a time', async () => {
+    const admin = await account('admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ price: 40000, available: 0 });
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const { sku } = (
+      await pool.query('SELECT sku FROM catalogue_products WHERE id=$1', [productId])
+    ).rows[0];
+    const columns = (payload: object, headers: Record<string, string> = admin.headers) =>
+      app.inject({ method: 'PUT', url: '/api/admin/purchase-columns', headers, payload });
+    const defined = [
+      { id: 'custom-batch', label: 'Batch', type: 'text', visible: true },
+      { id: 'custom-shelf', label: 'Shelf', type: 'number', visible: false },
+    ];
+    expect((await columns({ columns: defined }, seller.headers)).statusCode).toBe(403);
+    expect(
+      (await columns({ columns: [defined[0], { ...defined[1], label: 'batch' }] })).statusCode,
+    ).toBe(400);
+    expect((await columns({ columns: defined })).statusCode).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: '/api/admin/purchase-columns',
+          headers: admin.headers,
+        })
+      ).json().columns,
+    ).toEqual(defined);
+
+    const receive = (customFields: Record<string, string>, invoiceReference = randomUUID()) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/admin/supplier-receipts',
+        headers: admin.headers,
+        payload: {
+          supplier: 'Column Vendor',
+          invoiceReference,
+          recordOnly: true,
+          items: [{ sku: sku.toUpperCase(), quantity: 1, customFields }],
+        },
+      });
+    expect((await receive({ 'custom-unknown': 'x' })).statusCode).toBe(400);
+    expect((await receive({ 'custom-batch': 'x'.repeat(501) })).statusCode).toBe(400);
+    const created = await receive({ 'custom-batch': ' B-7 ', 'custom-shelf': '' });
+    expect(created.statusCode).toBe(201);
+    const receiptId = created.json().receiptId;
+    const history = await app.inject({
+      method: 'GET',
+      url: '/api/admin/supplier-receipts',
+      headers: admin.headers,
+    });
+    const line = history.json().items.find((item: { id: string }) => item.id === receiptId)
+      .items[0];
+    expect(line.custom_fields).toEqual({ 'custom-batch': 'B-7' });
+
+    const edit = (payload: object, headers: Record<string, string> = admin.headers) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/api/admin/supplier-receipts/items/${line.id}`,
+        headers,
+        payload,
+      });
+    expect((await edit({ customFields: { 'custom-shelf': '4' } }, seller.headers)).statusCode).toBe(
+      403,
+    );
+    const badCsrf = { ...admin.headers, 'x-csrf-token': 'not-the-token' };
+    expect((await edit({ customFields: { 'custom-shelf': '4' } }, badCsrf)).statusCode).toBe(403);
+    expect((await edit({ customFields: { 'custom-nope': '4' } })).statusCode).toBe(400);
+    const edited = await edit({ customFields: { 'custom-shelf': '4' } });
+    expect(edited.statusCode).toBe(200);
+    expect(edited.json().customFields).toEqual({ 'custom-batch': 'B-7', 'custom-shelf': '4' });
+    expect((await edit({ customFields: { 'custom-batch': '' } })).json().customFields).toEqual({
+      'custom-shelf': '4',
+    });
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/admin/supplier-receipts/items/${randomUUID()}`,
+          headers: admin.headers,
+          payload: { customFields: {} },
+        })
+      ).statusCode,
+    ).toBe(404);
+
+    // Deleting a column removes its stored values.
+    expect((await columns({ columns: [defined[0]] })).statusCode).toBe(200);
+    const stored = await pool.query(
+      'SELECT custom_fields FROM catalogue_supplier_receipt_items WHERE id=$1',
+      [line.id],
+    );
+    expect(stored.rows[0].custom_fields).toEqual({});
+  });
+
+  it('edits saved purchases in place with stale-edit protection', async () => {
+    const owner = await account('super_admin');
+    const admin = await account('admin');
+    const seller = await account('seller');
+    const productId = await publishedProduct({ price: 40000, available: 0 });
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const { sku } = (
+      await pool.query('SELECT sku FROM catalogue_products WHERE id=$1', [productId])
+    ).rows[0];
+    const vendor = 'Edit Vendor ' + randomUUID();
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/admin/supplier-receipts',
+      headers: owner.headers,
+      payload: {
+        supplier: vendor,
+        invoiceReference: 'E-1',
+        purchaseDate: '2026-12-01',
+        items: [{ sku: sku.toUpperCase(), quantity: 2, purchasePricePaise: 1000 }],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const receiptId = created.json().receiptId;
+    const { id: lineId } = (
+      await pool.query('SELECT id FROM catalogue_supplier_receipt_items WHERE receipt_id=$1', [
+        receiptId,
+      ])
+    ).rows[0];
+    const units = await pool.query(
+      'SELECT id FROM inventory_units WHERE receipt_item_id=$1 ORDER BY id',
+      [lineId],
+    );
+    await pool.query("UPDATE inventory_units SET state='sold' WHERE id=$1", [units.rows[0].id]);
+    const bulk = (payload: object, headers: Record<string, string> = owner.headers) =>
+      app.inject({ method: 'PATCH', url: '/api/admin/supplier-receipts', headers, payload });
+    const edit = {
+      purchases: [
+        {
+          id: receiptId,
+          supplier: 'Renamed Vendor ' + vendor,
+          invoiceReference: '',
+          purchaseDate: '2026-11-30',
+          name: 'Corrected purchase',
+          previous: { supplier: vendor, invoiceReference: 'E-1' },
+        },
+      ],
+      lines: [
+        {
+          id: lineId,
+          purchasePricePaise: 1500,
+          stickerPricePaise: null,
+          previous: { purchasePricePaise: 1000 },
+        },
+      ],
+    };
+    // Only a super admin may bulk-edit the history; other roles are refused.
+    expect((await bulk(edit, admin.headers)).statusCode).toBe(403);
+    expect((await bulk(edit, seller.headers)).statusCode).toBe(403);
+    const saved = await bulk(edit);
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().lines[0]).toMatchObject({
+      purchase_price_paise: 1500,
+      sticker_price_paise: null,
+      unitsUpdated: 1,
+    });
+    expect(saved.json().purchases[0]).toMatchObject({
+      name: 'Corrected purchase',
+      purchase_date: '2026-11-30',
+      invoice_reference: null,
+    });
+    // Unsold pieces follow the corrected cost; the sold piece keeps the cost on its bill.
+    const costs = await pool.query(
+      'SELECT id,purchase_price_paise FROM inventory_units WHERE receipt_item_id=$1',
+      [lineId],
+    );
+    expect(Object.fromEntries(costs.rows.map((row) => [row.id, row.purchase_price_paise]))).toEqual(
+      { [units.rows[0].id]: 1000, [units.rows[1].id]: 1500 },
+    );
+    // A stale previous value refuses the whole save, including the purchase name change.
+    const stale = await bulk({
+      purchases: [{ id: receiptId, name: 'Should not stick' }],
+      lines: [{ id: lineId, purchasePricePaise: 1700, previous: { purchasePricePaise: 1000 } }],
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(
+      (await pool.query('SELECT name FROM catalogue_supplier_receipts WHERE id=$1', [receiptId]))
+        .rows[0].name,
+    ).toBe('Corrected purchase');
+    // Managers can still edit one purchase or one line at a time.
+    const one = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/supplier-receipts/items/${lineId}`,
+      headers: admin.headers,
+      payload: { sellingPricePaise: 45000, previous: { sellingPricePaise: 40000 } },
+    });
+    expect(one.statusCode).toBe(200);
+    expect(one.json()).toMatchObject({ selling_price_paise: 45000, unitsUpdated: 0 });
+    const header = (payload: object, headers: Record<string, string> = admin.headers) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/api/admin/supplier-receipts/${receiptId}`,
+        headers,
+        payload,
+      });
+    expect((await header({ supplier: 'x' }, seller.headers)).statusCode).toBe(403);
+    expect((await header({ purchaseDate: 'not a date' })).statusCode).toBe(400);
+    expect((await header({ purchaseDate: '' })).json().purchase_date).toMatch(/^\d{4}-/);
+    // Two purchases cannot share a vendor and invoice number.
+    const other = await app.inject({
+      method: 'POST',
+      url: '/api/admin/supplier-receipts',
+      headers: owner.headers,
+      payload: {
+        supplier: 'Clash Vendor',
+        invoiceReference: 'C-1',
+        recordOnly: true,
+        items: [{ sku: sku.toUpperCase() }],
+      },
+    });
+    expect(other.statusCode).toBe(201);
+    expect((await header({ supplier: 'Clash Vendor', invoiceReference: 'C-1' })).statusCode).toBe(
+      409,
+    );
+  });
+
+  it('saves purchases with only what is known and names them', async () => {
+    const admin = await account('admin');
+    const seller = await account('seller');
+    const post = (payload: object) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/admin/supplier-receipts',
+        headers: admin.headers,
+        payload,
+      });
+    const modelName = `Mystery car ${randomUUID()}`;
+    // No supplier, invoice, cost, brand, series or prices: the line is still received.
+    const bare = await post({ items: [{ name: modelName, quantity: 1 }] });
+    expect(bare.statusCode).toBe(201);
+    expect(bare.json()).toMatchObject({ alreadyReceived: false, units: 1 });
+    const draft = (
+      await pool.query(
+        `SELECT brand,series,price_paise,mrp_paise,published_at,requires_review,available
+         FROM catalogue_products WHERE name=$1`,
+        [modelName],
+      )
+    ).rows[0];
+    expect(draft).toMatchObject({
+      brand: 'Unknown',
+      series: 'Unknown',
+      price_paise: 0,
+      mrp_paise: 0,
+      published_at: null,
+      requires_review: true,
+      available: 1,
+    });
+    // Without an invoice number, two saves are two purchases rather than a duplicate.
+    expect((await post({ items: [{ name: modelName + ' B', quantity: 1 }] })).json()).toMatchObject(
+      { alreadyReceived: false },
+    );
+    // Receiving stock needs a quantity; recording history does not.
+    expect((await post({ items: [{ name: 'No quantity' }] })).statusCode).toBe(400);
+    const untracked = await publishedProduct({ price: 30000, available: 0 });
+    const { sku } = (
+      await pool.query('SELECT sku FROM catalogue_products WHERE id=$1', [untracked])
+    ).rows[0];
+    const recorded = await post({
+      recordOnly: true,
+      name: '  December restock  ',
+      supplier: '',
+      invoiceReference: '',
+      items: [{ sku: sku.toUpperCase() }],
+    });
+    expect(recorded.statusCode).toBe(201);
+    // Sticker below selling is the one price rule the catalogue enforces.
+    expect(
+      (await post({ items: [{ name: 'Cheap', quantity: 1, pricePaise: 5000, mrpPaise: 4000 }] }))
+        .statusCode,
+    ).toBe(400);
+    const stickered = await post({
+      items: [{ name: modelName + ' S', quantity: 1, pricePaise: 5000, mrpPaise: 6000 }],
+    });
+    expect(stickered.statusCode).toBe(201);
+    expect(
+      (
+        await pool.query('SELECT mrp_paise,requires_review FROM catalogue_products WHERE name=$1', [
+          modelName + ' S',
+        ])
+      ).rows[0],
+    ).toEqual({ mrp_paise: 6000, requires_review: true });
+
+    const history = async () =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: '/api/admin/supplier-receipts',
+          headers: admin.headers,
+        })
+      )
+        .json()
+        .items.find((item: { id: string }) => item.id === recorded.json().receiptId);
+    expect(await history()).toMatchObject({
+      name: 'December restock',
+      supplier: null,
+      invoice_reference: null,
+      items: [{ quantity: null }],
+    });
+    const rename = (name: string, headers: Record<string, string> = admin.headers) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/api/admin/supplier-receipts/${recorded.json().receiptId}`,
+        headers,
+        payload: { name },
+      });
+    expect((await rename('Seller rename', seller.headers)).statusCode).toBe(403);
+    expect((await rename('Year-end stock')).json()).toMatchObject({ name: 'Year-end stock' });
+    expect((await history()).name).toBe('Year-end stock');
+    expect((await rename('   ')).json().name).toBeNull();
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/admin/supplier-receipts/${randomUUID()}`,
+          headers: admin.headers,
+          payload: { name: 'x' },
+        })
+      ).statusCode,
+    ).toBe(404);
+  });
+
+  it('lets a model be saved with almost nothing filled in, and keeps it off the shop until it is ready', async () => {
+    const owner = await account('super_admin');
+    const call = (method: 'POST' | 'PATCH', url: string, payload: Record<string, unknown> = {}) =>
+      app.inject({ method, url, headers: owner.headers, payload });
+    // Nothing is required: a blank name, brand, series and prices are all fine.
+    const created = await call('POST', '/api/admin/products');
+    expect(created.statusCode, created.body).toBe(201);
+    const product = created.json().product;
+    expect(product).toMatchObject({
+      name: 'Untitled model',
+      brand: 'Unknown',
+      series: 'General',
+      pricePaise: 0,
+      mrpPaise: 0,
+    });
+    const id = product.id as string;
+    // It cannot go live unnamed, unpriced or without photos.
+    const publish = async () => (await call('POST', `/api/admin/products/${id}/publish`)).json();
+    expect((await publish()).error.code).toBe('REVIEW_REQUIRED');
+    // A name and a selling price are enough; a sticker price of 0 means "not set".
+    expect(
+      (await call('PATCH', `/api/admin/products/${id}`, { name: 'Named car' })).statusCode,
+    ).toBe(200);
+    expect((await publish()).error.code).toBe('PRICE_REQUIRED');
+    expect(
+      (await call('PATCH', `/api/admin/products/${id}`, { pricePaise: 25000 })).statusCode,
+    ).toBe(200);
+    expect((await publish()).error.code).toBe('IMAGES_INCOMPLETE');
+    // A sticker price that is set must still cover the selling price.
+    const low = await call('PATCH', `/api/admin/products/${id}`, { mrpPaise: 100 });
+    expect(low.statusCode).toBe(400);
+    expect(low.json().error.code).toBe('INVALID_PRICE');
+    expect((await call('PATCH', `/api/admin/products/${id}`, { mrpPaise: 30000 })).statusCode).toBe(
+      200,
+    );
+    // A blank brand falls back to "Unknown" instead of failing.
+    const blank = await call('PATCH', `/api/admin/products/${id}`, { brand: '', series: '' });
+    expect(blank.statusCode, blank.body).toBe(200);
+    expect(blank.json().product.brand).toBe('Unknown');
+    // A CSV row with only a name previews cleanly.
+    const csv = await call('POST', '/api/admin/imports', {
+      csv: 'name,brand,series,price,mrp\nCSV only name,,,,\n',
+    });
+    expect(csv.statusCode, csv.body).toBe(201);
+    expect(csv.json().preview[0]).toMatchObject({
+      brand: 'Unknown',
+      series: 'General',
+      pricePaise: 0,
+    });
+    expect(csv.json().preview[0].errors).toEqual([]);
+  });
+
+  it('lets the super admin add, fill and delete their own inventory columns', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const productId = await publishedProduct({ available: 1 });
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const unitId = randomUUID();
+    await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+      unitId,
+      productId,
+      `COL-${unitId.slice(0, 12)}`,
+    ]);
+    const call = (
+      method: 'GET' | 'PUT' | 'PATCH',
+      url: string,
+      payload?: Record<string, unknown>,
+      headers = owner.headers,
+    ) => app.inject({ method, url, headers, payload });
+    const shelf = { id: 'custom-shelf-1', label: 'Shelf', type: 'text', visible: true };
+    const builtin = ['stockType', 'stockSource', 'cost'].map((id) => ({
+      id,
+      label: id,
+      type: 'text',
+      visible: true,
+    }));
+    // Only the super admin may change the layout; admins can read it.
+    expect(
+      (await call('PUT', '/api/admin/inventory-columns', { columns: [shelf] }, manager.headers))
+        .statusCode,
+    ).toBe(403);
+    expect(
+      (await call('GET', '/api/admin/inventory-columns', undefined, manager.headers)).statusCode,
+    ).toBe(200);
+    const saved = await call('PUT', '/api/admin/inventory-columns', {
+      columns: [...builtin, shelf],
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    // A duplicate name or an unknown built-in id is refused.
+    expect(
+      (
+        await call('PUT', '/api/admin/inventory-columns', {
+          columns: [...builtin, shelf, { ...shelf, id: 'custom-two', label: 'shelf' }],
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (await call('PUT', '/api/admin/inventory-columns', { columns: [{ ...shelf, id: 'bogus' }] }))
+        .statusCode,
+    ).toBe(400);
+    // Values: set, read back with the pieces list, clear with a blank, reject unknown columns.
+    const patch = (customFields: Record<string, string>, headers = owner.headers) =>
+      call('PATCH', `/api/admin/units/${unitId}/custom-fields`, { customFields }, headers);
+    expect((await patch({ 'custom-shelf-1': 'A3' })).statusCode).toBe(200);
+    expect((await patch({ 'custom-shelf-1': 'A3' }, manager.headers)).statusCode).toBe(403);
+    expect((await patch({ 'custom-nope': 'x' })).statusCode).toBe(400);
+    const listed = await call(
+      'GET',
+      `/api/admin/units?q=${encodeURIComponent(`COL-${unitId.slice(0, 12)}`)}`,
+    );
+    expect(listed.json().units[0].customFields).toEqual({ 'custom-shelf-1': 'A3' });
+    expect((await patch({ 'custom-shelf-1': '  ' })).statusCode).toBe(200);
+    expect((await patch({ 'custom-shelf-1': 'B1' })).statusCode).toBe(200);
+    // Deleting the column deletes its values everywhere.
+    expect(
+      (await call('PUT', '/api/admin/inventory-columns', { columns: builtin })).statusCode,
+    ).toBe(200);
+    const after = await pool.query('SELECT custom_fields FROM inventory_units WHERE id=$1', [
+      unitId,
+    ]);
+    expect(after.rows[0].custom_fields).toEqual({});
+  });
+
+  it('deletes a never-published empty draft but keeps models that have stock, pieces or are live', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const remove = (id: string, headers = owner.headers) =>
+      app.inject({ method: 'DELETE', url: `/api/admin/products/${id}`, headers });
+    const draft = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/admin/products',
+        headers: owner.headers,
+        payload: {},
+      })
+    ).json().product.id as string;
+    expect((await remove(draft, manager.headers)).statusCode).toBe(403);
+    expect((await remove(draft)).statusCode).toBe(200);
+    expect((await remove(draft)).statusCode).toBe(404);
+    const live = await publishedProduct({ available: 0 });
+    const published = await remove(live);
+    expect(published.statusCode).toBe(409);
+    expect(published.json().error.code).toBe('PRODUCT_PUBLISHED');
+    const withPiece = (
+      await app.inject({
+        method: 'POST',
+        url: '/api/admin/products',
+        headers: owner.headers,
+        payload: { name: 'Has piece' },
+      })
+    ).json().product.id as string;
+    await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+      randomUUID(),
+      withPiece,
+      `DEL-${withPiece.slice(0, 12)}`,
+    ]);
+    const kept = await remove(withPiece);
+    expect(kept.statusCode).toBe(409);
+    expect(kept.json().error.code).toBe('PRODUCT_HAS_HISTORY');
+  });
+
+  it('lets the super admin edit collectors and add their own customer columns', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const shopper = await account('customer');
+    const call = (
+      method: 'GET' | 'PUT' | 'PATCH',
+      url: string,
+      payload?: Record<string, unknown>,
+      headers = owner.headers,
+    ) => app.inject({ method, url, headers, payload });
+    const builtin = ['email', 'phone', 'city', 'joined', 'orders', 'lifetime'].map((id) => ({
+      id,
+      label: id,
+      type: 'text',
+      visible: true,
+    }));
+    const insta = { id: 'custom-insta', label: 'Instagram', type: 'text', visible: true };
+    expect(
+      (await call('PUT', '/api/admin/customer-columns', { columns: [insta] }, manager.headers))
+        .statusCode,
+    ).toBe(403);
+    expect(
+      (await call('GET', '/api/admin/customer-columns', undefined, manager.headers)).statusCode,
+    ).toBe(200);
+    expect(
+      (await call('PUT', '/api/admin/customer-columns', { columns: [...builtin, insta] }))
+        .statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await call('PUT', '/api/admin/customer-columns', {
+          columns: [...builtin, insta, { ...insta, id: 'custom-two', label: 'INSTAGRAM' }],
+        })
+      ).statusCode,
+    ).toBe(400);
+    const patch = (payload: Record<string, unknown>, headers = owner.headers) =>
+      call('PATCH', `/api/admin/customers/${shopper.id}`, payload, headers);
+    // Only the super admin may change a collector.
+    expect((await patch({ name: 'Nope' }, manager.headers)).statusCode).toBe(403);
+    expect((await patch({ name: 'Renamed Collector', phone: '+919876543210' })).statusCode).toBe(
+      200,
+    );
+    expect((await patch({ phone: '12ab' })).statusCode).toBe(400);
+    expect((await patch({ name: '   ' })).statusCode).toBe(400);
+    expect((await patch({ customFields: { 'custom-unknown': 'x' } })).statusCode).toBe(400);
+    expect((await patch({ customFields: { 'custom-insta': '@them' } })).statusCode).toBe(200);
+    const listed = await call('GET', '/api/admin/customers?q=Renamed');
+    const found = listed.json().items.find((c: { id: string }) => c.id === shopper.id);
+    expect(found).toMatchObject({
+      name: 'Renamed Collector',
+      phone: '+919876543210',
+      customFields: { 'custom-insta': '@them' },
+    });
+    // A blank clears the value; deleting the column removes every collector's value.
+    expect((await patch({ phone: '' })).statusCode).toBe(200);
+    expect((await patch({ customFields: { 'custom-insta': '@again' } })).statusCode).toBe(200);
+    expect(
+      (await call('PUT', '/api/admin/customer-columns', { columns: builtin })).statusCode,
+    ).toBe(200);
+    const left = await pool.query('SELECT phone,custom_fields FROM identity_users WHERE id=$1', [
+      shopper.id,
+    ]);
+    expect(left.rows[0]).toEqual({ phone: '', custom_fields: {} });
+    // Staff and seller accounts are not collectors.
+    const seller = await account('seller');
+    expect(
+      (await call('PATCH', `/api/admin/customers/${seller.id}`, { name: 'x' })).statusCode,
+    ).toBe(404);
+  });
+
+  it('edits only the fields sent for one piece, including an unknown cost, and protects sold pieces', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const productId = await publishedProduct({ available: 2 });
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const unitId = randomUUID(),
+      soldId = randomUUID();
+    await pool.query(
+      "INSERT INTO inventory_units(id,product_id,serial_code,state,purchase_price_paise) VALUES($1,$2,$3,'available',NULL),($4,$2,$5,'sold',2500)",
+      [unitId, productId, `EDIT-${unitId.slice(0, 12)}`, soldId, `SOLD-${soldId.slice(0, 12)}`],
+    );
+    const patch = (id: string, payload: Record<string, unknown>, headers = owner.headers) =>
+      app.inject({ method: 'PATCH', url: `/api/admin/units/${id}/details`, headers, payload });
+    const row = async (id: string) =>
+      (
+        await pool.query(
+          'SELECT stock_type,stock_source,purchase_price_paise,rack FROM inventory_units WHERE id=$1',
+          [id],
+        )
+      ).rows[0];
+    // An unknown cost (null) is a valid "previous" value, and untouched fields stay as they were.
+    const first = await patch(unitId, {
+      purchasePricePaise: 12345,
+      previousPurchasePricePaise: null,
+      stockType: 'Custom',
+      previousStockType: 'Regular',
+    });
+    expect(first.statusCode, first.body).toBe(200);
+    expect(await row(unitId)).toMatchObject({
+      stock_type: 'Custom',
+      stock_source: 'Unknown',
+      purchase_price_paise: 12345,
+      rack: '',
+    });
+    // A stale previous value is refused, and nothing changes.
+    expect(
+      (await patch(unitId, { purchasePricePaise: 1, previousPurchasePricePaise: null })).statusCode,
+    ).toBe(409);
+    expect((await row(unitId)).purchase_price_paise).toBe(12345);
+    // Blank cost back to unknown; a field needs its previous value; negative cost is invalid.
+    expect(
+      (await patch(unitId, { purchasePricePaise: null, previousPurchasePricePaise: 12345 }))
+        .statusCode,
+    ).toBe(200);
+    expect((await row(unitId)).purchase_price_paise).toBeNull();
+    expect((await patch(unitId, { purchasePricePaise: 5 })).statusCode).toBe(400);
+    expect(
+      (await patch(unitId, { purchasePricePaise: -5, previousPurchasePricePaise: null }))
+        .statusCode,
+    ).toBe(400);
+    expect((await patch(unitId, {})).statusCode).toBe(400);
+    // The old full-body form still works.
+    expect(
+      (
+        await patch(unitId, {
+          rack: 'R1',
+          previousRack: '',
+          notes: '',
+          previousNotes: '',
+          conditionNote: '',
+          previousCondition: '',
+          stockSource: 'Vendor',
+          previousSource: 'Unknown',
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect((await row(unitId)).rack).toBe('R1');
+    // A sold piece keeps its cost, but its other details can still be edited.
+    const sold = await patch(soldId, { purchasePricePaise: 9, previousPurchasePricePaise: 2500 });
+    expect(sold.statusCode).toBe(409);
+    expect(sold.json().error.code).toBe('UNIT_SOLD');
+    expect((await row(soldId)).purchase_price_paise).toBe(2500);
+    // Only the super admin may edit pieces.
+    expect(
+      (await patch(unitId, { stockType: 'Regular', previousStockType: 'Custom' }, manager.headers))
+        .statusCode,
+    ).toBe(403);
+  });
+
   it('opens a pack once and revises an event bill with the exact swapped unit', async () => {
     const admin = await account('super_admin');
     const seller = await account('seller');
@@ -1847,5 +2481,605 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     expect(valid.statusCode).toBe(200);
     expect(valid.json().voucherDiscountPaise).toBe(10000);
     expect((await quote('90210')).statusCode).toBe(400);
+  });
+
+  it('manages the team sheet: optional fields, disable not delete, custom columns, no self lock-out', async () => {
+    const owner = await account('super_admin');
+    const admin = await account('admin');
+    const person = await account('customer');
+    const email = (await pool.query('SELECT email FROM identity_users WHERE id=$1', [person.id]))
+      .rows[0].email as string;
+    const call = (
+      method: 'GET' | 'POST' | 'PATCH' | 'PUT',
+      url: string,
+      who = owner,
+      payload?: object,
+    ) => app.inject({ method, url, headers: who.headers, payload });
+    // Only the super admin sees or changes the team.
+    expect((await call('GET', '/api/admin/team', admin)).statusCode).toBe(403);
+    expect((await call('POST', '/api/admin/team', admin, { email })).statusCode).toBe(403);
+    // Only an email is needed; role defaults to seller and name/notes stay as they were.
+    expect(
+      (await call('POST', '/api/admin/team', owner, { email: 'nobody@example.com' })).statusCode,
+    ).toBe(404);
+    const added = await call('POST', '/api/admin/team', owner, { email });
+    expect(added.statusCode).toBe(201);
+    expect(added.json()).toMatchObject({ id: person.id, role: 'seller' });
+    expect((await call('POST', '/api/admin/team', owner, { email })).statusCode).toBe(409);
+    const listed = (await call('GET', '/api/admin/team')).json().items;
+    expect(listed.find((m: { id: string }) => m.id === person.id)).toMatchObject({
+      role: 'seller',
+      notes: '',
+      disabled: false,
+    });
+    // A blank name or note is accepted; a custom column holds its value.
+    expect(
+      (await call('PATCH', `/api/admin/team/${person.id}`, owner, { name: '', notes: '' }))
+        .statusCode,
+    ).toBe(200);
+    const columnId = `custom-${randomUUID()}`;
+    expect(
+      (
+        await call('PATCH', `/api/admin/team/${person.id}`, owner, {
+          customFields: { [columnId]: 'x' },
+        })
+      ).statusCode,
+    ).toBe(400);
+    const columns = [{ id: columnId, label: 'Shift', type: 'text', visible: true }];
+    expect((await call('PUT', '/api/admin/team-columns', owner, { columns })).statusCode).toBe(200);
+    expect(
+      (
+        await call('PUT', '/api/admin/team-columns', owner, {
+          columns: [...columns, { ...columns[0], id: 'custom-b' }],
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await call('PATCH', `/api/admin/team/${person.id}`, owner, {
+          notes: 'Weekends',
+          role: 'staff',
+          customFields: { [columnId]: 'Night' },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const edited = (await call('GET', '/api/admin/team'))
+      .json()
+      .items.find((m: { id: string }) => m.id === person.id);
+    expect(edited).toMatchObject({
+      role: 'staff',
+      notes: 'Weekends',
+      customFields: { [columnId]: 'Night' },
+    });
+    // The super admin cannot lock themselves out, and accounts are disabled rather than deleted.
+    expect(
+      (await call('POST', `/api/admin/team/${owner.id}/status`, owner, { disabled: true }))
+        .statusCode,
+    ).toBe(409);
+    expect(
+      (await call('PATCH', `/api/admin/team/${owner.id}`, owner, { role: 'admin' })).statusCode,
+    ).toBe(409);
+    expect(
+      (await call('POST', `/api/admin/team/${person.id}/status`, owner, { disabled: true }))
+        .statusCode,
+    ).toBe(200);
+    const sessions = await pool.query(
+      'SELECT 1 FROM identity_sessions WHERE user_id=$1 AND revoked_at IS NULL',
+      [person.id],
+    );
+    expect(sessions.rowCount).toBe(0);
+    expect(
+      (await pool.query('SELECT disabled_at FROM identity_users WHERE id=$1', [person.id])).rows[0]
+        .disabled_at,
+    ).not.toBeNull();
+    expect(
+      (await call('POST', `/api/admin/team/${person.id}/status`, owner, { disabled: false }))
+        .statusCode,
+    ).toBe(200);
+    expect(
+      (await call('PATCH', `/api/admin/team/${person.id}`, owner, { role: 'customer' })).statusCode,
+    ).toBe(200);
+    expect(
+      (await call('GET', '/api/admin/team'))
+        .json()
+        .items.some((m: { id: string }) => m.id === person.id),
+    ).toBe(false);
+    const audit = await call('GET', `/api/admin/audit-logs?actorId=${owner.id}&limit=100`);
+    expect(audit.json().items.map((e: { action: string }) => e.action)).toEqual(
+      expect.arrayContaining([
+        'team.disabled',
+        'team.enabled',
+        'team.updated',
+        'team.columns_saved',
+      ]),
+    );
+    // A series prefix is registered once and is permanent.
+    const brand = `Brand ${randomUUID().slice(0, 6)}`;
+    const code = await call('POST', '/api/admin/series-codes', owner, {
+      brand,
+      series: 'Mainline',
+    });
+    expect(code.statusCode).toBe(201);
+    expect(code.json().prefix).toMatch(/^\d{6}$/);
+    const again = await call('POST', '/api/admin/series-codes', owner, {
+      brand: brand.toUpperCase(),
+      series: 'mainline',
+    });
+    expect(again.json()).toMatchObject({ created: false, prefix: code.json().prefix });
+    expect(
+      (await call('POST', '/api/admin/series-codes', admin, { brand, series: 'X' })).statusCode,
+    ).toBe(403);
+    expect(
+      (await call('POST', '/api/admin/series-codes', owner, { brand: ' ', series: 'X' }))
+        .statusCode,
+    ).toBe(400);
+  });
+
+  it('filters the audit trail by date and offers filter options, and retries failed Tally bills for managers only', async () => {
+    const admin = await account('admin');
+    const seller = await account('seller');
+    const get = (url: string, who = admin) =>
+      app.inject({ method: 'GET', url, headers: who.headers });
+    await pool.query(
+      `INSERT INTO identity_audit_log(id,actor_id,action,request_id,created_at,metadata)
+       VALUES($1,$2,'test.dated',$3,'2020-03-04T10:00:00+05:30',$4)`,
+      [
+        randomUUID(),
+        admin.id,
+        `req-${randomUUID()}`,
+        JSON.stringify({ before: { a: 1 }, after: { a: 2 } }),
+      ],
+    );
+    const inRange = await get(
+      '/api/admin/audit-logs?action=test.dated&from=2020-03-04&to=2020-03-04',
+    );
+    expect(inRange.json().total).toBe(1);
+    expect(inRange.json().items[0].metadata).toEqual({ before: { a: 1 }, after: { a: 2 } });
+    expect(
+      (await get('/api/admin/audit-logs?action=test.dated&from=2020-03-05')).json().total,
+    ).toBe(0);
+    expect((await get('/api/admin/audit-logs?action=test.dated&to=2020-03-03')).json().total).toBe(
+      0,
+    );
+    expect((await get('/api/admin/audit-logs?from=not-a-date')).statusCode).toBe(400);
+    const options = (await get('/api/admin/audit-logs/filters')).json();
+    expect(options.actions).toContain('test.dated');
+    expect(options.actors.some((a: { id: string }) => a.id === admin.id)).toBe(true);
+    expect((await get('/api/admin/audit-logs/filters', seller)).statusCode).toBe(403);
+    // The audit trail stays append-only.
+    await expect(
+      pool.query("DELETE FROM identity_audit_log WHERE action='test.dated'"),
+    ).rejects.toThrow(/append-only/);
+    const jobs = await get('/api/admin/tally-jobs');
+    expect(jobs.json()).toMatchObject({
+      counts: expect.any(Object),
+      connectorConfigured: expect.any(Boolean),
+    });
+    const retry = (who: typeof admin) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/admin/tally-jobs/retry-failed',
+        headers: who.headers,
+        payload: {},
+      });
+    expect((await retry(seller)).statusCode).toBe(403);
+    expect((await retry(admin)).statusCode).toBe(200);
+  });
+
+  it('lists label pieces with filters, keeps label layout fields optional and manages templates', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const staff = await account('staff');
+    const productId = await publishedProduct({ available: 2 });
+    const serial = `LBLP-${randomUUID().slice(0, 8)}`.toUpperCase();
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+      randomUUID(),
+      productId,
+      serial,
+    ]);
+    const pieces = (who: typeof owner, query: string) =>
+      app.inject({ method: 'GET', url: `/api/admin/label-pieces?${query}`, headers: who.headers });
+    expect((await pieces(staff, '')).statusCode).toBe(403);
+    const found = await pieces(manager, `q=${serial}&state=all`);
+    expect(found.statusCode).toBe(200);
+    expect(found.json().items).toHaveLength(1);
+    expect(found.json().items[0]).toMatchObject({ serialCode: serial, productId });
+    expect((await pieces(manager, `q=${serial}&state=frozen`)).json().items).toHaveLength(0);
+    expect(
+      (
+        await pieces(manager, `q=${serial}&productId=${productId}&from=2000-01-01&to=2999-01-01`)
+      ).json().items,
+    ).toHaveLength(1);
+    expect((await pieces(manager, 'from=not-a-date')).statusCode).toBe(400);
+    // Brand and the text lines are optional; only the size is needed.
+    const save = (payload: object, who = owner) =>
+      app.inject({
+        method: 'PUT',
+        url: '/api/admin/unit-label-layout',
+        headers: who.headers,
+        payload,
+      });
+    expect((await save({ width_mm: 50, height_mm: 25 }, manager)).statusCode).toBe(403);
+    expect((await save({ width_mm: 50, height_mm: 25 })).statusCode).toBe(200);
+    expect(
+      (await save({ brand: '', width_mm: 50, height_mm: 25, templateName: '' })).statusCode,
+    ).toBe(200);
+    const layout = (
+      await app.inject({
+        method: 'GET',
+        url: '/api/admin/unit-label-layout',
+        headers: manager.headers,
+      })
+    ).json().layout;
+    expect(layout).toMatchObject({ brand: '', width_mm: 50 });
+    // Templates: add without a name, rename, duplicate, delete; super admin only.
+    const call = (
+      method: 'POST' | 'PATCH' | 'DELETE',
+      url: string,
+      who = owner,
+      payload?: object,
+    ) => app.inject({ method, url, headers: who.headers, payload });
+    const body = { layout: { width_mm: 60, height_mm: 30 } };
+    expect((await call('POST', '/api/admin/label-templates', manager, body)).statusCode).toBe(403);
+    const made = await call('POST', '/api/admin/label-templates', owner, body);
+    expect(made.statusCode).toBe(201);
+    const id = made.json().id as string;
+    expect(
+      (await call('PATCH', `/api/admin/label-templates/${id}`, manager, { name: 'x' })).statusCode,
+    ).toBe(403);
+    expect(
+      (await call('PATCH', `/api/admin/label-templates/${id}`, owner, { name: ' 60 mm ' }))
+        .statusCode,
+    ).toBe(200);
+    const list = async () =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: '/api/admin/label-templates',
+          headers: owner.headers,
+        })
+      ).json().items as { id: string; name: string }[];
+    expect((await list()).find((t) => t.id === id)?.name).toBe('60 mm');
+    expect((await call('DELETE', `/api/admin/label-templates/${id}`, owner)).statusCode).toBe(200);
+    expect((await call('DELETE', `/api/admin/label-templates/${id}`, owner)).statusCode).toBe(404);
+    expect((await list()).some((t) => t.id === id)).toBe(false);
+    const audited = await pool.query(
+      'SELECT action FROM identity_audit_log WHERE entity_id=$1 ORDER BY created_at',
+      [id],
+    );
+    expect(audited.rows.map((r) => r.action)).toEqual([
+      'label.template_created',
+      'label.template_renamed',
+      'label.template_deleted',
+    ]);
+    // Barcode corrections and returning a car need no reason.
+    const unit = (await pool.query('SELECT id FROM inventory_units WHERE serial_code=$1', [serial]))
+      .rows[0].id as string;
+    const changed = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/units/${unit}/serial`,
+      headers: owner.headers,
+      payload: { serialCode: `${serial}X`, previousSerial: serial },
+    });
+    expect(changed.statusCode).toBe(200);
+  });
+
+  it('edits, disables and deletes vouchers, with optional dates and sheet columns', async () => {
+    const owner = await account('super_admin');
+    const admin = await account('admin');
+    const call = (
+      method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+      path: string,
+      who: { headers: Record<string, string> },
+      payload?: unknown,
+    ) => app.inject({ method, url: `/api/admin/${path}`, headers: who.headers, payload } as never);
+    const code = `OPT-${randomUUID().slice(0, 6).toUpperCase()}`;
+    // Only a kind and a value are needed: no expiry, no one-use rule, no minimum.
+    const made = await call('POST', 'vouchers', owner, { code, kind: 'fixed', value: 2500 });
+    expect(made.statusCode).toBe(201);
+    const voucher = made.json().voucher;
+    expect(voucher).toMatchObject({
+      expiresAt: null,
+      useScope: 'global_once',
+      minimumSubtotalPaise: 0,
+    });
+    expect((await call('GET', 'vouchers', admin)).statusCode).toBe(200);
+    for (const [method, path] of [
+      ['POST', 'vouchers'],
+      ['PATCH', `vouchers/${voucher.id}`],
+      ['DELETE', `vouchers/${voucher.id}`],
+    ] as const)
+      expect((await call(method, path, admin, { kind: 'fixed', value: 1 })).statusCode).toBe(403);
+    const patched = await call('PATCH', `vouchers/${voucher.id}`, owner, {
+      value: 3000,
+      minimumSubtotalPaise: 10000,
+      expiresAt: '2030-01-01T00:00:00.000Z',
+    });
+    expect(patched.json().voucher).toMatchObject({ value: 3000, minimumSubtotalPaise: 10000 });
+    const cleared = await call('PATCH', `vouchers/${voucher.id}`, owner, { expiresAt: null });
+    expect(cleared.json().voucher.expiresAt).toBeNull();
+    expect(
+      (await call('PATCH', `vouchers/${voucher.id}`, owner, { kind: 'percent', value: 6000 }))
+        .statusCode,
+    ).toBe(400);
+    // Custom columns: unknown ones are refused, defined ones are stored and cleared when blank.
+    expect(
+      (await call('PATCH', `vouchers/${voucher.id}`, owner, { customFields: { 'custom-x': 'a' } }))
+        .statusCode,
+    ).toBe(400);
+    const columns = [{ id: 'custom-x', label: 'Campaign', type: 'text', visible: true }];
+    expect((await call('PUT', 'voucher-columns', admin, { columns })).statusCode).toBe(403);
+    expect((await call('PUT', 'voucher-columns', owner, { columns })).statusCode).toBe(200);
+    expect(
+      (
+        await call('PUT', 'voucher-columns', owner, {
+          columns: [...columns, { ...columns[0], id: 'custom-y' }],
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect((await call('GET', 'voucher-columns', admin)).json().columns).toEqual(columns);
+    const tagged = await call('PATCH', `vouchers/${voucher.id}`, owner, {
+      customFields: { 'custom-x': ' Diwali ' },
+    });
+    expect(tagged.json().voucher.customFields).toEqual({ 'custom-x': 'Diwali' });
+    // A voucher that has been used on an order is kept; an unused one can be deleted.
+    const customer = await account('customer');
+    const orderId = await paidOrder(customer.id, await publishedProduct({}));
+    await pool.query(
+      `INSERT INTO commerce_voucher_redemptions(id,voucher_id,customer_id,order_id,discount_paise)
+       VALUES($1,$2,$3,$4,100)`,
+      [randomUUID(), voucher.id, customer.id, orderId],
+    );
+    expect((await call('DELETE', `vouchers/${voucher.id}`, owner)).statusCode).toBe(409);
+    expect(
+      (await call('PATCH', `vouchers/${voucher.id}`, owner, { code: 'RENAMED-1' })).statusCode,
+    ).toBe(409);
+    expect(
+      (await call('PATCH', `vouchers/${voucher.id}`, owner, { active: false })).statusCode,
+    ).toBe(200);
+    const spare = (await call('POST', 'vouchers', owner, { kind: 'percent', value: 1000 })).json()
+      .voucher;
+    expect((await call('DELETE', `vouchers/${spare.id}`, owner)).statusCode).toBe(200);
+    expect((await call('DELETE', `vouchers/${spare.id}`, owner)).statusCode).toBe(404);
+    const audited = await pool.query(
+      'SELECT action FROM identity_audit_log WHERE entity_id=$1 ORDER BY created_at',
+      [spare.id],
+    );
+    expect(audited.rows.map((r) => r.action)).toEqual(['voucher.created', 'voucher.deleted']);
+  });
+
+  it('edits and deletes shipping rules with an audit trail and optional values', async () => {
+    const owner = await account('super_admin');
+    const admin = await account('admin');
+    const call = (
+      method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+      path: string,
+      who: { headers: Record<string, string> },
+      payload?: unknown,
+    ) => app.inject({ method, url: `/api/admin/${path}`, headers: who.headers, payload } as never);
+    // Only the way of charging is needed; a postcode rule may start with no zones.
+    const made = await call('POST', 'shipping-policies', owner, { mode: 'postcode' });
+    expect(made.statusCode).toBe(201);
+    const policy = made.json().policy;
+    expect(policy).toMatchObject({
+      basePaise: 0,
+      freeAbovePaise: null,
+      postcodeRates: [],
+      name: null,
+    });
+    expect((await call('GET', 'shipping-policies', admin)).statusCode).toBe(200);
+    expect(
+      (await call('PATCH', `shipping-policies/${policy.id}`, admin, { basePaise: 1 })).statusCode,
+    ).toBe(403);
+    const edited = await call('PATCH', `shipping-policies/${policy.id}`, owner, {
+      name: ' Metro ',
+      basePaise: 6900,
+      freeAbovePaise: 150000,
+      postcodeRates: [{ prefix: '560', amountPaise: 4900, name: 'Bengaluru' }],
+    });
+    expect(edited.json().policy).toMatchObject({
+      name: 'Metro',
+      basePaise: 6900,
+      freeAbovePaise: 150000,
+    });
+    expect(
+      (
+        await call('PATCH', `shipping-policies/${policy.id}`, owner, {
+          mode: 'flat',
+          postcodeRates: [{ prefix: '1', amountPaise: 1 }],
+        })
+      ).statusCode,
+    ).toBe(400);
+    const flat = await call('PATCH', `shipping-policies/${policy.id}`, owner, {
+      mode: 'flat',
+      freeAbovePaise: null,
+    });
+    expect(flat.json().policy).toMatchObject({
+      mode: 'flat',
+      freeAbovePaise: null,
+      postcodeRates: [],
+    });
+    // The live rule cannot be deleted; a draft can.
+    expect(
+      (await call('POST', `shipping-policies/${policy.id}/activate`, owner, {})).statusCode,
+    ).toBe(200);
+    expect((await call('DELETE', `shipping-policies/${policy.id}`, owner)).statusCode).toBe(409);
+    const draft = (
+      await call('POST', 'shipping-policies', owner, { mode: 'flat', basePaise: null })
+    ).json().policy;
+    expect((await call('DELETE', `shipping-policies/${draft.id}`, owner)).statusCode).toBe(200);
+    expect((await call('DELETE', `shipping-policies/${draft.id}`, owner)).statusCode).toBe(404);
+    const audited = await pool.query(
+      'SELECT action,metadata FROM identity_audit_log WHERE entity_id=$1 ORDER BY created_at',
+      [policy.id],
+    );
+    expect(audited.rows.map((r) => r.action)).toEqual([
+      'shipping_policy.created',
+      'shipping_policy.updated',
+      'shipping_policy.updated',
+      'shipping_policy.activated',
+    ]);
+    expect(audited.rows[1].metadata.before.basePaise).toBe(0);
+    expect(audited.rows[1].metadata.after.basePaise).toBe(6900);
+    await pool.query('UPDATE commerce_shipping_policies SET active=false WHERE active');
+  });
+
+  it('records refunds and adjustments without a reason, audit-logged, and lists balances', async () => {
+    const owner = await account('super_admin');
+    const admin = await account('admin');
+    const seller = await account('seller');
+    const customer = await account('customer');
+    const orderId = await paidOrder(customer.id, await publishedProduct({}));
+    const call = (
+      method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+      path: string,
+      who: { headers: Record<string, string> },
+      payload?: unknown,
+    ) => app.inject({ method, url: `/api/admin/${path}`, headers: who.headers, payload } as never);
+    // A refund needs an order and an amount; the reason is optional and stored as missing.
+    const refund = await call('POST', 'refunds', admin, {
+      orderId,
+      amountPaise: 12000,
+      method: 'store_credit',
+      idempotencyKey: randomUUID(),
+    });
+    expect(refund.statusCode).toBe(201);
+    const refundId = refund.json().refund.id;
+    const listed = (await call('GET', 'refunds', admin))
+      .json()
+      .items.find((r: { id: string }) => r.id === refundId);
+    expect(listed).toMatchObject({ reason: null, email: expect.any(String) });
+    expect(listed.order_number).toMatch(/^TK-/);
+    expect((await call('GET', 'refunds', seller)).statusCode).toBe(403);
+    // Adjustments stay with the super admin, need no reason, and are audit-logged.
+    const adjustment = (reason?: string) => ({
+      customerId: customer.id,
+      points: 40,
+      idempotencyKey: randomUUID(),
+      ...(reason === undefined ? {} : { reason }),
+    });
+    expect((await call('POST', 'loyalty-adjustments', admin, adjustment())).statusCode).toBe(403);
+    expect((await call('POST', 'loyalty-adjustments', owner, adjustment())).statusCode).toBe(201);
+    expect((await call('POST', 'loyalty-adjustments', owner, adjustment(''))).statusCode).toBe(201);
+    expect(
+      (
+        await call('POST', 'wallet-adjustments', owner, {
+          customerId: customer.id,
+          amountPaise: -50000,
+          idempotencyKey: randomUUID(),
+        })
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      (
+        await call('POST', 'wallet-adjustments', owner, {
+          customerId: randomUUID(),
+          amountPaise: 100,
+          idempotencyKey: randomUUID(),
+        })
+      ).statusCode,
+    ).toBe(404);
+    const balances = await call('GET', 'finance-balances', admin);
+    expect(balances.statusCode).toBe(200);
+    expect(balances.json().items.find((c: { id: string }) => c.id === customer.id)).toMatchObject({
+      points: 80,
+      walletPaise: 12000,
+    });
+    const ledger = (await call('GET', 'finance-ledger', admin)).json().items as {
+      email: string;
+      kind: string;
+      reason: string | null;
+    }[];
+    expect(
+      ledger.filter((e) => e.email.startsWith('customer-') && e.kind === 'adjustment'),
+    ).toEqual(expect.arrayContaining([expect.objectContaining({ reason: null })]));
+    const logged = await pool.query(
+      `SELECT action FROM identity_audit_log WHERE entity_id=ANY($1::uuid[]) ORDER BY action`,
+      [[refundId, customer.id]],
+    );
+    expect(logged.rows.map((r) => r.action)).toEqual(
+      expect.arrayContaining(['refund.created', 'loyalty.adjusted']),
+    );
+    // Custom columns on refund rows; amounts and statuses are never editable.
+    const columns = [{ id: 'custom-ticket', label: 'Ticket', type: 'text', visible: true }];
+    expect((await call('PUT', 'refund-columns', owner, { columns })).statusCode).toBe(200);
+    expect(
+      (
+        await call('PATCH', `refunds/${refundId}`, admin, {
+          customFields: { 'custom-ticket': '1' },
+        })
+      ).statusCode,
+    ).toBe(403);
+    const noted = await call('PATCH', `refunds/${refundId}`, owner, {
+      customFields: { 'custom-ticket': 'T-9' },
+    });
+    expect(noted.json().customFields).toEqual({ 'custom-ticket': 'T-9' });
+    expect((await call('PATCH', `refunds/${refundId}`, owner, { amountPaise: 1 })).statusCode).toBe(
+      400,
+    );
+  });
+
+  it('edits and deletes loyalty rules with audit and optional limits', async () => {
+    const owner = await account('super_admin');
+    const admin = await account('admin');
+    const call = (
+      method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+      path: string,
+      who: { headers: Record<string, string> },
+      payload?: unknown,
+    ) => app.inject({ method, url: `/api/admin/${path}`, headers: who.headers, payload } as never);
+    // Only the value of one point is needed.
+    const made = await call('POST', 'loyalty-policies', owner, { redeemPaisePerPoint: 50 });
+    expect(made.statusCode).toBe(201);
+    const policy = made.json().policy;
+    expect(policy).toMatchObject({
+      earnPointsPer100Rupees: 0,
+      minimumRedeemPoints: 0,
+      maximumRedeemPoints: null,
+    });
+    expect((await call('GET', 'loyalty-policies', admin)).statusCode).toBe(200);
+    expect(
+      (await call('PATCH', `loyalty-policies/${policy.id}`, admin, { earnPointsPer100Rupees: 1 }))
+        .statusCode,
+    ).toBe(403);
+    const edited = await call('PATCH', `loyalty-policies/${policy.id}`, owner, {
+      name: 'Festive',
+      earnPointsPer100Rupees: 5,
+      minimumRedeemPoints: 10,
+      maximumRedeemPoints: 100,
+    });
+    expect(edited.json().policy).toMatchObject({
+      name: 'Festive',
+      earnPointsPer100Rupees: 5,
+      maximumRedeemPoints: 100,
+    });
+    expect(
+      (await call('PATCH', `loyalty-policies/${policy.id}`, owner, { maximumRedeemPoints: 5 }))
+        .statusCode,
+    ).toBe(400);
+    const open = await call('PATCH', `loyalty-policies/${policy.id}`, owner, {
+      maximumRedeemPoints: null,
+    });
+    expect(open.json().policy.maximumRedeemPoints).toBeNull();
+    expect(
+      (await call('POST', `loyalty-policies/${policy.id}/activate`, owner, {})).statusCode,
+    ).toBe(200);
+    expect((await call('DELETE', `loyalty-policies/${policy.id}`, owner)).statusCode).toBe(409);
+    const draft = (
+      await call('POST', 'loyalty-policies', owner, { redeemPaisePerPoint: 10 })
+    ).json().policy;
+    expect((await call('DELETE', `loyalty-policies/${draft.id}`, owner)).statusCode).toBe(200);
+    const audited = await pool.query(
+      'SELECT action FROM identity_audit_log WHERE entity_id=$1 ORDER BY created_at',
+      [policy.id],
+    );
+    expect(audited.rows.map((r) => r.action)).toEqual([
+      'loyalty_policy.created',
+      'loyalty_policy.updated',
+      'loyalty_policy.updated',
+      'loyalty_policy.activated',
+    ]);
+    await pool.query('UPDATE commerce_loyalty_policies SET active=false WHERE active');
   });
 });

@@ -1,6 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Barcode, Search, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Barcode,
+  ClipboardCheck,
+  Search,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { apiBase, dateTime, mutate, request, send } from '../api';
 import { Badge, Empty, Modal, useUI } from '../ui';
 import { useResource } from '../useResource';
@@ -8,6 +15,7 @@ import type { AdminProduct } from './Products';
 import { CountStock } from './CountStock';
 import { InventoryPieces } from './InventoryPieces';
 import { newKey, PageHeading, useRole } from './shared';
+import './inventory.css';
 
 type Movement = {
   id: string;
@@ -35,6 +43,15 @@ export function InventoryPage() {
   const [offset, setOffset] = useState(0);
   const [adjusting, setAdjusting] = useState<AdminProduct | null>(null);
   const [serials, setSerials] = useState<AdminProduct | null>(null);
+  // Unsaved spreadsheet edits on the pieces tab; switching tabs would unmount and lose them.
+  const [dirty, setDirty] = useState(0);
+  const onDirtyChange = useCallback((changes: number) => setDirty(changes), []);
+  function switchTab(next: typeof tab) {
+    if (next === tab) return;
+    if (dirty && !window.confirm(`Discard ${dirty} unsaved inventory changes?`)) return;
+    setDirty(0);
+    setTab(next);
+  }
   const deepLinkProduct = params.get('product');
   useEffect(() => {
     const id = setTimeout(() => {
@@ -76,7 +93,7 @@ export function InventoryPage() {
           role="tab"
           aria-selected={tab === 'stock'}
           className={tab === 'stock' ? 'active' : ''}
-          onClick={() => setTab('stock')}
+          onClick={() => switchTab('stock')}
         >
           Stock by model {products.data && <span>{total}</span>}
         </button>
@@ -84,7 +101,7 @@ export function InventoryPage() {
           role="tab"
           aria-selected={tab === 'pieces'}
           className={tab === 'pieces' ? 'active' : ''}
-          onClick={() => setTab('pieces')}
+          onClick={() => switchTab('pieces')}
         >
           Individual pieces
         </button>
@@ -92,50 +109,58 @@ export function InventoryPage() {
           role="tab"
           aria-selected={tab === 'log'}
           className={tab === 'log' ? 'active' : ''}
-          onClick={() => setTab('log')}
+          onClick={() => switchTab('log')}
         >
           Movement log
         </button>
       </div>
-      <div className="admin-toolbar">
-        <div className="search-input">
-          <Search size={17} />
-          <input
-            aria-label="Search inventory"
-            placeholder={tab === 'stock' ? 'Search code or model' : 'Search code, model or reason'}
-            value={q}
-            onChange={(event) => setQ(event.target.value)}
-          />
-        </div>
-        {tab === 'stock' && (
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={low}
-              onChange={(event) => {
-                setLow(event.target.checked);
-                setOffset(0);
-              }}
-            />
-            Low stock only
-          </label>
-        )}
-      </div>
       {tab === 'pieces' ? (
-        <InventoryPieces search={search} />
+        <InventoryPieces
+          search={search}
+          searchBox={searchBox('Scan a barcode or search a model', q, setQ)}
+          onDirtyChange={onDirtyChange}
+        />
       ) : (
-        <div className="panel table-panel">
-          <div className="table-wrap">
+        <div className="admin-toolbar inv-toolbar">
+          {searchBox(
+            tab === 'stock' ? 'Search code or model' : 'Search code, model or reason',
+            q,
+            setQ,
+          )}
+          <span className="inv-toolbar-meta muted">
+            {tab === 'stock' && products.data
+              ? `${total} model${total === 1 ? '' : 's'}`
+              : tab === 'log' && movements.data
+                ? `${movements.data.items.length} movements`
+                : ''}
+          </span>
+          {tab === 'stock' && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={low}
+                onChange={(event) => {
+                  setLow(event.target.checked);
+                  setOffset(0);
+                }}
+              />
+              Low stock only
+            </label>
+          )}
+        </div>
+      )}
+      {tab !== 'pieces' && (
+        <div className="panel table-panel inv-panel">
+          <div className="table-wrap inv-table-wrap">
             {tab === 'stock' ? (
-              <table>
+              <table className="inv-table">
                 <thead>
                   <tr>
                     <th>Code</th>
                     <th>Model</th>
                     <th>Website stock</th>
-                    <th>Alert threshold</th>
-                    <th>Adjust</th>
-                    {superAdmin && <th>Count stock</th>}
+                    <th>Alert at</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -152,7 +177,7 @@ export function InventoryPage() {
                 </tbody>
               </table>
             ) : (
-              <table>
+              <table className="inv-table">
                 <thead>
                   <tr>
                     <th>When (IST)</th>
@@ -165,10 +190,10 @@ export function InventoryPage() {
                 <tbody>
                   {movements.data?.items.map((movement) => (
                     <tr key={movement.id}>
-                      <td>{dateTime(movement.at)}</td>
-                      <td>
-                        {movement.sku}
-                        <small>{movement.name}</small>
+                      <td className="inv-nowrap">{dateTime(movement.at)}</td>
+                      <td className="inv-product">
+                        <span className="inv-ellipsis">{movement.sku}</span>
+                        <small className="inv-ellipsis">{movement.name}</small>
                       </td>
                       <td>
                         <b>{movement.before}</b> →{' '}
@@ -176,7 +201,7 @@ export function InventoryPage() {
                           {movement.after}
                         </b>
                       </td>
-                      <td>{movement.reason}</td>
+                      <td className="inv-wrap">{movement.reason}</td>
                       <td>{movement.actor}</td>
                     </tr>
                   ))}
@@ -265,19 +290,21 @@ function StockRow({
   const low = product.available <= product.lowStockThreshold;
   return (
     <tr>
-      <td>{product.sku}</td>
-      <td>
-        <b>{product.name}</b>
-        <small>
+      <td className="inv-code">{product.sku}</td>
+      <td className="inv-product">
+        <span className="inv-ellipsis" title={product.name}>
+          {product.name}
+        </span>
+        <small className="inv-ellipsis">
           {product.brand} · {product.scale || '—'}
           {product.serialTracking ? ' · numbered units' : ''}
         </small>
       </td>
       <td>
-        <span className={low ? 'badge status-failed' : 'badge status-success'}>
-          {product.available}
-          {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
-        </span>
+        <Badge
+          status={low ? 'failed' : 'success'}
+          label={`${product.available}${product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}`}
+        />
       </td>
       <td>
         <input
@@ -326,15 +353,13 @@ function StockRow({
               <Barcode size={15} /> Serials
             </button>
           )}
+          {onCount && (
+            <button className="btn btn-small" type="button" onClick={onCount}>
+              <ClipboardCheck size={15} /> Count stock
+            </button>
+          )}
         </div>
       </td>
-      {onCount && (
-        <td>
-          <button className="btn btn-small" type="button" onClick={onCount}>
-            Count stock
-          </button>
-        </td>
-      )}
     </tr>
   );
 }
@@ -521,5 +546,19 @@ function SerialsDialog({ product, onClose }: { product: AdminProduct; onClose: (
         </div>
       )}
     </Modal>
+  );
+}
+
+function searchBox(placeholder: string, value: string, onChange: (value: string) => void) {
+  return (
+    <div className="search-input">
+      <Search size={17} />
+      <input
+        aria-label="Search inventory"
+        placeholder={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>
   );
 }

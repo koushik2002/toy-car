@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { requireIdentityRole, type IdentityConfig } from '../identity/routes.js';
 import { isEventCashier, lockOpenEvent } from './events.js';
+import { SUPER_ONLY_DATE_MESSAGE, todayIstSql } from './access.js';
 
 type Payment = { cash: number; upi: number; card: number };
 type Edit = {
@@ -156,8 +157,9 @@ export async function registerInvoiceRevisions(
           shipping_paise: number;
           settings_snapshot: { defaultTaxBps: number };
           same_day: boolean;
+          bill_date_text: string;
         }>(
-          `SELECT *, (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date AS same_day FROM billing_invoices WHERE id=$1 FOR UPDATE`,
+          `SELECT *, to_char(bill_date,'YYYY-MM-DD') AS bill_date_text, bill_date=${todayIstSql} AS same_day FROM billing_invoices WHERE id=$1 FOR UPDATE`,
           [id],
         );
         if (
@@ -166,17 +168,21 @@ export async function registerInvoiceRevisions(
             !(await isEventCashier(client, event.id, session.user.id)))
         )
           conflict('You can edit only your own assigned event bills.');
+        // Admins and sellers may touch only a bill dated today (India), on a event held today.
         if (
           role !== 'super_admin' &&
           (!bill.same_day ||
             !(
               await client.query(
-                "SELECT 1 FROM billing_events WHERE id=$1 AND event_date=(now() AT TIME ZONE 'Asia/Kolkata')::date",
+                `SELECT 1 FROM billing_events WHERE id=$1 AND event_date=${todayIstSql}`,
                 [event.id],
               )
             ).rowCount)
         )
-          conflict('Only same-day event bills can be edited.');
+          throw Object.assign(new Error(SUPER_ONLY_DATE_MESSAGE), {
+            httpStatus: 403,
+            publicCode: 'INVOICE_DATE_LOCKED',
+          });
         const repeated = await client.query(
           'SELECT 1 FROM billing_invoice_revisions WHERE id=$1 AND invoice_id=$2',
           [b.revisionId, id],
@@ -367,7 +373,7 @@ export async function registerInvoiceRevisions(
             bill.revision + 1,
             b.reason.trim(),
             JSON.stringify({
-              bill,
+              bill: { ...bill, bill_date: bill.bill_date_text },
               items: originalItems,
               units: originalUnits,
               closing: event.closing,
@@ -385,11 +391,12 @@ export async function registerInvoiceRevisions(
           [id],
         );
         await client.query('DELETE FROM billing_invoice_items WHERE invoice_id=$1', [id]);
+        let position = 0;
         for (const group of groups.values()) {
           const itemId = randomUUID();
           await client.query(
-            `INSERT INTO billing_invoice_items(id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+            `INSERT INTO billing_invoice_items(id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,position,custom_fields)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
             [
               itemId,
               id,
@@ -399,6 +406,11 @@ export async function registerInvoiceRevisions(
               group.units.length,
               group.price,
               group.price * group.units.length,
+              position++,
+              JSON.stringify(
+                originalItems.find((item) => item.product_id === group.productId)?.custom_fields ??
+                  {},
+              ),
             ],
           );
           for (const unit of group.units) {
@@ -418,7 +430,7 @@ export async function registerInvoiceRevisions(
           }
         }
         await client.query(
-          `UPDATE billing_invoices SET customer_name=$2,customer_phone=$3,subtotal_paise=$4,discount_paise=$5,tax_paise=$6,total_paise=$7,payment_method=$8,payment_breakdown=$9,revision=revision+1 WHERE id=$1`,
+          `UPDATE billing_invoices SET customer_name=$2,customer_phone=$3,subtotal_paise=$4,discount_paise=$5,coupon_discount_paise=$5,tax_paise=$6,total_paise=$7,payment_method=$8,payment_breakdown=$9,revision=revision+1 WHERE id=$1`,
           [
             id,
             b.customerName.trim(),
@@ -471,6 +483,10 @@ export async function registerInvoiceRevisions(
         await client.query('ROLLBACK');
         if ((error as { statusCode?: number }).statusCode === 409)
           return reply.code(409).send({ error: { message: (error as Error).message } });
+        if ((error as { httpStatus?: number }).httpStatus === 403)
+          return reply.code(403).send({
+            error: { code: 'INVOICE_DATE_LOCKED', message: (error as Error).message },
+          });
         throw error;
       } finally {
         client.release();

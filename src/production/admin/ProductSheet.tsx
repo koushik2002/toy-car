@@ -1,7 +1,10 @@
-import { useState, useEffect, useRef, type ClipboardEvent } from 'react';
+import { useState, useEffect, useRef, type ClipboardEvent, type KeyboardEvent } from 'react';
+import { Archive, Columns3, Plus, Trash2, X } from 'lucide-react';
 import { send, mutate, request } from '../api';
+import { useUI } from '../ui';
 import { useRole } from './shared';
 import type { AdminProduct } from './Products';
+import './products.css';
 
 type Column = {
   id: string;
@@ -17,7 +20,7 @@ const base = (id: string, label: string, type: Column['type'] = 'text'): Column 
   label,
   type,
   visible: true,
-  width: id === 'name' ? 200 : 130,
+  width: id === 'name' ? 210 : id === 'sku' ? 156 : 130,
   pinned: id === 'sku',
   options: [],
 });
@@ -44,14 +47,29 @@ function value(p: AdminProduct, key: string) {
   return raw == null ? '' : String(monetary.has(key) ? Number(raw) / 100 : raw);
 }
 type Changes = Record<string, Record<string, string>>;
+type NewRow = { key: string; cells: Record<string, string> };
+const nullable = ['purchasePricePaise', 'weightGrams', 'lengthMm', 'widthMm', 'heightMm'];
+const hasText = (cells: Record<string, string>) => Object.values(cells).some((v) => v.trim());
+
+/** Turns the text of a number cell into the value the API stores; blank means "not set". */
+function numberValue(key: string, cell: string, label: string, sku: string) {
+  if (!cell.trim() && nullable.includes(key)) return null;
+  // A blank price or alert level is simply "not set": no price, or the standard alert of 3.
+  if (!cell.trim() && monetary.has(key)) return 0;
+  if (!cell.trim() && key === 'lowStockThreshold') return 3;
+  const n = Number(cell);
+  if (!cell.trim() || !Number.isFinite(n) || n < 0 || (!monetary.has(key) && !Number.isInteger(n)))
+    throw new Error(`${sku} · Invalid ${label}`);
+  return monetary.has(key) ? Math.round(n * 100) : n;
+}
 export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSaved: () => void }) {
   const { csrfToken } = useRole();
+  const ui = useUI();
   const [columns, setColumns] = useState(defaults),
     [changes, setChanges] = useState<Changes>({}),
-    [selected, setSelected] = useState<string[]>([]);
+    [newRows, setNewRows] = useState<NewRow[]>([]);
   const [configure, setConfigure] = useState(false),
-    [fillColumn, setFillColumn] = useState('pricePaise'),
-    [fillValue, setFillValue] = useState(''),
+    [newColumn, setNewColumn] = useState(''),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [review, setReview] = useState(false);
@@ -63,27 +81,14 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
       (e) => setError(e.message),
     );
   }, []);
-  const [columnGroup, setColumnGroup] = useState('prices');
-  const groups: Record<string, string[]> = {
-    prices: ['purchasePricePaise', 'mrpPaise', 'pricePaise'],
-    model: ['brand', 'series', 'scale', 'condition'],
-    shipping: ['weightGrams', 'lengthMm', 'widthMm', 'heightMm', 'lowStockThreshold'],
-  };
-  const visible = columns.filter(
-    (c) =>
-      ['sku', 'name'].includes(c.id) ||
-      (c.visible &&
-        (columnGroup === 'all' ||
-          (columnGroup === 'custom'
-            ? c.id.startsWith('custom-')
-            : groups[columnGroup]?.includes(c.id)))),
-  );
-
-  const fillOptions = columns.filter((c) => c.visible && c.id !== 'sku');
-  const selectedFillColumn = fillOptions.some((c) => c.id === fillColumn)
-    ? fillColumn
-    : fillOptions[0]?.id;
-  const changedCount = Object.keys(changes).length;
+  // Every visible column is shown at once; SKU and product name stay pinned while scrolling.
+  const visible = [
+    ...['sku', 'name'].flatMap((id) => columns.filter((c) => c.id === id)),
+    ...columns.filter((c) => c.visible && !['sku', 'name'].includes(c.id)),
+  ];
+  const pinnedLeft = (i: number) => (i === 0 ? 0 : i === 1 ? visible[0].width : undefined);
+  const filledNewRows = newRows.filter((row) => hasText(row.cells));
+  const changedCount = Object.keys(changes).length + filledNewRows.length;
   const versions = useRef<Record<string, string | undefined>>({});
   function remember(id: string) {
     if (!Object.hasOwn(versions.current, id))
@@ -127,16 +132,24 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
       );
       return next;
     });
-    setReview(false);
-  }
-  function fill() {
-    if (!selected.length || !selectedFillColumn) return;
-    selected.forEach(remember);
-    setChanges((old) => {
-      const next = { ...old };
-      for (const id of selected) next[id] = { ...next[id], [selectedFillColumn]: fillValue };
-      return next;
-    });
+    // Rows pasted below the last model become new models, like typing into new rows.
+    const beyond = Math.max(0, row + grid.length - items.length);
+    if (beyond)
+      setNewRows((old) => {
+        const rows = [...old];
+        grid.forEach((line, r) => {
+          const n = row + r - items.length;
+          if (n < 0) return;
+          while (rows.length <= n) rows.push({ key: crypto.randomUUID(), cells: {} });
+          const cells = { ...rows[n].cells };
+          line.forEach((cell, c) => {
+            const column = visible[col + c];
+            if (column) cells[column.id] = cell;
+          });
+          rows[n] = { ...rows[n], cells };
+        });
+        return rows;
+      });
     setReview(false);
   }
   async function save() {
@@ -158,32 +171,49 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
             customFields[key] = cell;
             continue;
           }
-          if (col?.type === 'number') {
-            if (
-              !cell &&
-              ['purchasePricePaise', 'weightGrams', 'lengthMm', 'widthMm', 'heightMm'].includes(key)
-            )
-              values[key] = null;
-            else {
-              const n = Number(cell);
-              if (
-                !cell.trim() ||
-                !Number.isFinite(n) ||
-                n < 0 ||
-                (!monetary.has(key) && !Number.isInteger(n))
-              )
-                throw new Error(product.sku + ' · Invalid ' + col.label);
-              values[key] = monetary.has(key) ? Math.round(n * 100) : n;
-            }
-          } else values[key] = cell.trim();
+          values[key] =
+            col?.type === 'number' ? numberValue(key, cell, col.label, product.sku) : cell.trim();
         }
         return { id, updatedAt: versions.current[id] ?? product.updatedAt, values, customFields };
       });
-      await mutate('/admin/product-sheet/save', { rows }, csrfToken);
+      // New rows become new models (only what was typed is sent; everything else stays missing).
+      const created: string[] = [];
+      try {
+        for (const row of filledNewRows) {
+          const body: Record<string, unknown> = {};
+          const custom: Record<string, string> = {};
+          for (const [key, cell] of Object.entries(row.cells)) {
+            const col = columns.find((c) => c.id === key);
+            if (!cell.trim()) continue;
+            if (key.startsWith('custom-')) custom[key] = cell.trim();
+            else if (key === 'sku') body.sku = cell.trim().toUpperCase();
+            else
+              body[key] =
+                col?.type === 'number'
+                  ? numberValue(key, cell, col.label, row.cells.name?.trim() || 'New row')
+                  : cell.trim();
+          }
+          const made = await mutate<{ product: AdminProduct }>('/admin/products', body, csrfToken);
+          created.push(row.key);
+          if (Object.keys(custom).length)
+            rows.push({
+              id: made.product.id,
+              updatedAt: made.product.updatedAt,
+              values: {},
+              customFields: custom,
+            });
+        }
+      } catch (e) {
+        // Keep the rows that were not created; the ones that were are already in the list.
+        setNewRows((old) => old.filter((row) => !created.includes(row.key)));
+        if (created.length) onSaved();
+        throw e;
+      }
+      if (rows.length) await mutate('/admin/product-sheet/save', { rows }, csrfToken);
       setChanges({});
+      setNewRows([]);
       versions.current = {};
       setReview(false);
-      setSelected([]);
       onSaved();
     } catch (e) {
       setError((e as Error).message);
@@ -199,178 +229,198 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
       setError((e as Error).message);
     }
   }
+  const addRow = () => {
+    setNewRows((old) => [...old, { key: crypto.randomUUID(), cells: {} }]);
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(`[data-sheet-cell="${items.length + newRows.length}:1"]`)
+        ?.focus(),
+    );
+  };
+  const setNewCell = (key: string, column: string, next: string) => {
+    setReview(false);
+    setNewRows((old) =>
+      old.map((row) =>
+        row.key === key ? { ...row, cells: { ...row.cells, [column]: next } } : row,
+      ),
+    );
+  };
+  /** Live models are archived (hidden, reversible); never-published drafts are deleted outright. */
+  async function removeRow(p: AdminProduct) {
+    const live = !!p.published;
+    const message = live
+      ? `Hide “${p.name}” from the shop? It is archived, not deleted, and can be published again.`
+      : `Delete the draft “${p.name}”? This cannot be undone.`;
+    if (!window.confirm(message)) return;
+    try {
+      if (live) await mutate(`/admin/products/${p.id}/archive`, {}, csrfToken);
+      else await send('DELETE', `/admin/products/${p.id}`, undefined, csrfToken);
+      setChanges(({ [p.id]: _drop, ...rest }) => rest);
+      ui.toast(live ? `${p.name} is archived.` : `${p.name} is deleted.`);
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
   function editColumn(i: number, partial: Partial<Column>) {
     setColumns((old) => old.map((c, j) => (i === j ? { ...c, ...partial } : c)));
   }
-  function move(i: number, delta: number) {
-    setColumns((old) => {
-      const next = [...old];
-      if (i + delta < 0 || i + delta >= next.length) return old;
-      [next[i], next[i + delta]] = [next[i + delta], next[i]];
-      return next;
-    });
+  function moveFocus(event: KeyboardEvent<HTMLElement>, row: number, col: number) {
+    const delta =
+      event.key === 'Enter' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (!delta) return;
+    const next = document.querySelector<HTMLElement>(`[data-sheet-cell="${row + delta}:${col}"]`);
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+    if (next instanceof HTMLInputElement) next.select();
   }
+  const saveLabel = `Save ${changedCount} ${changedCount === 1 ? 'change' : 'changes'}`;
   return (
-    <section className="panel table-panel">
-      <h2>Product spreadsheet</h2>
-      <p>
-        Filter products first, then edit cells or paste a rectangle from Excel. Changes are saved
-        together.
-      </p>
-      <div className="sheet-group-tabs" role="group" aria-label="Product spreadsheet columns">
-        {[
-          ['prices', 'Prices'],
-          ['model', 'Model details'],
-          ['shipping', 'Weight & dimensions'],
-          ['custom', 'Custom fields'],
-          ['all', 'All columns'],
-        ].map(([key, label]) => (
+    <section className="panel table-panel psheet" aria-label="Product spreadsheet">
+      <div className="psheet-bar">
+        <p>
+          <b>Spreadsheet mode.</b> Click a cell and type, or paste a block copied from Excel. Enter
+          moves down.
+        </p>
+        <div className="psheet-actions">
           <button
-            className="btn btn-small"
             type="button"
-            key={key}
-            aria-pressed={columnGroup === key}
-            onClick={() => setColumnGroup(key)}
+            className="btn btn-small"
+            aria-expanded={configure}
+            onClick={() => setConfigure(!configure)}
           >
-            {label}
+            <Columns3 size={15} /> Columns
           </button>
-        ))}
-      </div>
-      <p className="sheet-scroll-hint">
-        Swipe or scroll inside the table to see more columns. Changes stay when switching column
-        groups.
-      </p>
-      <div className="admin-toolbar">
-        <button type="button" className="btn" onClick={() => setConfigure(!configure)}>
-          Customize columns
-        </button>
-        <button
-          className="btn"
-          disabled={!changedCount || busy}
-          onClick={() => {
-            setChanges({});
-            setReview(false);
-          }}
-        >
-          Discard
-        </button>
-        <button
-          className="btn btn-primary"
-          disabled={!changedCount || busy}
-          onClick={() => setReview(true)}
-        >
-          Review {changedCount} changed rows
-        </button>
+          {changedCount > 0 && (
+            <span className="psheet-count" role="status">
+              {changedCount} unsaved
+            </span>
+          )}
+          <button
+            type="button"
+            className="btn btn-small"
+            disabled={!changedCount || busy}
+            onClick={() => {
+              setChanges({});
+              versions.current = {};
+              setReview(false);
+            }}
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            disabled={!changedCount || busy}
+            onClick={() => setReview(true)}
+          >
+            {saveLabel}
+          </button>
+        </div>
       </div>
       {configure && (
-        <div className="panel">
-          <h3>Customize columns</h3>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Show</th>
-                  <th>Name</th>
-                  <th>Width</th>
-                  <th>Pin</th>
-                  <th>Type</th>
-                  <th>Order</th>
-                </tr>
-              </thead>
-              <tbody>
-                {columns.map((c, i) => (
-                  <tr key={c.id}>
-                    <td>
-                      <input
-                        aria-label={'Show ' + c.label}
-                        type="checkbox"
-                        disabled={['sku', 'name'].includes(c.id)}
-                        checked={c.visible}
-                        onChange={(e) => editColumn(i, { visible: e.target.checked })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        aria-label={'Heading ' + c.id}
-                        value={c.label}
-                        onChange={(e) => editColumn(i, { label: e.target.value })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        aria-label={'Width ' + c.id}
-                        type="number"
-                        min="100"
-                        max="500"
-                        value={c.width}
-                        onChange={(e) => editColumn(i, { width: Number(e.target.value) })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        aria-label={'Pin ' + c.label}
-                        type="checkbox"
-                        checked={c.pinned}
-                        onChange={(e) => editColumn(i, { pinned: e.target.checked })}
-                      />
-                    </td>
-                    <td>
-                      {c.id.startsWith('custom-') ? (
-                        <>
-                          <select
-                            value={c.type}
-                            onChange={(e) =>
-                              editColumn(i, { type: e.target.value as Column['type'] })
-                            }
-                          >
-                            {['text', 'number', 'date', 'dropdown'].map((t) => (
-                              <option key={t}>{t}</option>
-                            ))}
-                          </select>
-                          {c.type === 'dropdown' && (
-                            <input
-                              aria-label="Dropdown options"
-                              value={c.options.join(',')}
-                              placeholder="Red, Blue"
-                              onChange={(e) =>
-                                editColumn(i, {
-                                  options: e.target.value.split(',').map((x) => x.trim()),
-                                })
-                              }
-                            />
-                          )}
-                        </>
-                      ) : (
-                        c.type
-                      )}
-                    </td>
-                    <td>
-                      <button className="btn" onClick={() => move(i, -1)}>
-                        ↑
-                      </button>
-                      <button className="btn" onClick={() => move(i, 1)}>
-                        ↓
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <div className="billing-actions">
+        <div className="psheet-columns" role="group" aria-label="Spreadsheet columns">
+          <div className="psheet-columns-head">
+            <b>Columns</b>
             <button
-              className="btn"
-              onClick={() =>
-                setColumns([
-                  ...columns,
-                  { ...base('custom-' + crypto.randomUUID(), 'New field'), pinned: false },
-                ])
-              }
+              type="button"
+              className="icon-btn"
+              aria-label="Close columns"
+              onClick={() => setConfigure(false)}
             >
-              Add custom field
+              <X size={16} />
             </button>
+          </div>
+          <ul>
+            {columns.map((c, i) => {
+              const custom = c.id.startsWith('custom-');
+              return (
+                <li key={c.id}>
+                  <input
+                    type="checkbox"
+                    aria-label={'Show ' + c.label}
+                    disabled={['sku', 'name'].includes(c.id)}
+                    checked={c.visible || ['sku', 'name'].includes(c.id)}
+                    onChange={(e) => editColumn(i, { visible: e.target.checked })}
+                  />
+                  <input
+                    aria-label={'Heading ' + c.id}
+                    value={c.label}
+                    onChange={(e) => editColumn(i, { label: e.target.value })}
+                  />
+                  {custom ? (
+                    <>
+                      <select
+                        aria-label={'Type of ' + c.label}
+                        value={c.type}
+                        onChange={(e) => editColumn(i, { type: e.target.value as Column['type'] })}
+                      >
+                        {['text', 'number', 'date', 'dropdown'].map((t) => (
+                          <option key={t}>{t}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={'Delete column ' + c.label}
+                        onClick={() => setColumns(columns.filter((x) => x.id !== c.id))}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                      {c.type === 'dropdown' && (
+                        <input
+                          className="psheet-options"
+                          aria-label={'Choices for ' + c.label}
+                          value={c.options.join(', ')}
+                          placeholder="Choices, separated by commas"
+                          onChange={(e) =>
+                            editColumn(i, {
+                              options: e.target.value.split(',').map((x) => x.trim()),
+                            })
+                          }
+                        />
+                      )}
+                    </>
+                  ) : (
+                    <span className="psheet-type">{c.type}</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          <form
+            className="psheet-add"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const label = newColumn.trim();
+              if (!label) return;
+              if (columns.some((c) => c.label.trim().toLowerCase() === label.toLowerCase())) {
+                setError(`A column called “${label}” already exists. Choose another name.`);
+                return;
+              }
+              setError('');
+              setColumns([
+                ...columns,
+                { ...base('custom-' + crypto.randomUUID(), label), pinned: false },
+              ]);
+              setNewColumn('');
+            }}
+          >
+            <input
+              aria-label="New column name"
+              placeholder="New column, e.g. Shelf, Colour, Supplier code"
+              value={newColumn}
+              onChange={(e) => setNewColumn(e.target.value)}
+            />
+            <button className="btn btn-small" disabled={!newColumn.trim()}>
+              <Plus size={15} /> Add column
+            </button>
+          </form>
+          <div className="psheet-columns-foot">
             <button
-              className="btn"
+              type="button"
+              className="btn btn-small"
               onClick={() =>
                 setColumns([
                   ...defaults,
@@ -382,96 +432,107 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
             >
               Restore defaults
             </button>
-            <button className="btn btn-primary" onClick={() => void saveColumns()}>
-              Save column layout
+            <button
+              type="button"
+              className="btn btn-primary btn-small"
+              onClick={() => void saveColumns()}
+            >
+              Save columns
             </button>
           </div>
         </div>
       )}
-      <div className="admin-toolbar">
-        <span>{selected.length} selected</span>
-        <select
-          aria-label="Fill column"
-          value={selectedFillColumn ?? ''}
-          onChange={(e) => setFillColumn(e.target.value)}
-        >
-          {fillOptions.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.label}
-            </option>
-          ))}
-        </select>
-        <input
-          aria-label="Fill value"
-          value={fillValue}
-          onChange={(e) => setFillValue(e.target.value)}
-          placeholder="Value for selected rows"
-        />
-        <button
-          className="btn"
-          disabled={!selected.length || !selectedFillColumn || busy}
-          onClick={fill}
-        >
-          Fill selected rows
-        </button>
-      </div>
       {error && (
         <p role="alert" className="form-error">
           {error}
         </p>
       )}
+      {review && (
+        <div className="psheet-review" role="region" aria-label="Review changes">
+          <div>
+            <b>
+              Save {changedCount} {changedCount === 1 ? 'change' : 'changes'}?
+            </b>
+            <ul>
+              {filledNewRows.map((row, n) => (
+                <li key={row.key}>
+                  <b>New model {row.cells.name?.trim() || `row ${n + 1}`}</b> will be created as a
+                  draft
+                </li>
+              ))}
+              {Object.entries(changes).map(([id, fields]) => (
+                <li key={id}>
+                  <b>{items.find((p) => p.id === id)?.sku}</b>{' '}
+                  {Object.entries(fields)
+                    .map(
+                      ([k, v]) => `${columns.find((c) => c.id === k)?.label} → ${v || '(empty)'}`,
+                    )
+                    .join(' · ')}
+                </li>
+              ))}
+            </ul>
+            <small>
+              A changed SKU keeps the old code for imports and history. Stock stays linked to the
+              original pieces.
+            </small>
+          </div>
+          <div className="psheet-review-actions">
+            <button type="button" className="btn btn-small" onClick={() => setReview(false)}>
+              Keep editing
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-small"
+              disabled={busy}
+              onClick={() => void save()}
+            >
+              {busy ? 'Saving…' : 'Save changes'}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="table-wrap product-sheet">
         <table>
           <thead>
             <tr>
-              <th>
-                <input
-                  aria-label="Select all visible products"
-                  type="checkbox"
-                  checked={items.length > 0 && selected.length === items.length}
-                  onChange={(e) => setSelected(e.target.checked ? items.map((p) => p.id) : [])}
-                />
-              </th>
-              {visible.map((c) => (
-                <th key={c.id} style={{ minWidth: c.width }}>
+              {visible.map((c, i) => (
+                <th
+                  key={c.id}
+                  style={{
+                    minWidth: c.width,
+                    ...(i < 2 ? { position: 'sticky', left: pinnedLeft(i) } : {}),
+                  }}
+                >
                   {c.label}
                 </th>
               ))}
               <th>Available</th>
+              <th className="psheet-rowact">
+                <span className="psheet-sr">Row actions</span>
+              </th>
             </tr>
           </thead>
           <tbody>
             {items.map((p, r) => (
               <tr key={p.id}>
-                <td>
-                  <input
-                    type="checkbox"
-                    aria-label={'Select ' + p.name}
-                    checked={selected.includes(p.id)}
-                    onChange={(e) =>
-                      setSelected(
-                        e.target.checked
-                          ? [...selected, p.id]
-                          : selected.filter((id) => id !== p.id),
-                      )
-                    }
-                  />
-                </td>
                 {visible.map((c, i) => {
                   const current = changes[p.id]?.[c.id] ?? value(p, c.id);
+                  const cell = `${r}:${i}`;
                   return (
                     <td
                       key={c.id}
                       className={changes[p.id]?.[c.id] !== undefined ? 'sheet-changed' : ''}
                       style={{
                         minWidth: c.width,
-                        ...(c.pinned ? { position: 'sticky', left: i === 0 ? 0 : undefined } : {}),
+                        ...(i < 2 ? { position: 'sticky', left: pinnedLeft(i) } : {}),
                       }}
                     >
                       {c.type === 'dropdown' ? (
                         <select
                           aria-label={p.sku + ' ' + c.label}
+                          data-sheet-cell={cell}
                           value={current}
+                          onKeyDown={(e) => moveFocus(e, r, i)}
                           onChange={(e) => update(p.id, c.id, e.target.value)}
                         >
                           <option value="">—</option>
@@ -482,9 +543,12 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
                       ) : (
                         <input
                           aria-label={p.sku + ' ' + c.label}
+                          data-sheet-cell={cell}
                           type={c.type === 'date' ? 'date' : 'text'}
                           inputMode={c.type === 'number' ? 'decimal' : undefined}
+                          className={c.type === 'number' ? 'num' : undefined}
                           value={current}
+                          onKeyDown={(e) => moveFocus(e, r, i)}
                           onPaste={(e) => paste(e, r, i)}
                           onChange={(e) => update(p.id, c.id, e.target.value)}
                         />
@@ -492,33 +556,90 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
                     </td>
                   );
                 })}
-                <td>{p.available}</td>
+                <td className="num">{p.available}</td>
+                <td className="psheet-rowact">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`${p.published ? 'Archive' : 'Delete'} ${p.sku}`}
+                    title={p.published ? 'Hide from the shop (reversible)' : 'Delete this draft'}
+                    onClick={() => void removeRow(p)}
+                  >
+                    {p.published ? <Archive size={15} /> : <Trash2 size={15} />}
+                  </button>
+                </td>
               </tr>
             ))}
+            {newRows.map((row, n) => {
+              const r = items.length + n;
+              return (
+                <tr key={row.key} className="psheet-newrow">
+                  {visible.map((c, i) => (
+                    <td
+                      key={c.id}
+                      className={row.cells[c.id]?.trim() ? 'sheet-changed' : ''}
+                      style={{
+                        minWidth: c.width,
+                        ...(i < 2 ? { position: 'sticky', left: pinnedLeft(i) } : {}),
+                      }}
+                    >
+                      {c.type === 'dropdown' ? (
+                        <select
+                          aria-label={`New row ${n + 1} ${c.label}`}
+                          data-sheet-cell={`${r}:${i}`}
+                          value={row.cells[c.id] ?? ''}
+                          onKeyDown={(e) => moveFocus(e, r, i)}
+                          onChange={(e) => setNewCell(row.key, c.id, e.target.value)}
+                        >
+                          <option value="">—</option>
+                          {c.options.map((o) => (
+                            <option key={o}>{o}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          aria-label={`New row ${n + 1} ${c.label}`}
+                          data-sheet-cell={`${r}:${i}`}
+                          type={c.type === 'date' ? 'date' : 'text'}
+                          inputMode={c.type === 'number' ? 'decimal' : undefined}
+                          className={c.type === 'number' ? 'num' : undefined}
+                          placeholder={c.id === 'sku' ? 'Auto' : c.id === 'name' ? 'New model' : ''}
+                          value={row.cells[c.id] ?? ''}
+                          onKeyDown={(e) => moveFocus(e, r, i)}
+                          onPaste={(e) => paste(e, r, i)}
+                          onChange={(e) => setNewCell(row.key, c.id, e.target.value)}
+                        />
+                      )}
+                    </td>
+                  ))}
+                  <td className="num">—</td>
+                  <td className="psheet-rowact">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`Remove new row ${n + 1}`}
+                      title="Remove this new row"
+                      onClick={() => setNewRows((old) => old.filter((x) => x.key !== row.key))}
+                    >
+                      <X size={15} />
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
-      {review && (
-        <div className="notice">
-          <div>
-            <b>Save changes to {changedCount} products?</b>
-            <p>
-              SKU changes retain the old code for import and history. Stock counts stay linked to
-              the original pieces.
-            </p>
-            {Object.entries(changes).map(([id, fields]) => (
-              <p key={id}>
-                {items.find((p) => p.id === id)?.sku}:{' '}
-                {Object.entries(fields)
-                  .map(([k, v]) => columns.find((c) => c.id === k)?.label + ' → ' + v)
-                  .join(', ')}
-              </p>
-            ))}
-          </div>
-          <button className="btn btn-primary" disabled={busy} onClick={() => void save()}>
-            Save changes
-          </button>
-        </div>
+      <div className="psheet-foot">
+        <button type="button" className="btn btn-small" onClick={addRow}>
+          <Plus size={15} /> Add row
+        </button>
+        <span className="muted">
+          A new row becomes a draft model; only what you type is saved, the rest stays missing.
+        </span>
+      </div>
+      {!items.length && !newRows.length && (
+        <p className="muted">No products match the filters above. Use Add row to create one.</p>
       )}
     </section>
   );

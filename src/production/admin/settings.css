@@ -1,0 +1,181 @@
+/* Settings: section nav, form fields and the small helpers its sheets share. */
+.admin-workspace .set-page .settings-nav {
+  align-items: center;
+}
+.admin-workspace .set-page .settings-nav .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.admin-workspace .set-nav-end {
+  margin-left: auto;
+}
+.set-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn-text);
+}
+.set-page .panel {
+  margin-bottom: 16px;
+}
+.set-panel {
+  display: grid;
+  gap: 14px;
+}
+.set-head h2,
+.set-head p {
+  margin: 0;
+}
+.set-head p {
+  margin-top: 4px;
+  max-width: 70ch;
+  font-size: 13px;
+}
+.set-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px 14px;
+}
+.set-fields label,
+.set-inline {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.admin-workspace .set-fields input,
+.admin-workspace .set-inline input {
+  height: 38px;
+  box-sizing: border-box;
+  font-size: 13.5px;
+  font-weight: 400;
+}
+.set-save {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.set-inline {
+  flex: 1 1 260px;
+  max-width: 360px;
+}
+.set-save-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.set-rowact {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
+}
+.admin-workspace .psheet .csheet td.set-rowact {
+  display: table-cell;
+  text-align: right;
+}
+.admin-workspace .psheet .csheet td.set-rowact > * {
+  vertical-align: middle;
+  margin-left: 4px;
+}
+.admin-workspace .psheet .csheet td.set-order {
+  white-space: nowrap;
+}
+.set-order span {
+  display: inline-block;
+  min-width: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.set-thumb {
+  display: inline-block;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 6px;
+  vertical-align: middle;
+}
+.set-thumb > * {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.set-picker {
+  margin: 0 14px 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+  display: grid;
+  gap: 8px;
+}
+.set-picker .search-input {
+  max-width: 420px;
+}
+.set-picker ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.set-picker li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 13px;
+}
+.set-colrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.set-colnote {
+  margin: 0;
+  font-size: 12.5px;
+}
+.admin-workspace .psheet-foot select {
+  width: auto;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.admin-workspace .psheet-bar > p {
+  flex: 1 1 320px;
+  max-width: 80ch;
+}
+@media (max-width: 720px) {
+  .admin-workspace .set-nav-end {
+    margin-left: 0;
+  }
+  .set-save-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .set-inline {
+    max-width: none;
+  }
+}
+.admin-workspace .set-colrow {
+  flex-direction: row;
+  align-items: center;
+  margin: 0;
+}
+.admin-workspace .set-colrow input {
+  width: auto;
+  height: auto;
+  margin: 0;
+}

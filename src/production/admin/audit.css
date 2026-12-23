@@ -1,0 +1,211 @@
+/* Shared by the Audit logs, Tally sync and Team & codes sheets. Colours come only from the
+   .admin-workspace theme variables, so both themes work. */
+.admin-workspace .kit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.admin-workspace .kit-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 420px;
+  min-width: 0;
+}
+.admin-workspace .kit-filters .search-input {
+  flex: 1 1 220px;
+  max-width: 320px;
+  min-width: 0;
+}
+.admin-workspace .kit-filters select,
+.admin-workspace .kit-filters input[type='date'] {
+  height: 34px;
+  padding: 0 8px;
+  font-size: 13px;
+  max-width: 190px;
+  min-width: 0;
+}
+.admin-workspace .kit-filters label.kit-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.admin-workspace .kit-bar .psheet-actions {
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.admin-workspace .kit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--info-bg);
+  color: var(--info-text);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.admin-workspace .kit-columns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+.admin-workspace .kit-columns li {
+  display: block;
+}
+.admin-workspace .kit-columns label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+.admin-workspace .kit-note {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+}
+.admin-workspace .kit-sheet th,
+.admin-workspace .kit-sheet td {
+  white-space: nowrap;
+}
+.admin-workspace .kit-sheet td.kit-wrap {
+  white-space: normal;
+  min-width: 200px;
+  max-width: 360px;
+}
+.admin-workspace .kit-sheet td small {
+  display: block;
+  color: var(--muted);
+}
+.admin-workspace .kit-sheet code {
+  font-size: 12px;
+}
+.admin-workspace .kit-sheet tr.kit-open > td {
+  background: var(--ws-hover);
+}
+.admin-workspace .kit-sheet tr.kit-detail > td {
+  white-space: normal;
+  padding: 12px 16px;
+  background: var(--surface-raised);
+}
+.admin-workspace .kit-diff {
+  width: 100%;
+  max-width: 760px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.admin-workspace .kit-diff th,
+.admin-workspace .kit-diff td {
+  padding: 6px 10px;
+  border: 1px solid var(--ws-cell-border);
+  text-align: left;
+  vertical-align: top;
+  white-space: normal;
+  word-break: break-word;
+}
+.admin-workspace .kit-diff th {
+  background: var(--ws-th-bg);
+}
+.admin-workspace .kit-diff .kit-before {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+.admin-workspace .kit-diff .kit-after {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+.admin-workspace .kit-raw summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 8px;
+}
+.admin-workspace .kit-raw pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  font-size: 12px;
+  background: var(--ws-input-bg);
+  border: 1px solid var(--ws-cell-border);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.admin-workspace .kit-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.admin-workspace .kit-pager .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.admin-workspace .kit-lock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--line);
+}
+@media (max-width: 720px) {
+  .admin-workspace .kit-filters {
+    flex-basis: 100%;
+  }
+  .admin-workspace .kit-filters .search-input {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .admin-workspace .kit-filters select,
+  .admin-workspace .kit-filters input[type='date'] {
+    flex: 1 1 130px;
+    max-width: none;
+  }
+  .admin-workspace .kit-bar .psheet-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+.admin-workspace .kit-filters label.kit-field {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  grid-template-columns: none;
+  white-space: nowrap;
+}
+.admin-workspace .kit-filters label.kit-field input {
+  width: 138px;
+}
+.admin-workspace .kit-sheet.kit-tall {
+  max-height: 420px;
+  overflow: auto;
+}
+.admin-workspace .kit-sheet td.psheet-rowact:has(.btn) {
+  width: auto;
+  text-align: right;
+}
+.admin-workspace .kit-columns label {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}

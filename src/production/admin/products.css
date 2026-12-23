@@ -1,0 +1,390 @@
+/* Products page toolbar and spreadsheet editor. Colours come only from the workspace theme tokens. */
+.ptools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.ptools-filters,
+.ptools-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.ptools-filters {
+  flex: 1 1 560px;
+}
+.admin-workspace .ptools :is(.search-input, select, .btn, .ptools-check) {
+  box-sizing: border-box;
+  height: 40px;
+  min-height: 40px;
+  margin: 0;
+  font-size: 13px;
+}
+.admin-workspace .ptools .search-input {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+.admin-workspace .ptools .search-input {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ws-input-bg);
+}
+.admin-workspace .ptools .search-input input {
+  height: 100%;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+}
+.admin-workspace .ptools select {
+  width: auto;
+  min-width: 150px;
+  padding-block: 0;
+}
+.admin-workspace .ptools .ptools-check {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.admin-workspace .ptools .ptools-check input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--red);
+}
+.admin-workspace .ptools .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+.admin-workspace .ptools .btn.is-on {
+  border-color: var(--ws-selected-border);
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+}
+.ptools-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 18px;
+  margin-bottom: 16px;
+}
+/* Secondary tools read as one joined group. */
+.ptools-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.admin-workspace .ptools-group .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 0;
+  font-size: 12.5px;
+}
+.ptools-group .btn + .btn {
+  border-left: 1px solid var(--line);
+}
+.ptools-status {
+  margin: 0;
+  font-size: 13px;
+}
+
+/* Spreadsheet editor */
+.psheet {
+  padding: 0;
+  overflow: hidden;
+}
+.psheet-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.psheet-bar p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.psheet-bar p b {
+  color: var(--text);
+}
+.psheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.admin-workspace .psheet-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.psheet-count {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+  font-weight: 700;
+}
+.psheet-columns {
+  margin: 12px 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+.psheet-columns-head,
+.psheet-columns-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.psheet-columns-foot {
+  margin-top: 10px;
+}
+.psheet-columns ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 6px 14px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+}
+.psheet-columns li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.admin-workspace .psheet-columns li > input:not([type='checkbox']) {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.admin-workspace .psheet-columns li select {
+  width: auto;
+  height: 32px;
+  padding: 0 6px;
+  font-size: 13px;
+}
+.admin-workspace .psheet-columns li .psheet-options {
+  flex-basis: 100%;
+  margin-left: 24px;
+}
+.psheet-type {
+  width: 70px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.psheet-add {
+  display: flex;
+  gap: 8px;
+}
+.admin-workspace .psheet-add input {
+  flex: 1;
+  height: 34px;
+  font-size: 13px;
+}
+.admin-workspace .psheet-add .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.psheet-review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 12px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--warn-text);
+  border-radius: 10px;
+  background: var(--warn-bg);
+  color: var(--text);
+}
+.psheet-review ul {
+  margin: 6px 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+.psheet-review small {
+  color: var(--muted);
+}
+.psheet-review-actions {
+  display: flex;
+  gap: 8px;
+}
+.admin-workspace .psheet .product-sheet {
+  max-height: 68vh;
+  overflow: auto;
+  border: 0;
+}
+.admin-workspace .psheet .product-sheet table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.admin-workspace .psheet .product-sheet th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  white-space: nowrap;
+}
+.admin-workspace .psheet .product-sheet th[style*='sticky'] {
+  z-index: 3;
+  background: var(--ws-th-bg);
+}
+.admin-workspace .psheet .product-sheet td {
+  padding: 2px;
+  background: var(--surface);
+}
+.admin-workspace .psheet .product-sheet td[style*='sticky'] {
+  background: var(--surface-raised);
+}
+.admin-workspace .psheet .product-sheet input:not([type='checkbox']),
+.admin-workspace .psheet .product-sheet select {
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  background: transparent;
+}
+.admin-workspace .psheet .product-sheet input:hover {
+  border-color: var(--line);
+}
+.admin-workspace .psheet .product-sheet input.num,
+.admin-workspace .psheet .product-sheet td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.admin-workspace .psheet .product-sheet td.sheet-changed,
+.admin-workspace .psheet .product-sheet td.sheet-changed input {
+  background: var(--ws-changed);
+}
+@media (max-width: 720px) {
+  .ptools-filters {
+    flex-basis: 100%;
+  }
+  .admin-workspace .ptools .search-input {
+    max-width: none;
+    flex-basis: 100%;
+  }
+  .ptools-main {
+    width: 100%;
+  }
+  .ptools-main .btn {
+    flex: 1;
+    justify-content: center;
+  }
+  .psheet-actions {
+    flex-wrap: wrap;
+  }
+}
+
+/* Product list table */
+.admin-workspace .table-product b {
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.admin-workspace td.nowrap {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Row actions and the add-row footer */
+.admin-workspace .psheet .product-sheet td.psheet-rowact,
+.admin-workspace .psheet .product-sheet th.psheet-rowact {
+  width: 44px;
+  min-width: 44px;
+  text-align: center;
+}
+.psheet-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.psheet-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.admin-workspace .psheet-foot .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.psheet-foot .muted {
+  font-size: 12.5px;
+}
+.admin-workspace .psheet .product-sheet tr.psheet-newrow td {
+  background: var(--surface);
+}
+
+/* Customers sheet */
+.csheet-hint,
+.psheet-note {
+  margin: 0;
+  padding: 8px 14px;
+  font-size: 12.5px;
+}
+.admin-workspace .psheet-bar .search-input {
+  flex: 1 1 260px;
+  max-width: 380px;
+}
+.admin-workspace .psheet .product-sheet td .table-customer b {
+  font-weight: 600;
+}
+/* Read-only cells keep normal padding; cells that hold an input stay flush like a spreadsheet. */
+.admin-workspace .psheet .csheet td {
+  padding: 9px 10px;
+}
+.admin-workspace .psheet .csheet td:has(> input) {
+  padding: 2px;
+}
+.admin-workspace .psheet .csheet td.psheet-rowact {
+  padding: 4px 8px;
+}

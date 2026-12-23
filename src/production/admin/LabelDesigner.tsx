@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
-import { send, request } from '../api';
+import { Plus, Redo2, RotateCcw, Undo2, X } from 'lucide-react';
+import { send } from '../api';
 import { useRole } from './shared';
-import type { LabelLayout } from './Settings';
+import './products.css';
+import './labels.css';
+
+export type LabelLayout = {
+  brand: string;
+  website: string;
+  social: string;
+  width_mm: number;
+  height_mm: number;
+  elements?: LabelElement[] | null;
+};
 
 export type LabelElement = {
   kind:
@@ -70,32 +81,50 @@ const starter = () => [
 ];
 export function cleanLayout(layout: LabelLayout): LabelLayout {
   return {
-    brand: layout.brand,
-    website: layout.website,
-    social: layout.social,
+    brand: layout.brand.trim(),
+    website: layout.website.trim(),
+    social: layout.social.trim(),
     width_mm: layout.width_mm,
     height_mm: layout.height_mm,
     elements: layout.elements ?? null,
   };
 }
+const kindLabel: Record<LabelElement['kind'], string> = {
+  barcode: 'Barcode',
+  serial: 'Barcode number',
+  logo: 'Logo',
+  brand: 'Brand',
+  website: 'Website',
+  social: 'Social line',
+  name: 'Model name',
+  sku: 'SKU',
+  series: 'Series',
+  price: 'Price',
+  sticker: 'MRP sticker',
+  text: 'Custom text',
+};
+const numberFields = [
+  ['x', 'Left', 0, 500],
+  ['y', 'Top', 0, 250],
+  ['width', 'Width', 10, 500],
+  ['height', 'Height', 10, 250],
+  ['fontSize', 'Text size', 8, 72],
+] as const;
+
 export function LabelDesigner({
   layout,
   onChange,
   onWarning,
-  onTemplate,
 }: {
   layout: LabelLayout;
   onChange: (value: LabelLayout) => void;
   onWarning: (text: string) => void;
-  onTemplate: (name: string) => void;
 }) {
   const { csrfToken } = useRole();
   const [selected, select] = useState(0),
     [kind, setKind] = useState<LabelElement['kind']>('text');
   const [preview, setPreview] = useState(''),
-    [warning, setWarning] = useState(''),
-    [name, setName] = useState('');
-  const [saved, setSaved] = useState<{ id: string; name: string; layout: LabelLayout }[]>([]);
+    [warning, setWarning] = useState('');
   const [past, setPast] = useState<LabelLayout[]>([]),
     [future, setFuture] = useState<LabelLayout[]>([]);
   const stage = useRef<HTMLDivElement>(null);
@@ -108,13 +137,6 @@ export function LabelDesigner({
     before: LabelLayout;
   } | null>(null);
   const elements = layout.elements ?? [];
-  const item = elements[selected];
-  useEffect(() => {
-    void request<{ items: typeof saved }>('/admin/label-templates').then(
-      (r) => setSaved(r.items),
-      () => {},
-    );
-  }, []);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const next = cleanLayout(layout);
@@ -150,10 +172,10 @@ export function LabelDesigner({
     setFuture([]);
     onChange(next);
   }
-  function update(changes: Partial<LabelElement>) {
+  function update(index: number, changes: Partial<LabelElement>) {
     commit({
       ...layout,
-      elements: elements.map((e, i) => (i === selected ? { ...e, ...changes } : e)),
+      elements: elements.map((e, i) => (i === index ? { ...e, ...changes } : e)),
     });
   }
   function undo() {
@@ -169,6 +191,10 @@ export function LabelDesigner({
     setPast([...past, layout]);
     onChange(future[0]);
     setFuture(future.slice(1));
+    select(0);
+  }
+  function reset() {
+    commit({ ...layout, elements: starter() });
     select(0);
   }
   function startDrag(event: PointerEvent<HTMLButtonElement>, index: number) {
@@ -221,88 +247,212 @@ export function LabelDesigner({
       drag.current = null;
     }
   }
+  const item = elements[selected];
   return (
-    <section className="label-designer">
-      <h3>Live label preview</h3>
-      <p className="muted">Sample 100001 · Drag elements or enter exact positions below.</p>
-      <div
-        className="label-design-stage"
-        ref={stage}
-        style={{ aspectRatio: layout.width_mm + '/' + layout.height_mm }}
-      >
-        {preview && <img src={preview} alt="Sample label preview" />}
-        {elements.map((e, index) => (
-          <button
-            type="button"
-            aria-label={'Select ' + e.kind + ' ' + (index + 1)}
-            key={index}
-            className={index === selected ? 'selected' : ''}
-            style={{
-              left: e.x / 5 + '%',
-              top: e.y / 2.5 + '%',
-              width: e.width / 5 + '%',
-              height: e.height / 2.5 + '%',
-              transform: `rotate(${e.rotation}deg)`,
-            }}
-            onPointerDown={(event) => startDrag(event, index)}
-            onPointerMove={move}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            onClick={() => select(index)}
-          />
-        ))}
-      </div>
-      {warning && (
-        <p role="alert" className="form-error">
-          {warning}
-        </p>
-      )}
-      <div className="billing-actions">
-        {!layout.elements && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => {
-              commit({ ...layout, elements: starter() });
-              select(0);
-            }}
-          >
-            Customize layout
+    <section className="label-designer lbl-designer" aria-label="Label designer">
+      <div className="lbl-designer-top">
+        <div>
+          <h3>Live label preview</h3>
+          <p className="muted">Sample 100001 · Drag an element, or type exact positions below.</p>
+        </div>
+        <div className="lbl-designer-tools">
+          <button type="button" className="btn btn-small" disabled={!past.length} onClick={undo}>
+            <Undo2 size={15} /> Undo
           </button>
-        )}
-        <button type="button" className="btn btn-small" disabled={!past.length} onClick={undo}>
-          Undo
-        </button>
-        <button type="button" className="btn btn-small" disabled={!future.length} onClick={redo}>
-          Redo
-        </button>
-        <button
-          type="button"
-          className="btn btn-small"
-          onClick={() => {
-            commit({ ...layout, elements: starter() });
-            select(0);
-          }}
+          <button type="button" className="btn btn-small" disabled={!future.length} onClick={redo}>
+            <Redo2 size={15} /> Redo
+          </button>
+          {layout.elements ? (
+            <button type="button" className="btn btn-small" onClick={reset}>
+              <RotateCcw size={15} /> Reset layout
+            </button>
+          ) : (
+            <button type="button" className="btn btn-primary btn-small" onClick={reset}>
+              Customize layout
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="lbl-stage-wrap">
+        <div
+          className="label-design-stage"
+          ref={stage}
+          style={{ aspectRatio: layout.width_mm + '/' + layout.height_mm }}
         >
-          Reset layout
-        </button>
+          {preview && <img src={preview} alt="Sample label preview" />}
+          {elements.map((e, index) => (
+            <button
+              type="button"
+              aria-label={'Select ' + e.kind + ' ' + (index + 1)}
+              key={index}
+              className={index === selected ? 'selected' : ''}
+              style={{
+                left: e.x / 5 + '%',
+                top: e.y / 2.5 + '%',
+                width: e.width / 5 + '%',
+                height: e.height / 2.5 + '%',
+                transform: `rotate(${e.rotation}deg)`,
+              }}
+              onPointerDown={(event) => startDrag(event, index)}
+              onPointerMove={move}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              onClick={() => select(index)}
+            />
+          ))}
+        </div>
+        {warning && (
+          <p role="alert" className="form-error">
+            {warning}
+          </p>
+        )}
       </div>
       {layout.elements && (
-        <>
-          <div className="billing-field-grid">
-            <label>
-              Add element
-              <select
-                value={kind}
-                onChange={(e) => setKind(e.target.value as LabelElement['kind'])}
-              >
-                {kinds.map((k) => (
-                  <option key={k}>{k}</option>
-                ))}
-              </select>
-            </label>
+        <div className="psheet lbl-elements">
+          <div className="table-wrap product-sheet csheet">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Element</th>
+                  {numberFields.map(([key, label]) => (
+                    <th key={key} className="num">
+                      {label}
+                    </th>
+                  ))}
+                  <th>Font</th>
+                  <th>Align</th>
+                  <th>Rotate</th>
+                  <th>Bold</th>
+                  <th className="psheet-rowact">
+                    <span className="psheet-sr">Delete</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {elements.map((e, index) => {
+                  const name = `${kindLabel[e.kind]} ${index + 1}`;
+                  return (
+                    <tr
+                      key={index}
+                      className={index === selected ? 'lbl-picked' : undefined}
+                      onFocus={() => select(index)}
+                    >
+                      <td>{index + 1}</td>
+                      <td>
+                        <b>{kindLabel[e.kind]}</b>
+                        {e.kind === 'text' && (
+                          <input
+                            aria-label={`Text of ${name}`}
+                            value={e.text}
+                            maxLength={160}
+                            placeholder="Custom text"
+                            onChange={(event) => update(index, { text: event.target.value })}
+                          />
+                        )}
+                      </td>
+                      {numberFields.map(([key, label, min, max]) => (
+                        <td key={key}>
+                          <input
+                            className="num"
+                            type="number"
+                            min={min}
+                            max={max}
+                            aria-label={`${label} of ${name}`}
+                            value={e[key]}
+                            onChange={(event) =>
+                              update(index, { [key]: Number(event.target.value) })
+                            }
+                          />
+                        </td>
+                      ))}
+                      <td>
+                        <select
+                          aria-label={`Font of ${name}`}
+                          value={e.font}
+                          onChange={(event) =>
+                            update(index, { font: event.target.value as LabelElement['font'] })
+                          }
+                        >
+                          {['Arial', 'Georgia', 'Courier New'].map((font) => (
+                            <option key={font}>{font}</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>
+                        <select
+                          aria-label={`Alignment of ${name}`}
+                          value={e.align}
+                          onChange={(event) =>
+                            update(index, { align: event.target.value as LabelElement['align'] })
+                          }
+                        >
+                          <option value="start">Left</option>
+                          <option value="middle">Centre</option>
+                          <option value="end">Right</option>
+                        </select>
+                      </td>
+                      <td>
+                        <select
+                          aria-label={`Rotation of ${name}`}
+                          value={e.rotation}
+                          onChange={(event) =>
+                            update(index, { rotation: Number(event.target.value) })
+                          }
+                        >
+                          {[0, 90, 180, 270].map((r) => (
+                            <option key={r} value={r}>
+                              {r}°
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="lbl-check">
+                        <input
+                          type="checkbox"
+                          aria-label={`Bold ${name}`}
+                          checked={e.bold}
+                          onChange={(event) => update(index, { bold: event.target.checked })}
+                        />
+                      </td>
+                      <td className="psheet-rowact">
+                        {e.kind !== 'barcode' && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Remove ${name}`}
+                            onClick={() => {
+                              commit({
+                                ...layout,
+                                elements: elements.filter((_, i) => i !== index),
+                              });
+                              select(Math.max(0, index - 1));
+                            }}
+                          >
+                            <X size={15} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="psheet-foot">
+            <select
+              aria-label="Element to add"
+              value={kind}
+              onChange={(e) => setKind(e.target.value as LabelElement['kind'])}
+            >
+              {kinds.map((k) => (
+                <option key={k} value={k}>
+                  {kindLabel[k]}
+                </option>
+              ))}
+            </select>
             <button
-              className="btn"
+              className="btn btn-small"
               type="button"
               disabled={
                 elements.length >= 30 ||
@@ -313,141 +463,15 @@ export function LabelDesigner({
                 select(elements.length);
               }}
             >
-              Add element
+              <Plus size={15} /> Add row
             </button>
-            <label>
-              Edit element
-              <select value={selected} onChange={(e) => select(Number(e.target.value))}>
-                {elements.map((e, i) => (
-                  <option key={i} value={i}>
-                    {i + 1}. {e.kind}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              className="btn"
-              type="button"
-              disabled={!item || item.kind === 'barcode'}
-              onClick={() => {
-                commit({ ...layout, elements: elements.filter((_, i) => i !== selected) });
-                select(Math.max(0, selected - 1));
-              }}
-            >
-              Remove chosen element
-            </button>
+            <span className="muted">
+              {item ? `Editing ${kindLabel[item.kind]} ${selected + 1}. ` : ''}
+              The barcode is the one thing a label needs, so it cannot be removed.
+            </span>
           </div>
-          {item && (
-            <div className="billing-field-grid">
-              {item.kind === 'text' && (
-                <label>
-                  Custom text
-                  <input
-                    value={item.text}
-                    maxLength={160}
-                    onChange={(e) => update({ text: e.target.value })}
-                  />
-                </label>
-              )}
-              {(['x', 'y', 'width', 'height', 'fontSize'] as const).map((key) => (
-                <label key={key}>
-                  {
-                    {
-                      x: 'Left',
-                      y: 'Top',
-                      width: 'Width',
-                      height: 'Height',
-                      fontSize: 'Text size',
-                    }[key]
-                  }
-                  <input
-                    type="number"
-                    min={key === 'x' || key === 'y' ? 0 : key === 'fontSize' ? 8 : 10}
-                    max={key === 'fontSize' ? 72 : key === 'y' || key === 'height' ? 250 : 500}
-                    value={item[key]}
-                    onChange={(e) => update({ [key]: Number(e.target.value) })}
-                  />
-                </label>
-              ))}
-              <label>
-                Font
-                <select
-                  value={item.font}
-                  onChange={(e) => update({ font: e.target.value as LabelElement['font'] })}
-                >
-                  {['Arial', 'Georgia', 'Courier New'].map((font) => (
-                    <option key={font}>{font}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Alignment
-                <select
-                  value={item.align}
-                  onChange={(e) => update({ align: e.target.value as LabelElement['align'] })}
-                >
-                  <option value="start">Left</option>
-                  <option value="middle">Centre</option>
-                  <option value="end">Right</option>
-                </select>
-              </label>
-              <label>
-                Rotation
-                <select
-                  value={item.rotation}
-                  onChange={(e) => update({ rotation: Number(e.target.value) })}
-                >
-                  {[0, 90, 180, 270].map((r) => (
-                    <option key={r}>{r}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={item.bold}
-                  onChange={(e) => update({ bold: e.target.checked })}
-                />
-                Bold
-              </label>
-            </div>
-          )}
-        </>
+        </div>
       )}
-      <div className="billing-field-grid">
-        <label>
-          Save as template (optional)
-          <input
-            value={name}
-            maxLength={100}
-            onChange={(e) => {
-              setName(e.target.value);
-              onTemplate(e.target.value);
-            }}
-            placeholder="e.g. 50 mm thermal"
-          />
-        </label>
-        <label>
-          Load saved template
-          <select
-            defaultValue=""
-            onChange={(e) => {
-              const found = saved.find((t) => t.id === e.target.value);
-              if (found) {
-                commit(cleanLayout(found.layout));
-                select(0);
-              }
-            }}
-          >
-            <option value="">Choose template</option>
-            {saved.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
     </section>
   );
 }

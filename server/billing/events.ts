@@ -15,15 +15,38 @@ const string = (minLength: number, maxLength: number) => ({
   maxLength,
   ...(minLength ? { pattern: '\\S' } : {}),
 });
+/** Free text that may be blank or missing. */
+const optionalText = (maxLength: number) => ({ type: ['string', 'null'], maxLength });
+const customFieldsSchema = {
+  type: 'object',
+  maxProperties: 30,
+  propertyNames: { pattern: '^[A-Za-z0-9_-]{1,80}$' },
+  additionalProperties: { type: 'string', maxLength: 500 },
+};
+
+const scopeTables = {
+  events: 'billing_events',
+  stock: 'billing_event_stock',
+  expenses: 'billing_event_expenses',
+} as const;
+type Scope = keyof typeof scopeTables;
+type CustomFields = Record<string, string>;
+/** Merges edited values into stored ones; a blank value removes the key. */
+function mergeFields(stored: CustomFields | null, edits: CustomFields) {
+  const next = { ...stored, ...edits };
+  for (const key of Object.keys(next)) if (!next[key].trim()) delete next[key];
+  return next;
+}
 const shape = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
   type: 'object',
   properties,
   required,
   additionalProperties: false,
 });
+const scopeParams = shape({ scope: { enum: ['events', 'stock', 'expenses'] } });
 const params = shape({ id: uuid });
 const eventColumns =
-  'id,name,event_date::text AS event_date,cash_float_paise,created_by,created_at,closed_by,closed_at,closing';
+  'id,name,event_date::text AS event_date,cash_float_paise,created_by,created_at,closed_by,closed_at,closing,custom_fields';
 
 type Stock = {
   product_id: string;
@@ -42,6 +65,7 @@ type Closing = {
   cashDifference: number;
   upiDifference: number;
   note: string;
+  uncounted?: string[];
   countedStock: Record<string, number>;
   returnedSerials?: Record<string, string[]>;
   missingUnits?: EventUnit[];
@@ -49,8 +73,8 @@ type Closing = {
 };
 type Event = {
   id: string;
-  name: string;
-  event_date: string;
+  name: string | null;
+  event_date: string | null;
   cash_float_paise: number;
   closed_at: Date | null;
   closing: Closing | null;
@@ -62,23 +86,40 @@ type SaleItem = {
   unit_price_paise: number;
   line_total_paise: number;
 };
-type StockEntry = { productId: string; quantity: number; serialCodes?: string[] };
+type StockEntry = {
+  productId: string;
+  quantity: number;
+  serialCodes?: string[];
+  customFields?: CustomFields;
+};
 type Action =
   | ({ kind: 'stock' } & StockEntry)
   | { kind: 'stock-batch'; items: StockEntry[] }
-  | { kind: 'expense'; description: string; amountPaise: number; method: 'cash' | 'upi' }
-  | { kind: 'cash-adjustment'; direction: 'in' | 'out'; amountPaise: number; reason: string }
-  | { kind: 'stock-release'; serialCode: string; reason: string }
+  | {
+      kind: 'expense';
+      description?: string | null;
+      amountPaise: number;
+      method: 'cash' | 'upi';
+      customFields?: CustomFields;
+    }
+  | {
+      kind: 'cash-adjustment';
+      direction: 'in' | 'out';
+      amountPaise: number;
+      reason?: string | null;
+    }
+  | { kind: 'stock-release'; serialCode: string; reason?: string | null }
+  | { kind: 'stock-remove'; productId: string; reason?: string | null }
   | {
       kind: 'close';
-      cashPaise: number;
-      upiPaise: number;
-      cardPaise?: number;
-      note: string;
+      cashPaise?: number | null;
+      upiPaise?: number | null;
+      cardPaise?: number | null;
+      note?: string | null;
       countedStock: Record<string, number>;
       returnedSerials?: Record<string, string[]>;
       missingSerials?: string[];
-      missingReason?: string;
+      missingReason?: string | null;
     };
 
 function conflict(message: string): never {
@@ -91,6 +132,21 @@ const serialCodesSchema = {
   uniqueItems: true,
   items: { type: 'string', minLength: 1, maxLength: 80 },
 };
+
+type SheetColumn = {
+  id: string;
+  label: string;
+  type: 'text' | 'number' | 'date';
+  visible: boolean;
+};
+type SheetSettings = { columns: SheetColumn[]; hidden: string[] };
+async function sheetSettings(client: Pool | PoolClient, scope: Scope): Promise<SheetSettings> {
+  const { rows } = await client.query<{ settings: Partial<SheetSettings> }>(
+    'SELECT settings FROM billing_event_sheet_settings WHERE scope=$1',
+    [scope],
+  );
+  return { columns: rows[0]?.settings.columns ?? [], hidden: rows[0]?.settings.hidden ?? [] };
+}
 
 export async function lockOpenEvent(client: PoolClient, id: string) {
   const result = await client.query<Event>('SELECT * FROM billing_events WHERE id=$1 FOR UPDATE', [
@@ -289,51 +345,65 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
       const result = await pool.query(
         `SELECT e.id,e.name,e.event_date::text,e.closed_at FROM billing_events e
          JOIN billing_event_sellers a ON a.event_id=e.id WHERE a.seller_id=$1 AND e.closed_at IS NULL
-         ORDER BY e.event_date DESC,e.name`,
+         ORDER BY e.event_date DESC NULLS LAST,e.name`,
         [session.user.id],
       );
       return { items: result.rows };
     }
     const result = await pool.query(
-      `SELECT ${eventColumns} FROM billing_events
-       ORDER BY closed_at IS NULL DESC,event_date DESC,created_at DESC`,
+      `SELECT ${eventColumns},
+         COALESCE((SELECT sum(taken)::int FROM billing_event_stock WHERE event_id=billing_events.id),0) AS cars_taken,
+         COALESCE((SELECT sum(total_paise)::int FROM billing_invoices WHERE event_id=billing_events.id),0) AS sales_paise
+       FROM billing_events
+       ORDER BY closed_at IS NULL DESC,event_date DESC NULLS LAST,created_at DESC`,
     );
     return { items: result.rows };
   });
-  app.post<{ Body: { id: string; name: string; eventDate: string; cashFloatPaise: number } }>(
+  app.post<{
+    Body: {
+      id: string;
+      name?: string | null;
+      eventDate?: string | null;
+      cashFloatPaise?: number;
+      customFields?: CustomFields;
+    };
+  }>(
     '/api/admin/events',
     {
       schema: {
         tags,
-        body: shape({
-          id: uuid,
-          name: string(2, 120),
-          eventDate: { type: 'string', format: 'date' },
-          cashFloatPaise: amount,
-        }),
+        body: shape(
+          {
+            id: uuid,
+            name: optionalText(120),
+            eventDate: { type: ['string', 'null'], format: 'date' },
+            cashFloatPaise: amount,
+            customFields: customFieldsSchema,
+          },
+          ['id'],
+        ),
       },
     },
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
       const b = request.body;
-      if (b.name.trim().length < 2)
-        return reply.code(400).send({ error: { message: 'Enter an event name.' } });
       await pool.query(
         `WITH created AS (
-           INSERT INTO billing_events(id,name,event_date,cash_float_paise,created_by)
-           VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING RETURNING id
+           INSERT INTO billing_events(id,name,event_date,cash_float_paise,created_by,custom_fields)
+           VALUES($1,$2,$3,$4,$5,$8) ON CONFLICT(id) DO NOTHING RETURNING id
          )
          INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
          SELECT $6,$5,'event.created',id,$7 FROM created`,
         [
           b.id,
-          b.name.trim(),
-          b.eventDate,
-          b.cashFloatPaise,
+          b.name?.trim() || null,
+          b.eventDate || null,
+          b.cashFloatPaise ?? 0,
           session.user.id,
           randomUUID(),
           request.id,
+          JSON.stringify(mergeFields(null, b.customFields ?? {})),
         ],
       );
       return reply.code(201).send({ id: b.id });
@@ -419,7 +489,12 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
   );
   app.patch<{
     Params: { id: string };
-    Body: { name?: string; eventDate?: string; cashFloatPaise?: number };
+    Body: {
+      name?: string | null;
+      eventDate?: string | null;
+      cashFloatPaise?: number;
+      customFields?: CustomFields;
+    };
   }>(
     '/api/admin/events/:id',
     {
@@ -431,9 +506,10 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           additionalProperties: false,
           minProperties: 1,
           properties: {
-            name: string(2, 120),
-            eventDate: { type: 'string', format: 'date' },
+            name: optionalText(120),
+            eventDate: { type: ['string', 'null'], format: 'date' },
             cashFloatPaise: amount,
+            customFields: customFieldsSchema,
           },
         },
       },
@@ -454,9 +530,18 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           await client.query('ROLLBACK');
           return reply.code(404).send({ error: { message: 'Event not found.' } });
         }
+        const given = (key: 'name' | 'eventDate') => Object.hasOwn(request.body, key);
         const next = {
-          name: request.body.name?.trim() || before.name,
-          eventDate: request.body.eventDate || before.event_date.slice(0, 10),
+          name: given('name') ? request.body.name?.trim() || null : before.name,
+          eventDate: given('eventDate')
+            ? request.body.eventDate || null
+            : (before.event_date?.slice(0, 10) ?? null),
+          customFields: request.body.customFields
+            ? mergeFields(
+                (before as unknown as { custom_fields: CustomFields }).custom_fields,
+                request.body.customFields,
+              )
+            : (before as unknown as { custom_fields: CustomFields }).custom_fields,
           cashFloatPaise: request.body.cashFloatPaise ?? before.cash_float_paise,
           closing: before.closing && {
             ...before.closing,
@@ -467,8 +552,15 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           },
         };
         await client.query(
-          'UPDATE billing_events SET name=$2,event_date=$3,cash_float_paise=$4,closing=$5 WHERE id=$1',
-          [request.params.id, next.name, next.eventDate, next.cashFloatPaise, next.closing],
+          'UPDATE billing_events SET name=$2,event_date=$3,cash_float_paise=$4,closing=$5,custom_fields=$6 WHERE id=$1',
+          [
+            request.params.id,
+            next.name,
+            next.eventDate,
+            next.cashFloatPaise,
+            next.closing,
+            JSON.stringify(next.customFields),
+          ],
         );
         await client.query(
           `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
@@ -489,6 +581,312 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         client.release();
       }
       return { saved: true };
+    },
+  );
+  app.delete<{ Params: { id: string } }>(
+    '/api/admin/events/:id',
+    { schema: { tags, params } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query('SELECT id FROM billing_events WHERE id=$1 FOR UPDATE', [
+          request.params.id,
+        ]);
+        if (!found.rowCount) {
+          await client.query('ROLLBACK');
+          return reply.code(404).send({ error: { message: 'Event not found.' } });
+        }
+        const used = await client.query(
+          `SELECT (SELECT count(*) FROM billing_event_stock WHERE event_id=$1)
+                + (SELECT count(*) FROM billing_invoices WHERE event_id=$1)
+                + (SELECT count(*) FROM billing_event_expenses WHERE event_id=$1)
+                + (SELECT count(*) FROM billing_event_cash_adjustments WHERE event_id=$1) AS n`,
+          [request.params.id],
+        );
+        if (Number(used.rows[0].n))
+          conflict('This event already has stock, bills, expenses or cash entries, so it is kept.');
+        await client.query('DELETE FROM billing_event_sellers WHERE event_id=$1', [
+          request.params.id,
+        ]);
+        await client.query('DELETE FROM billing_events WHERE id=$1', [request.params.id]);
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
+           VALUES($1,$2,'event.deleted',$3,$4)`,
+          [randomUUID(), session.user.id, request.params.id, request.id],
+        );
+        await client.query('COMMIT');
+        return { deleted: true };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  );
+  app.get<{ Params: { scope: Scope } }>(
+    '/api/admin/event-columns/:scope',
+    { schema: { tags, params: scopeParams } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      return reply
+        .header('Cache-Control', 'no-store')
+        .send(await sheetSettings(pool, request.params.scope));
+    },
+  );
+  app.put<{ Params: { scope: Scope }; Body: SheetSettings }>(
+    '/api/admin/event-columns/:scope',
+    {
+      schema: {
+        tags,
+        params: scopeParams,
+        body: shape({
+          columns: {
+            type: 'array',
+            maxItems: 30,
+            items: shape({
+              id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' },
+              label: { type: 'string', minLength: 1, maxLength: 60, pattern: '\\S' },
+              type: { enum: ['text', 'number', 'date'] },
+              visible: { type: 'boolean' },
+            }),
+          },
+          hidden: { type: 'array', maxItems: 60, items: { type: 'string', maxLength: 80 } },
+        }),
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
+      if (!session) return reply;
+      const scope = request.params.scope;
+      const columns = request.body.columns.map((column) => ({
+        ...column,
+        label: column.label.trim().replace(/\s+/g, ' '),
+      }));
+      if (new Set(columns.map((column) => column.id)).size !== columns.length)
+        return reply.code(400).send({ error: { message: 'Column IDs must be unique.' } });
+      if (new Set(columns.map((column) => column.label.toLowerCase())).size !== columns.length)
+        return reply.code(400).send({ error: { message: 'Give each column a different name.' } });
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const before = await sheetSettings(client, scope);
+        const removed = before.columns
+          .map((column) => column.id)
+          .filter((id) => !columns.some((column) => column.id === id));
+        await client.query('UPDATE billing_event_sheet_settings SET settings=$2 WHERE scope=$1', [
+          scope,
+          JSON.stringify({ columns, hidden: request.body.hidden }),
+        ]);
+        // Deleting a column deletes its values, so a later column with the same ID starts empty.
+        if (removed.length)
+          await client.query(
+            `UPDATE ${scopeTables[scope]} SET custom_fields=custom_fields - $1::text[]
+             WHERE custom_fields ?| $1::text[]`,
+            [removed],
+          );
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+           VALUES($1,$2,'event.columns_changed',NULL,$3,$4)`,
+          [
+            randomUUID(),
+            session.user.id,
+            request.id,
+            JSON.stringify({ scope, before, after: request.body }),
+          ],
+        );
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+      return { columns, hidden: request.body.hidden };
+    },
+  );
+  app.put<{
+    Params: { id: string };
+    Body: { rows: { productId: string; customFields: CustomFields }[] };
+  }>(
+    '/api/admin/events/:id/stock-fields',
+    {
+      schema: {
+        tags,
+        params,
+        body: shape({
+          rows: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 500,
+            items: shape({ productId: uuid, customFields: customFieldsSchema }),
+          },
+        }),
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const row of request.body.rows) {
+          const found = await client.query<{ custom_fields: CustomFields }>(
+            'SELECT custom_fields FROM billing_event_stock WHERE event_id=$1 AND product_id=$2 FOR UPDATE',
+            [request.params.id, row.productId],
+          );
+          if (!found.rowCount) conflict('That product is not on this event.');
+          await client.query(
+            'UPDATE billing_event_stock SET custom_fields=$3 WHERE event_id=$1 AND product_id=$2',
+            [
+              request.params.id,
+              row.productId,
+              JSON.stringify(mergeFields(found.rows[0].custom_fields, row.customFields)),
+            ],
+          );
+        }
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+           VALUES($1,$2,'event.stock_fields',$3,$4,$5)`,
+          [
+            randomUUID(),
+            session.user.id,
+            request.params.id,
+            request.id,
+            JSON.stringify(request.body.rows),
+          ],
+        );
+        await client.query('COMMIT');
+        return { saved: true };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  );
+  const expenseParams = shape({ id: uuid, expenseId: uuid });
+  type ExpenseParams = { id: string; expenseId: string };
+  app.patch<{
+    Params: ExpenseParams;
+    Body: {
+      description?: string | null;
+      amountPaise?: number;
+      method?: 'cash' | 'upi';
+      customFields?: CustomFields;
+    };
+  }>(
+    '/api/admin/events/:id/expenses/:expenseId',
+    {
+      schema: {
+        tags,
+        params: expenseParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            description: optionalText(200),
+            amountPaise: { ...amount, minimum: 1 },
+            method: { enum: ['cash', 'upi'] },
+            customFields: customFieldsSchema,
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await lockOpenEvent(client, request.params.id);
+        const found = await client.query<{
+          description: string | null;
+          amount_paise: number;
+          method: string;
+          custom_fields: CustomFields;
+        }>('SELECT * FROM billing_event_expenses WHERE id=$1 AND event_id=$2 FOR UPDATE', [
+          request.params.expenseId,
+          request.params.id,
+        ]);
+        const before = found.rows[0];
+        if (!before) conflict('Expense not found.');
+        const b = request.body;
+        await client.query(
+          'UPDATE billing_event_expenses SET description=$3,amount_paise=$4,method=$5,custom_fields=$6 WHERE id=$1 AND event_id=$2',
+          [
+            request.params.expenseId,
+            request.params.id,
+            Object.hasOwn(b, 'description') ? b.description?.trim() || null : before.description,
+            b.amountPaise ?? before.amount_paise,
+            b.method ?? before.method,
+            JSON.stringify(
+              b.customFields
+                ? mergeFields(before.custom_fields, b.customFields)
+                : before.custom_fields,
+            ),
+          ],
+        );
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+           VALUES($1,$2,'event.expense_edited',$3,$4,$5)`,
+          [
+            randomUUID(),
+            session.user.id,
+            request.params.id,
+            request.id,
+            JSON.stringify({ expenseId: request.params.expenseId, before, after: b }),
+          ],
+        );
+        await client.query('COMMIT');
+        return { saved: true };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  );
+  app.delete<{ Params: ExpenseParams }>(
+    '/api/admin/events/:id/expenses/:expenseId',
+    { schema: { tags, params: expenseParams } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await lockOpenEvent(client, request.params.id);
+        const removed = await client.query(
+          'DELETE FROM billing_event_expenses WHERE id=$1 AND event_id=$2 RETURNING description,amount_paise,method',
+          [request.params.expenseId, request.params.id],
+        );
+        if (!removed.rowCount) conflict('Expense not found.');
+        await client.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
+           VALUES($1,$2,'event.expense_deleted',$3,$4,$5)`,
+          [
+            randomUUID(),
+            session.user.id,
+            request.params.id,
+            request.id,
+            JSON.stringify({ expenseId: request.params.expenseId, ...removed.rows[0] }),
+          ],
+        );
+        await client.query('COMMIT');
+        return { deleted: true };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
     },
   );
   app.get<{ Params: { id: string } }>(
@@ -523,6 +921,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
                 productId: uuid,
                 quantity,
                 serialCodes: serialCodesSchema,
+                customFields: customFieldsSchema,
               },
               ['kind', 'entryId', 'productId', 'quantity'],
             ),
@@ -533,46 +932,77 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
                 type: 'array',
                 minItems: 1,
                 maxItems: 100,
-                items: shape({ productId: uuid, quantity, serialCodes: serialCodesSchema }),
+                items: shape(
+                  {
+                    productId: uuid,
+                    quantity,
+                    serialCodes: serialCodesSchema,
+                    customFields: customFieldsSchema,
+                  },
+                  ['productId', 'quantity'],
+                ),
               },
             }),
-            shape({
-              kind: { const: 'expense' },
-              entryId: uuid,
-              description: string(2, 200),
-              amountPaise: { ...amount, minimum: 1 },
-              method: { enum: ['cash', 'upi'] },
-            }),
-            shape({
-              kind: { const: 'cash-adjustment' },
-              entryId: uuid,
-              direction: { enum: ['in', 'out'] },
-              amountPaise: { ...amount, minimum: 1 },
-              reason: string(2, 500),
-            }),
-            shape({
-              kind: { const: 'stock-release' },
-              entryId: uuid,
-              serialCode: string(1, 80),
-              reason: string(2, 500),
-            }),
+            shape(
+              {
+                kind: { const: 'expense' },
+                entryId: uuid,
+                description: optionalText(200),
+                amountPaise: { ...amount, minimum: 1 },
+                method: { enum: ['cash', 'upi'] },
+                customFields: customFieldsSchema,
+              },
+              ['kind', 'entryId', 'amountPaise', 'method'],
+            ),
+            shape(
+              {
+                kind: { const: 'cash-adjustment' },
+                entryId: uuid,
+                direction: { enum: ['in', 'out'] },
+                amountPaise: { ...amount, minimum: 1 },
+                reason: optionalText(500),
+              },
+              ['kind', 'entryId', 'direction', 'amountPaise'],
+            ),
+            shape(
+              {
+                kind: { const: 'stock-release' },
+                entryId: uuid,
+                serialCode: string(1, 80),
+                reason: optionalText(500),
+              },
+              ['kind', 'entryId', 'serialCode'],
+            ),
+            shape(
+              {
+                kind: { const: 'stock-remove' },
+                entryId: uuid,
+                productId: uuid,
+                reason: optionalText(500),
+              },
+              ['kind', 'entryId', 'productId'],
+            ),
             shape(
               {
                 kind: { const: 'close' },
                 entryId: uuid,
-                cashPaise: amount,
-                upiPaise: { ...amount, minimum: -amount.maximum },
-                cardPaise: amount,
-                note: string(0, 500),
+                cashPaise: { type: ['null', 'integer'], minimum: 0, maximum: amount.maximum },
+                upiPaise: {
+                  type: ['null', 'integer'],
+                  minimum: -amount.maximum,
+                  maximum: amount.maximum,
+                },
+                cardPaise: { type: ['null', 'integer'], minimum: 0, maximum: amount.maximum },
+                note: optionalText(500),
                 countedStock: {
                   type: 'object',
                   additionalProperties: { type: 'integer', minimum: 0, maximum: 2147483647 },
                 },
                 returnedSerials: { type: 'object', additionalProperties: serialCodesSchema },
                 missingSerials: serialCodesSchema,
-                missingReason: string(0, 500),
+                missingReason: optionalText(500),
               },
-              ['kind', 'entryId', 'cashPaise', 'upiPaise', 'note', 'countedStock'],
+              ['kind', 'entryId', 'countedStock'],
             ),
           ],
         },
@@ -587,6 +1017,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         !owner &&
         (b.kind === 'cash-adjustment' ||
           b.kind === 'stock-release' ||
+          b.kind === 'stock-remove' ||
           (b.kind === 'close' && b.missingSerials?.length))
       )
         return reply
@@ -623,22 +1054,34 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
               item.serialCodes || [],
             );
             await client.query(
-              `INSERT INTO billing_event_stock(event_id,product_id,taken) VALUES($1,$2,$3)
-               ON CONFLICT(event_id,product_id) DO UPDATE SET taken=billing_event_stock.taken+excluded.taken`,
-              [id, item.productId, item.quantity],
+              `INSERT INTO billing_event_stock(event_id,product_id,taken,custom_fields) VALUES($1,$2,$3,$4)
+               ON CONFLICT(event_id,product_id) DO UPDATE SET taken=billing_event_stock.taken+excluded.taken,
+                 custom_fields=billing_event_stock.custom_fields||excluded.custom_fields`,
+              [
+                id,
+                item.productId,
+                item.quantity,
+                JSON.stringify(mergeFields(null, item.customFields ?? {})),
+              ],
             );
           }
           auditDetails =
             b.kind === 'stock' ? { productId: b.productId, quantity: b.quantity } : { items };
         } else if (b.kind === 'expense') {
-          if (b.description.trim().length < 2) conflict('Enter an expense description.');
           await client.query(
-            'INSERT INTO billing_event_expenses(id,event_id,description,amount_paise,method,created_by) VALUES($1,$2,$3,$4,$5,$6)',
-            [b.entryId, id, b.description.trim(), b.amountPaise, b.method, actorId],
+            'INSERT INTO billing_event_expenses(id,event_id,description,amount_paise,method,created_by,custom_fields) VALUES($1,$2,$3,$4,$5,$6,$7)',
+            [
+              b.entryId,
+              id,
+              b.description?.trim() || null,
+              b.amountPaise,
+              b.method,
+              actorId,
+              JSON.stringify(mergeFields(null, b.customFields ?? {})),
+            ],
           );
         } else if (b.kind === 'cash-adjustment') {
-          const reason = b.reason.trim();
-          if (reason.length < 2) conflict('Enter a reason for moving cash.');
+          const reason = b.reason?.trim() || null;
           const deltaPaise = b.direction === 'in' ? b.amountPaise : -b.amountPaise;
           await client.query(
             'INSERT INTO billing_event_cash_adjustments(id,event_id,delta_paise,reason,created_by) VALUES($1,$2,$3,$4,$5)',
@@ -646,8 +1089,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           );
           auditDetails = { deltaPaise, reason };
         } else if (b.kind === 'stock-release') {
-          const reason = b.reason.trim();
-          if (reason.length < 2) conflict('Enter a reason for correcting event stock.');
+          const reason = b.reason?.trim() || null;
           const serial = b.serialCode.trim().toUpperCase();
           const unit = (await eventUnits(client, id)).find(
             (item) => item.serial_code.toUpperCase() === serial,
@@ -677,6 +1119,33 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
               [id, unit.product_id],
             );
           auditDetails = { serialCode: unit.serial_code, productId: unit.product_id, reason };
+        } else if (b.kind === 'stock-remove') {
+          const row = (await eventStock(client, id)).find(
+            (item) => item.product_id === b.productId,
+          );
+          if (!row) conflict('This product is not on the event.');
+          if (row.sold > 0) conflict('Cars from this line were already sold, so it is kept.');
+          const codes = (await eventUnits(client, id))
+            .filter((unit) => unit.product_id === row.product_id)
+            .map((unit) => unit.serial_code);
+          await moveStock(
+            client,
+            id,
+            row.product_id,
+            row.taken,
+            actorId,
+            row.serial_tracking ? codes : [],
+            'Event stock correction',
+          );
+          await client.query(
+            'DELETE FROM billing_event_stock WHERE event_id=$1 AND product_id=$2',
+            [id, row.product_id],
+          );
+          auditDetails = {
+            productId: row.product_id,
+            quantity: row.taken,
+            reason: b.reason ?? null,
+          };
         } else {
           const stock = await eventStock(client, id);
           if (
@@ -719,6 +1188,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             (unit) => shortages.has(unit.product_id) && !returned.has(unit.serial_code),
           );
           const missingReason = b.missingReason?.trim() || '';
+          const note = b.note?.trim() || '';
           const confirmed = new Set(b.missingSerials);
           if (shortages.size) {
             for (const [productId, row] of shortages) {
@@ -731,7 +1201,6 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
               )
                 conflict('Reserved stock has changed. Review the packing list again.');
             }
-            if (missingReason.length < 2) conflict('Enter a reason for the missing cars.');
           }
           if (
             confirmed.size !== missingUnits.length ||
@@ -740,14 +1209,21 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             conflict('Review and confirm the exact missing serials before closing.');
           const { cashSales, upiSales, cardSales, cashExpenses, upiExpenses, cashAdjustmentPaise } =
             await eventLedger(client, id);
-          const cashDifference =
-            b.cashPaise - (event.cash_float_paise + cashSales - cashExpenses + cashAdjustmentPaise);
-          const upiDifference = b.upiPaise - (upiSales - upiExpenses);
-          if (cardSales && b.cardPaise === undefined)
-            conflict('Enter the actual card total before closing.');
-          const cardDifference = (b.cardPaise ?? 0) - cardSales;
-          if ((cashDifference || upiDifference || cardDifference) && !b.note.trim())
-            conflict('Explain the payment difference before closing.');
+          // A total that was not counted is simply missing: it is recorded as matching the books.
+          const expectedCash =
+            event.cash_float_paise + cashSales - cashExpenses + cashAdjustmentPaise;
+          const expectedUpi = upiSales - upiExpenses;
+          const cashCounted = b.cashPaise ?? expectedCash;
+          const upiCounted = b.upiPaise ?? expectedUpi;
+          const cardCounted = b.cardPaise ?? cardSales;
+          const uncounted = [
+            ...(b.cashPaise == null ? ['cash'] : []),
+            ...(b.upiPaise == null ? ['upi'] : []),
+            ...(cardSales && b.cardPaise == null ? ['card'] : []),
+          ];
+          const cashDifference = cashCounted - expectedCash;
+          const upiDifference = upiCounted - expectedUpi;
+          const cardDifference = cardCounted - cardSales;
           if (missingUnits.length) {
             const updated = await client.query(
               `UPDATE inventory_units SET state='missing' WHERE state='reserved' AND sale_reference=$1
@@ -765,15 +1241,16 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             cashSales,
             upiSales,
             cardSales,
-            cardCounted: b.cardPaise ?? 0,
+            cardCounted,
             cardDifference,
             cashExpenses,
             upiExpenses,
-            cashCounted: b.cashPaise,
-            upiCounted: b.upiPaise,
+            cashCounted,
+            upiCounted,
             cashDifference,
             upiDifference,
-            note: b.note.trim(),
+            note,
+            ...(uncounted.length ? { uncounted } : {}),
             countedStock: b.countedStock,
             returnedSerials: b.returnedSerials ?? {},
             ...(missingUnits.length ? { missingUnits, missingReason } : {}),

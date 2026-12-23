@@ -3,13 +3,21 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Pool } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
+import {
+  customFieldsSchema,
+  registerSheetColumns,
+  splitCustomFields,
+  writeAudit,
+} from './finance-sheets.js';
 
 type Rate = { prefix: string; amountPaise: number; name?: string };
 type PolicyBody = {
   mode: 'flat' | 'postcode';
-  basePaise: number;
+  basePaise?: number;
   freeAbovePaise?: number | null;
   postcodeRates?: Rate[];
+  name?: string | null;
+  customFields?: Record<string, string>;
 };
 type PolicyRow = {
   id: string;
@@ -20,6 +28,9 @@ type PolicyRow = {
   active: boolean;
   created_at: Date;
   activated_at: Date | null;
+  name?: string | null;
+  custom_fields?: Record<string, string>;
+  orders?: number;
 };
 const idParams = {
   type: 'object',
@@ -51,6 +62,9 @@ function expose(row: PolicyRow) {
     active: row.active,
     createdAt: row.created_at,
     activatedAt: row.activated_at,
+    name: row.name ?? null,
+    customFields: row.custom_fields ?? {},
+    orders: row.orders ?? 0,
   };
 }
 export function shippingCharge(
@@ -79,16 +93,40 @@ export async function registerShippingRoutes(
   pool: Pool,
   auth: IdentityConfig,
 ) {
+  registerSheetColumns(app, pool, auth, {
+    sheet: 'shipping',
+    path: '/api/admin/shipping-columns',
+    builtin: ['mode', 'base', 'free', 'zones', 'status', 'created'],
+    table: 'commerce_shipping_policies',
+    label: 'shipping',
+  });
+  const withOrders = `SELECT p.*,(SELECT count(*) FROM commerce_orders o
+                       WHERE o.shipping_policy_id=p.id)::integer AS orders
+                      FROM commerce_shipping_policies p`;
   app.get(
     '/api/admin/shipping-policies',
     { schema: { tags: ['Admin shipping'] } },
     async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
-      const rows = await pool.query<PolicyRow>(`SELECT * FROM commerce_shipping_policies
-        ORDER BY created_at DESC,id DESC LIMIT 100`);
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
+      const rows = await pool.query<PolicyRow>(
+        `${withOrders} ORDER BY p.created_at DESC,p.id DESC LIMIT 200`,
+      );
       return reply.header('Cache-Control', 'no-store').send({ items: rows.rows.map(expose) });
     },
   );
+  const ratesError = (mode: string, rates: Rate[]): string | null => {
+    if (mode === 'flat' && rates.length) return 'Flat shipping cannot have PIN-code rates.';
+    if (new Set(rates.map((rate) => rate.prefix)).size !== rates.length)
+      return 'Each PIN-code prefix can appear only once.';
+    return null;
+  };
+  const nullableMoney = {
+    anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 2147483647 }],
+  } as const;
+  const nullableName = {
+    anyOf: [{ type: 'null' }, { type: 'string', maxLength: 100 }],
+  } as const;
   app.post<{ Body: PolicyBody }>(
     '/api/admin/shipping-policies',
     {
@@ -97,14 +135,14 @@ export async function registerShippingRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['mode', 'basePaise'],
+          required: ['mode'],
           properties: {
             mode: { type: 'string', enum: ['flat', 'postcode'] },
-            basePaise: { type: 'integer', minimum: 0, maximum: 2147483647 },
-            freeAbovePaise: {
-              anyOf: [{ type: 'integer', minimum: 0, maximum: 2147483647 }, { type: 'null' }],
-            },
+            name: nullableName,
+            basePaise: nullableMoney,
+            freeAbovePaise: nullableMoney,
             postcodeRates: { type: 'array', maxItems: 100, items: rateSchema },
+            customFields: customFieldsSchema,
           },
         },
       },
@@ -114,12 +152,14 @@ export async function registerShippingRoutes(
       if (!session) return reply;
       const b = request.body;
       const rates = b.postcodeRates || [];
-      if (b.mode === 'flat' && rates.length)
-        return fail(reply, 400, 'INVALID_POLICY', 'Flat shipping cannot have PIN-code rates.');
-      if (b.mode === 'postcode' && !rates.length)
-        return fail(reply, 400, 'INVALID_POLICY', 'Add at least one PIN-code rate.');
-      if (new Set(rates.map((rate) => rate.prefix)).size !== rates.length)
-        return fail(reply, 400, 'INVALID_POLICY', 'Each PIN-code prefix can appear only once.');
+      const invalid = ratesError(b.mode, rates);
+      if (invalid) return fail(reply, 400, 'INVALID_POLICY', invalid);
+      let custom: Record<string, string>;
+      try {
+        custom = (await splitCustomFields(pool, 'shipping', b.customFields)).set;
+      } catch (error) {
+        return fail(reply, 400, 'UNKNOWN_COLUMN', (error as Error).message);
+      }
       const id = randomUUID();
       const client = await pool.connect();
       let row: PolicyRow;
@@ -127,23 +167,26 @@ export async function registerShippingRoutes(
         await client.query('BEGIN');
         const result = await client.query<PolicyRow>(
           `INSERT INTO commerce_shipping_policies
-      (id,mode,base_paise,free_above_paise,postcode_rates,created_by)
-      VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+      (id,mode,base_paise,free_above_paise,postcode_rates,created_by,name,custom_fields)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
           [
             id,
             b.mode,
-            b.basePaise,
+            b.basePaise ?? 0,
             b.freeAbovePaise ?? null,
             JSON.stringify(rates),
             session.user.id,
+            b.name?.trim() || null,
+            JSON.stringify(custom),
           ],
         );
         row = result.rows[0];
-        await client.query(
-          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-      VALUES($1,$2,'shipping_policy.created',$3,$4)`,
-          [randomUUID(), session.user.id, id, request.id],
-        );
+        await writeAudit(client, session.user.id, 'shipping_policy.created', id, request.id, {
+          mode: b.mode,
+          basePaise: b.basePaise ?? 0,
+          freeAbovePaise: b.freeAbovePaise ?? null,
+          zones: rates.length,
+        });
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');
@@ -152,6 +195,149 @@ export async function registerShippingRoutes(
         client.release();
       }
       return reply.code(201).send({ policy: expose(row) });
+    },
+  );
+  // Edits a rule in place (even the active one). The old and new values go to the audit log.
+  app.patch<{ Params: { id: string }; Body: PolicyBody }>(
+    '/api/admin/shipping-policies/:id',
+    {
+      schema: {
+        tags: ['Admin shipping'],
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            mode: { type: 'string', enum: ['flat', 'postcode'] },
+            name: nullableName,
+            basePaise: nullableMoney,
+            freeAbovePaise: nullableMoney,
+            postcodeRates: { type: 'array', maxItems: 100, items: rateSchema },
+            customFields: customFieldsSchema,
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const b = request.body;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query<PolicyRow>(
+          'SELECT * FROM commerce_shipping_policies WHERE id=$1 FOR UPDATE',
+          [request.params.id],
+        );
+        if (!found.rowCount) {
+          await client.query('ROLLBACK');
+          return fail(reply, 404, 'POLICY_NOT_FOUND', 'Shipping policy not found.');
+        }
+        const current = found.rows[0];
+        const mode = b.mode ?? current.mode;
+        const rates = b.postcodeRates ?? (mode === 'flat' ? [] : current.postcode_rates);
+        const invalid = ratesError(mode, rates);
+        if (invalid) {
+          await client.query('ROLLBACK');
+          return fail(reply, 400, 'INVALID_POLICY', invalid);
+        }
+        const { set, clear } = await splitCustomFields(client, 'shipping', b.customFields);
+        const next = {
+          mode,
+          basePaise: b.basePaise === undefined ? current.base_paise : (b.basePaise ?? 0),
+          freeAbovePaise:
+            b.freeAbovePaise === undefined ? current.free_above_paise : b.freeAbovePaise,
+          postcodeRates: rates,
+        };
+        const updated = await client.query<PolicyRow>(
+          `UPDATE commerce_shipping_policies SET mode=$2,base_paise=$3,free_above_paise=$4,
+             postcode_rates=$5,name=$6,custom_fields=(custom_fields - $7::text[]) || $8::jsonb
+           WHERE id=$1 RETURNING *`,
+          [
+            request.params.id,
+            next.mode,
+            next.basePaise,
+            next.freeAbovePaise,
+            JSON.stringify(next.postcodeRates),
+            b.name === undefined ? (current.name ?? null) : b.name?.trim() || null,
+            clear,
+            JSON.stringify(set),
+          ],
+        );
+        await writeAudit(
+          client,
+          session.user.id,
+          'shipping_policy.updated',
+          request.params.id,
+          request.id,
+          {
+            active: current.active,
+            before: {
+              mode: current.mode,
+              basePaise: current.base_paise,
+              freeAbovePaise: current.free_above_paise,
+              postcodeRates: current.postcode_rates,
+            },
+            after: next,
+            set,
+            clear,
+          },
+        );
+        await client.query('COMMIT');
+        return { policy: expose(updated.rows[0]) };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        const known = error as Error & { httpStatus?: number };
+        if (known.httpStatus) return fail(reply, known.httpStatus, 'UNKNOWN_COLUMN', known.message);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  );
+  // Only an inactive rule no order has used can be deleted; the rest are kept for the records.
+  app.delete<{ Params: { id: string } }>(
+    '/api/admin/shipping-policies/:id',
+    { schema: { tags: ['Admin shipping'], params: idParams } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const found = await client.query<PolicyRow>(`${withOrders} WHERE p.id=$1 FOR UPDATE OF p`, [
+          request.params.id,
+        ]);
+        if (!found.rowCount) {
+          await client.query('ROLLBACK');
+          return fail(reply, 404, 'POLICY_NOT_FOUND', 'Shipping policy not found.');
+        }
+        const row = found.rows[0];
+        if (row.active || (row.orders ?? 0) > 0) {
+          await client.query('ROLLBACK');
+          return fail(
+            reply,
+            409,
+            'POLICY_IN_USE',
+            row.active
+              ? 'This rule is live at checkout. Activate another rule first.'
+              : 'Orders were charged with this rule, so it is kept for the records.',
+          );
+        }
+        await client.query('DELETE FROM commerce_shipping_policies WHERE id=$1', [row.id]);
+        await writeAudit(client, session.user.id, 'shipping_policy.deleted', row.id, request.id, {
+          mode: row.mode,
+          basePaise: row.base_paise,
+        });
+        await client.query('COMMIT');
+        return { deleted: true };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
     },
   );
   app.post<{ Params: { id: string } }>(

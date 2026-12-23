@@ -29,8 +29,12 @@ const scaleWords: Record<string, string> = {
   '1:32': 'A closer look',
   '1:24': 'Statement pieces',
   '1:18': 'Centre of attention',
+  '1:12': 'The showpiece',
+  '1:100': 'Tiny treasures',
 };
 const budgets = [499, 799, 999, 1499];
+/** "1:64" -> 64, so scales can be ordered; unknown formats sort last. */
+const scaleSize = (scale: string) => Number(scale.split(':')[1]) || 0;
 
 function useProducts(query: string | null) {
   const [items, setItems] = useState<CatalogueProduct[] | null>(null);
@@ -101,55 +105,95 @@ export function HomePage() {
   const freeAbove = useCart().freeShippingAbovePaise;
   const [tab, setTab] = useState(0);
   const [offset, setOffset] = useState(0);
-  const featured = useProducts(browsable ? `${tabs[tab].query}&limit=4` : null);
+  const featuredPool = useProducts(browsable ? `${tabs[tab].query}&limit=10` : null);
   const rare = useProducts(browsable ? 'rare=true&limit=12' : null);
   const offerName = useOffers()[0] || '';
   const shop = (path: string) => (browsable ? path : '/account/login');
 
+  // The garage photo has six pedestals; flagship cars with a photo take them in admin order.
+  const podiumCars = (flagship.data?.items ?? []).filter((car) => car.photo).slice(0, 6);
+  // Fresh drops / best sellers skip cars already standing on the pedestals.
+  const podiumIds = new Set(podiumCars.map((car) => car.id));
+  const featured = featuredPool
+    ? [
+        ...featuredPool.filter((product) => !podiumIds.has(product.id)),
+        ...featuredPool.filter((product) => podiumIds.has(product.id)),
+      ].slice(0, 4)
+    : null;
+  // Scale tiles follow the scales actually in stock, smallest models first.
+  const scaleTiles = overview?.scales.length
+    ? overview.scales
+        .filter((scale) => scale.total > 0)
+        .sort((a, b) => scaleSize(b.name) - scaleSize(a.name))
+    : Object.keys(scaleWords).map((name) => ({ name, total: 0 }));
   const rareItems = rare ?? [];
   const visibleRare = rareItems.slice(offset, offset + 3);
 
   return (
     <>
       <section className="garage-hero" aria-labelledby="garage-hero-title">
-        <div className="garage-live">
-          <div className="garage-live-copy">
-            <p>THE DIECAST COLLECTOR’S GARAGE</p>
-            <h1 id="garage-hero-title">
-              Welcome to <span>Tiny Kars</span>
-            </h1>
-            <p>Authentic brands · Collector grade · Curated collections</p>
-            <Link className="garage-shop-link" to="/shop">
-              <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
-              <ArrowRight size={18} aria-hidden="true" />
+        <h1 id="garage-hero-title" className="garage-hero-title">
+          Welcome to Tiny Kars
+        </h1>
+        <div className="garage-hero-art">
+          <div className="garage-stage">
+            <img
+              src={`${import.meta.env.BASE_URL}assets/tiny-kars-garage.webp`}
+              alt="Sprint D, the Tiny Kars crew captain, in the collector's garage"
+              width="1600"
+              height="900"
+              fetchPriority="high"
+            />
+            <span className="garage-stage-mask" aria-hidden="true" />
+            <span className="garage-logo" aria-hidden="true">
+              <img src={`${import.meta.env.BASE_URL}assets/brand/logo.jpg`} alt="" />
+            </span>
+            {podiumCars.map((car, i) => (
+              <span
+                key={`plate-${car.id}`}
+                className={`garage-plate garage-plate-${i + 1}`}
+                aria-hidden="true"
+              >
+                {car.brand}
+              </span>
+            ))}
+            {podiumCars.map((car, i) => (
+              <Link
+                key={car.id}
+                to={`/product/${car.id}`}
+                className={`garage-podium garage-podium-${i + 1}`}
+                aria-label={`${car.name} by ${car.brand}, ${money(car.pricePaise)}`}
+              >
+                <img src={car.photo!} alt="" loading="eager" />
+                <span className="garage-podium-price">{money(car.pricePaise)}</span>
+                <span className="garage-podium-name">{car.name}</span>
+              </Link>
+            ))}
+            <Link className="garage-shop-link garage-stage-shop" to="/shop">
+              <ShoppingCart aria-hidden="true" /> Shop Now <ArrowRight aria-hidden="true" />
             </Link>
           </div>
-          <img
-            className="garage-mascot"
-            src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
-            alt="Sprint D in a racing garage"
-            width="720"
-            height="1080"
-            fetchPriority="high"
-          />
         </div>
-        {!!flagship.data?.items.length && (
-          <div className="garage-featured">
-            <h2>Featured cars</h2>
-            <div className="garage-feature-grid">
-              {flagship.data.items.map((car) => (
-                <Link key={car.id} to={`/product/${car.id}`}>
-                  {car.photo && <img src={car.photo} alt={car.name} loading="lazy" />}
-                  <div>
-                    <small>{car.brand}</small>
-                    <strong>{car.name}</strong>
-                    <b>{money(car.pricePaise)}</b>
-                  </div>
-                </Link>
-              ))}
-            </div>
+        {podiumCars.length > 0 && (
+          <div className="garage-mobile-cars" aria-label="Flagship cars">
+            {podiumCars.map((car) => (
+              <Link key={car.id} to={`/product/${car.id}`}>
+                <img src={car.photo!} alt="" loading="lazy" />
+                <span>
+                  <small>{car.brand}</small>
+                  <strong>{car.name}</strong>
+                  <b>{money(car.pricePaise)}</b>
+                </span>
+              </Link>
+            ))}
           </div>
         )}
+        <div className="garage-hero-actions">
+          <Link className="garage-shop-link" to="/shop">
+            <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
+            <ArrowRight size={18} aria-hidden="true" />
+          </Link>
+        </div>
       </section>
       <div className="promise-strip">
         <div className="container">
@@ -269,12 +313,14 @@ export function HomePage() {
           <span className="muted">The scale is small. The passion isn't.</span>
         </div>
         <div className="scale-grid">
-          {Object.keys(scaleWords).map((scale, i) => (
-            <Link key={scale} to={shop(`/shop?scale=${encodeURIComponent(scale)}`)}>
-              <span className="scale-no">0{i + 1}</span>
-              <strong>{scale}</strong>
+          {scaleTiles.map((scale, i) => (
+            <Link key={scale.name} to={shop(`/shop?scale=${encodeURIComponent(scale.name)}`)}>
+              <span className="scale-no">{String(i + 1).padStart(2, '0')}</span>
+              <strong>{scale.name}</strong>
               <span>
-                {scaleWords[scale]}
+                {scale.total
+                  ? `${scaleWords[scale.name] ? `${scaleWords[scale.name]} · ` : ''}${scale.total} ${scale.total === 1 ? 'model' : 'models'}`
+                  : scaleWords[scale.name]}
                 <ArrowUpRight size={17} />
               </span>
             </Link>
@@ -354,7 +400,7 @@ export function HomePage() {
           <br />
           Whatever drives you, there's a little something here for it.
         </p>
-        <Link className="btn btn-primary" to={user ? shop('/shop') : '/account/register'}>
+        <Link className="garage-shop-link" to={user ? shop('/shop') : '/account/register'}>
           {user ? 'Make some shelf space' : 'Join the collectors'} <ArrowUpRight size={18} />
         </Link>
         <div className="closing-trust">

@@ -6,9 +6,12 @@ import {
   Barcode,
   Download,
   FileSpreadsheet,
+  FileUp,
+  List,
   Pencil,
   Plus,
   Search,
+  Table2,
   Upload,
 } from 'lucide-react';
 import { apiBase, money, mutate, request, send, type CatalogueProduct } from '../api';
@@ -16,6 +19,7 @@ import { Badge, Empty, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
 import { ProductSheet } from './ProductSheet';
+import './products.css';
 import { SupplierReceipt } from './SupplierReceipt';
 
 export type AdminProduct = CatalogueProduct & {
@@ -112,7 +116,7 @@ function downloadTemplate() {
 
 export function ProductsPage() {
   const ui = useUI();
-  const { csrfToken, superAdmin } = useRole();
+  const { csrfToken, superAdmin, manager } = useRole();
   const [sheet, setSheet] = useState(false);
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
@@ -158,85 +162,101 @@ export function ProductsPage() {
 
   return (
     <>
-      <PageHeading title="Products">
-        {superAdmin && (
-          <button className="btn" onClick={() => setSheet(!sheet)}>
-            {sheet ? 'Product list' : 'Edit products'}
-          </button>
-        )}
-      </PageHeading>
-      <div className="admin-toolbar">
-        <div className="search-input">
-          <Search size={17} />
-          <input
-            aria-label="Search products"
-            placeholder="Search name, code or brand"
-            value={q}
-            onChange={(event) => setQ(event.target.value)}
-          />
-        </div>
-        <select
-          aria-label="Filter product brand"
-          value={brand}
-          onChange={(event) => {
-            setBrand(event.target.value);
-            setOffset(0);
-          }}
-        >
-          <option value="">All brands</option>
-          {list.data?.brands.map((name) => (
-            <option key={name}>{name}</option>
-          ))}
-        </select>
-        <select
-          aria-label="Filter product status"
-          value={status}
-          onChange={(event) => {
-            setStatus(event.target.value);
-            setOffset(0);
-          }}
-        >
-          <option value="">Live and drafts</option>
-          <option value="live">Live only</option>
-          <option value="draft">Drafts only</option>
-        </select>
-        <label className="check-row">
-          <input
-            type="checkbox"
-            checked={lowStock}
+      <PageHeading title="Products" />
+      <div className="ptools">
+        <div className="ptools-filters">
+          <div className="search-input">
+            <Search size={17} />
+            <input
+              aria-label="Search products"
+              placeholder="Search name, code or brand"
+              value={q}
+              onChange={(event) => setQ(event.target.value)}
+            />
+          </div>
+          <select
+            aria-label="Filter product brand"
+            value={brand}
             onChange={(event) => {
-              setLowStock(event.target.checked);
+              setBrand(event.target.value);
               setOffset(0);
             }}
-          />
-          Low stock only
-        </label>
+          >
+            <option value="">All brands</option>
+            {list.data?.brands.map((name) => (
+              <option key={name}>{name}</option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter product status"
+            value={status}
+            onChange={(event) => {
+              setStatus(event.target.value);
+              setOffset(0);
+            }}
+          >
+            <option value="">Live and drafts</option>
+            <option value="live">Live only</option>
+            <option value="draft">Drafts only</option>
+          </select>
+          <label className="ptools-check">
+            <input
+              type="checkbox"
+              checked={lowStock}
+              onChange={(event) => {
+                setLowStock(event.target.checked);
+                setOffset(0);
+              }}
+            />
+            Low stock only
+          </label>
+        </div>
+        <div className="ptools-main">
+          {manager && (
+            <button
+              className={`btn${sheet ? ' is-on' : ''}`}
+              aria-pressed={sheet}
+              disabled={!superAdmin}
+              title={
+                superAdmin
+                  ? undefined
+                  : 'Only the super admin can edit in bulk. Sign in as the super admin.'
+              }
+              onClick={() => setSheet(!sheet)}
+            >
+              {sheet ? <List size={16} /> : <Table2 size={16} />}
+              {sheet ? 'Product list' : 'Edit products'}
+            </button>
+          )}
+          <button className="btn btn-primary" onClick={() => setEditing('new')}>
+            <Plus size={16} /> Add model
+          </button>
+        </div>
       </div>
-      <div className="admin-toolbar cr-actions">
-        <a className="btn btn-small" href={`${apiBase}/admin/products/export.csv?${filters}`}>
-          <Download size={15} /> Export CSV
-        </a>
-        <button className="btn btn-small" onClick={downloadTemplate}>
-          <FileSpreadsheet size={15} /> Download template
-        </button>
-        <button className="btn btn-small" onClick={() => setImporting(true)}>
-          <Upload size={15} /> Import CSV
-        </button>
-        <button className="btn btn-small" onClick={() => setReceiving(true)}>
-          <Upload size={15} /> Receive PDF
-        </button>
-        <Link className="btn btn-small" to="/admin/labels">
-          <Barcode size={15} /> Print labels
-        </Link>
-        <button className="btn btn-primary btn-small" onClick={() => setEditing('new')}>
-          <Plus size={16} /> Add model
-        </button>
+      <div className="ptools-sub">
+        <div className="ptools-group" role="group" aria-label="Import, export and labels">
+          <a className="btn btn-small" href={`${apiBase}/admin/products/export.csv?${filters}`}>
+            <Download size={15} /> Export CSV
+          </a>
+          <button className="btn btn-small" onClick={downloadTemplate}>
+            <FileSpreadsheet size={15} /> Download template
+          </button>
+          <button className="btn btn-small" onClick={() => setImporting(true)}>
+            <Upload size={15} /> Import CSV
+          </button>
+          <button className="btn btn-small" onClick={() => setReceiving(true)}>
+            <FileUp size={15} /> Receive PDF
+          </button>
+          <Link className="btn btn-small" to="/admin/labels">
+            <Barcode size={15} /> Print labels
+          </Link>
+        </div>
+        <p className="muted ptools-status" role="status">
+          {list.loading
+            ? 'Loading models…'
+            : `${total} ${total === 1 ? 'model' : 'models'} · A model goes live once all five photos are added and it is published.`}
+        </p>
       </div>
-      <p className="muted" role="status">
-        {list.loading
-          ? 'Loading models…'
-          : `${total} models · A model goes live once all five photos are added and it is published.`}
-      </p>
       {sheet && <ProductSheet items={items} onSaved={list.reload} />}
       {!sheet && (
         <div className="panel table-panel">
@@ -280,7 +300,7 @@ export function ProductsPage() {
                             </span>
                           </div>
                         </td>
-                        <td>{product.sku}</td>
+                        <td className="nowrap">{product.sku}</td>
                         <td>
                           {product.brand}
                           <small>{product.series}</small>
@@ -291,8 +311,8 @@ export function ProductsPage() {
                             ? '—'
                             : money(product.purchasePricePaise)}
                         </td>
-                        <td>{money(product.mrpPaise)}</td>
-                        <td>{money(product.pricePaise)}</td>
+                        <td>{product.mrpPaise > 0 ? money(product.mrpPaise) : '—'}</td>
+                        <td>{product.pricePaise > 0 ? money(product.pricePaise) : '—'}</td>
                         <td>
                           <span className={low ? 'low' : ''}>
                             {product.available}
@@ -504,7 +524,11 @@ function ProductEditor({
       heightMm: draft.heightMm === '' ? null : Number(draft.heightMm),
       description: draft.description,
     };
-    if ((fields.mrpPaise as number) < (fields.pricePaise as number)) {
+    // A blank sticker price means "not set"; only a real one has to cover the selling price.
+    if (
+      (fields.mrpPaise as number) > 0 &&
+      (fields.mrpPaise as number) < (fields.pricePaise as number)
+    ) {
       setError('MRP cannot be lower than the selling price.');
       return;
     }
@@ -617,7 +641,8 @@ function ProductEditor({
           <label className="span-2">
             Model name
             <input
-              required
+              required={!!product}
+              placeholder={product ? undefined : 'Optional. Leave blank to name it later'}
               maxLength={200}
               value={draft.name}
               onChange={(e) => set('name', e.target.value)}
@@ -627,7 +652,6 @@ function ProductEditor({
             Brand
             <input
               list="cr-brands"
-              required
               maxLength={100}
               value={draft.brand}
               disabled={!!product && !superAdmin}
@@ -642,7 +666,6 @@ function ProductEditor({
           <label>
             Series
             <input
-              required
               maxLength={100}
               value={draft.series}
               disabled={!!product && !superAdmin}
@@ -719,7 +742,6 @@ function ProductEditor({
               type="number"
               min="0"
               step="0.01"
-              required
               value={draft.price}
               onChange={(e) => set('price', e.target.value)}
             />
@@ -730,7 +752,6 @@ function ProductEditor({
               type="number"
               min="0"
               step="0.01"
-              required
               value={draft.mrp}
               onChange={(e) => set('mrp', e.target.value)}
             />

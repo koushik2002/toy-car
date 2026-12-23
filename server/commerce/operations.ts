@@ -163,7 +163,7 @@ export async function registerOperationsRoutes(
       }
       values.push(request.query.offset ?? 0);
       const rows = await pool.query<Record<string, unknown>>(
-        `SELECT u.id,u.name,u.email,u.phone,u.created_at,u.email_verified_at,
+        `SELECT u.id,u.name,u.email,u.phone,u.custom_fields,u.created_at,u.email_verified_at,
             (SELECT count(*) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning})::integer AS orders,
             (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning})::bigint AS lifetime,
             (SELECT a.city FROM customer_addresses a WHERE a.customer_id=u.id ORDER BY a.is_default DESC,a.created_at LIMIT 1) AS city
@@ -182,6 +182,7 @@ export async function registerOperationsRoutes(
           joinedAt: row.created_at,
           orders: row.orders,
           lifetimePaise: Number(row.lifetime),
+          customFields: row.custom_fields,
         })),
       });
     },

@@ -1,0 +1,358 @@
+/* Inventory page: dense spreadsheet-style tables shared by all three tabs, plus the inline editor
+   on the Individual pieces tab. Colours come only from the workspace theme tokens. */
+
+.admin-workspace .inv-toolbar {
+  margin-bottom: 12px;
+}
+.admin-workspace .inv-toolbar > .search-input {
+  max-width: 360px;
+}
+.admin-workspace .inv-toolbar-meta {
+  margin-left: auto;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.admin-workspace .inv-toolbar > .check-row {
+  font-size: 13px;
+  color: var(--text);
+}
+.admin-workspace .inv-edit-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 84px;
+  justify-content: center;
+}
+.admin-workspace .inv-edit-toggle.active {
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+  border-color: var(--ws-selected-border);
+}
+
+.admin-workspace .inv-panel {
+  padding: 0;
+  overflow: hidden;
+}
+.admin-workspace .inv-hint {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.admin-workspace .inv-panel.is-editing .inv-hint {
+  color: var(--info-text);
+  background: var(--info-bg);
+}
+.admin-workspace .inv-panel > .empty,
+.admin-workspace .inv-panel > [role='status'],
+.admin-workspace .inv-panel > .muted:not(.inv-hint) {
+  padding: 12px;
+}
+
+/* The wrap scrolls in both directions so the header can stick and wide tables never clip. */
+.admin-workspace .inv-table-wrap {
+  max-height: max(360px, calc(100vh - 290px));
+  overflow: auto;
+}
+.admin-workspace .inv-table {
+  table-layout: fixed;
+  min-width: 1020px;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.admin-workspace .inv-table-wrap > .inv-table:not(:has(colgroup)) {
+  table-layout: auto;
+  min-width: 720px;
+}
+.admin-workspace .inv-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+.admin-workspace .inv-table td {
+  padding: 5px 10px;
+  line-height: 1.35;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.admin-workspace .inv-table tbody tr:hover > td {
+  background: var(--ws-hover);
+}
+.admin-workspace .inv-table td small {
+  margin-top: 1px;
+  color: var(--muted);
+}
+.admin-workspace .inv-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.admin-workspace .inv-product {
+  max-width: 320px;
+}
+.admin-workspace .inv-product > .inv-ellipsis:first-child {
+  font-weight: 600;
+}
+.admin-workspace .inv-code {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.admin-workspace .inv-num {
+  text-align: right !important;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.admin-workspace .inv-nowrap {
+  white-space: nowrap;
+}
+.admin-workspace .inv-wrap {
+  min-width: 220px;
+}
+.admin-workspace .inv-table .badge {
+  white-space: nowrap;
+}
+
+/* Column widths for the pieces table. */
+.inv-col-code {
+  width: 80px;
+}
+.inv-col-product {
+  width: 200px;
+}
+.inv-col-state {
+  width: 96px;
+}
+.inv-col-type {
+  width: 120px;
+}
+.inv-col-source {
+  width: 150px;
+}
+.inv-col-cost {
+  width: 130px;
+}
+.inv-col-actions {
+  width: 72px;
+}
+
+/* Keep the barcode visible while scrolling sideways. */
+.admin-workspace .inv-table .inv-sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: 1px 0 0 var(--line);
+}
+.admin-workspace .inv-table th.inv-sticky-col {
+  z-index: 3;
+  background: var(--ws-th-bg);
+}
+.admin-workspace .inv-table tbody tr:hover > td.inv-sticky-col {
+  background: var(--ws-hover);
+}
+
+/* Row actions: an icon link plus the overflow menu. */
+.admin-workspace .inv-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.admin-workspace .inv-icon-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--ws-btn-text);
+  background: none;
+  cursor: pointer;
+}
+.admin-workspace .inv-icon-btn:hover,
+.admin-workspace .inv-icon-btn[aria-expanded='true'] {
+  color: var(--ws-selected-text);
+  background: var(--ws-selected-bg);
+  border-color: var(--ws-selected-border);
+}
+.admin-workspace .inv-icon-btn:focus-visible {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: 1px;
+}
+.admin-workspace .inv-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 190px;
+  display: grid;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  box-shadow: var(--ws-shadow);
+}
+.admin-workspace .inv-menu > [role='menuitem'] {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 4px;
+  font-size: 13px;
+  text-align: left;
+  color: var(--text);
+  background: none;
+  cursor: pointer;
+}
+.admin-workspace .inv-menu > [role='menuitem']:is(:hover, :focus-visible) {
+  outline: none;
+  color: var(--ws-selected-text);
+  background: var(--ws-selected-bg);
+}
+
+/* Edit mode: every editable cell is a borderless input, like a spreadsheet grid. */
+.admin-workspace .inv-table.product-sheet th,
+.admin-workspace .inv-table.product-sheet td {
+  border: 0;
+  border-bottom: 1px solid var(--ws-cell-border);
+  border-right: 1px solid var(--ws-cell-border);
+}
+.admin-workspace .inv-table.product-sheet td:has(> input, > select) {
+  padding: 2px;
+}
+.admin-workspace .inv-table.product-sheet :is(input, select) {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  font-size: 13px;
+  background: var(--ws-input-bg);
+  color: var(--text);
+}
+.admin-workspace .inv-table.product-sheet :is(input, select):focus {
+  border-color: var(--ws-focus);
+  outline: 2px solid var(--ws-focus-ring);
+  outline-offset: 0;
+}
+.admin-workspace .inv-table.product-sheet td.sheet-changed,
+.admin-workspace .inv-table.product-sheet td.sheet-changed :is(input, select) {
+  background: var(--ws-changed);
+}
+.admin-workspace .inv-table tr.inv-row-failed > td {
+  box-shadow: inset 0 -1px 0 var(--bad-text);
+}
+.admin-workspace .inv-table tr.inv-row-failed > td:first-child {
+  box-shadow:
+    inset 3px 0 0 var(--bad-text),
+    1px 0 0 var(--line);
+}
+.admin-workspace .inv-table tr.inv-error-row > td {
+  padding: 6px 10px;
+  color: var(--bad-text);
+  background: var(--bad-bg);
+  font-size: 12px;
+}
+.admin-workspace .inv-error-row td > span {
+  position: sticky;
+  left: 10px;
+  margin-right: 10px;
+}
+.admin-workspace .inv-error-row .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+
+.admin-workspace .inv-savebar {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-raised);
+  font-size: 13px;
+  color: var(--text);
+}
+.admin-workspace .inv-notice {
+  color: var(--muted);
+}
+.admin-workspace .inv-savebar-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.inv-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .admin-workspace .inv-toolbar > .search-input {
+    max-width: none;
+  }
+  .admin-workspace .inv-toolbar-meta {
+    margin-left: 0;
+  }
+  .admin-workspace .inv-toolbar > .inv-edit-toggle {
+    margin-left: auto;
+  }
+  .admin-workspace .inv-table-wrap {
+    max-height: 70vh;
+  }
+  .admin-workspace .inv-table th {
+    font-size: 10px;
+    padding: 7px 8px;
+  }
+  .admin-workspace .inv-table td {
+    font-size: 12px;
+    padding: 6px 8px;
+  }
+  .admin-workspace .inv-table td input {
+    min-height: 30px;
+    font-size: 13px;
+  }
+}
+
+.admin-workspace .inv-toolbar > .search-input {
+  background: var(--ws-input-bg);
+}
+.admin-workspace .inv-toolbar > .search-input input:not([type='checkbox']) {
+  background: none;
+}
+
+.admin-workspace .inv-table .threshold-input {
+  width: 68px;
+  min-height: 28px;
+  padding: 4px 6px;
+}
+.admin-workspace .inv-table .table-actions .btn {
+  padding: 5px 9px;
+  gap: 5px;
+}
+
+/* The owner's own columns on the pieces sheet. */
+.inv-col-custom {
+  width: 150px;
+}
+.inv-columns {
+  margin: 0 0 12px;
+}
+.admin-workspace .inv-columns .psheet-add select {
+  height: 34px;
+  width: auto;
+}

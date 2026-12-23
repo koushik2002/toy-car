@@ -72,11 +72,13 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
   const errors: string[] = [];
   const text = (key: string) => (raw[key] || '').trim();
   const suppliedName = text('name');
+  const series = text('series') || 'General';
   const name = suppliedName || `IMPORT-ROW-${rowNumber}`;
-  const brand = text('brand');
+  const brand = text('brand') || 'Unknown';
   const sku = text('sku').toUpperCase();
   const money = (key: string) => {
     const value = text(key);
+    if (!value) return 0;
     if (!/^\d{1,10}$/.test(value) || Number(value) > 2147483647) {
       errors.push(`${key} must be an integer amount in paise.`);
       return 0;
@@ -84,10 +86,8 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
     return Number(value);
   };
   if (name.length > 200) errors.push('name must be at most 200 characters.');
-  if (!brand || brand.length > 100)
-    errors.push('brand is required and must be at most 100 characters.');
-  if (!text('series') || text('series').length > 100)
-    errors.push('series is required and must be at most 100 characters.');
+  if (brand.length > 100) errors.push('brand must be at most 100 characters.');
+  if (series.length > 100) errors.push('series must be at most 100 characters.');
   if (sku && !/^[A-Z0-9._-]{3,80}$/.test(sku))
     errors.push('sku must be 3–80 letters, numbers, dots, dashes or underscores.');
   const yearText = text('manufacture_year');
@@ -97,6 +97,7 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
   // Rupee columns (price, mrp) are what people type; paise columns stay supported for old files.
   const rupees = (key: string) => {
     const value = text(key).replace(/[₹,\s]/g, '');
+    if (!value) return 0;
     if (!/^\d{1,8}(\.\d{1,2})?$/.test(value)) {
       errors.push(`${key} must be a rupee amount such as 249 or 249.50.`);
       return 0;
@@ -105,7 +106,8 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
   };
   const pricePaise = 'price' in raw ? rupees('price') : money('price_paise');
   const mrpPaise = 'mrp' in raw ? rupees('mrp') : money('mrp_paise');
-  if (mrpPaise < pricePaise) errors.push('MRP cannot be less than the selling price.');
+  if (mrpPaise > 0 && mrpPaise < pricePaise)
+    errors.push('MRP cannot be less than the selling price.');
   const whole = (key: string, fallback: number, maximum: number) => {
     const value = text(key);
     if (!value) return fallback;
@@ -132,7 +134,6 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
   if (text('variant_group').length > 160 || text('variant_label').length > 160)
     errors.push('variant_group and variant_label must be at most 160 characters.');
   if (
-    text('series').length > 100 ||
     text('scale').length > 50 ||
     text('condition').length > 50 ||
     text('description').length > 10000
@@ -145,7 +146,7 @@ function normalize(raw: Record<string, string>, rowNumber: number) {
     sku,
     name,
     brand,
-    series: text('series'),
+    series,
     manufactureYear: year,
     scale: text('scale'),
     condition: text('condition') || 'New',

@@ -5,6 +5,16 @@ import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import type { ServerConfig } from '../config.js';
 import { registerInvoiceRevisions } from './revisions.js';
+import { registerInvoiceEdit } from './invoice-edit.js';
+import {
+  cleanCustomFields,
+  guardInvoice,
+  invoiceNumberPattern,
+  lineCustomFields,
+  rejectWith,
+  todayIst,
+  todayIstSql,
+} from './access.js';
 import { isEventCashier, lockOpenEvent } from './events.js';
 import {
   exposeSettings,
@@ -32,31 +42,71 @@ const idParams = {
 
 async function invoiceDetail(pool: Pool | PoolClient, id: string) {
   const invoice = await pool.query<Record<string, unknown>>(
-    'SELECT * FROM billing_invoices WHERE id=$1',
+    "SELECT *,to_char(bill_date,'YYYY-MM-DD') AS bill_date_text FROM billing_invoices WHERE id=$1",
     [id],
   );
   if (!invoice.rowCount) return null;
+  const head = invoice.rows[0];
+  head.bill_date = head.bill_date_text;
+  delete head.bill_date_text;
   const items = await pool.query<Record<string, unknown>>(
-    `SELECT i.product_id,i.sku,i.name,i.hsn,i.quantity,i.unit_price_paise,i.line_total_paise,i.line_discount_paise,
+    `SELECT i.id,i.product_id,i.sku,i.name,i.hsn,i.quantity,i.unit_price_paise,i.line_total_paise,i.line_discount_paise,i.custom_fields,
        COALESCE((SELECT json_agg(u.serial_code ORDER BY u.serial_code)
-         FROM billing_invoice_item_units u WHERE u.invoice_item_id=i.id),'[]'::json) AS serial_codes
-       FROM billing_invoice_items i WHERE i.invoice_id=$1 ORDER BY i.id`,
+         FROM billing_invoice_item_units u WHERE u.invoice_item_id=i.id),'[]'::json) AS serial_codes,
+       COALESCE((SELECT p.serial_tracking FROM catalogue_products p WHERE p.id=i.product_id),false) AS serial_tracking
+       FROM billing_invoice_items i WHERE i.invoice_id=$1 ORDER BY i.position,i.id`,
     [id],
   );
-  const revisions = await pool.query(
-    'SELECT revision,reason,settled_delta_paise,accounting_review,created_at FROM billing_invoice_revisions WHERE invoice_id=$1 ORDER BY revision',
+  const revisionRows = await pool.query<{
+    revision: number;
+    reason: string;
+    settled_delta_paise: number;
+    accounting_review: boolean;
+    created_at: Date;
+    created_by_name: string | null;
+    previous_snapshot: {
+      bill?: Record<string, unknown>;
+      items?: Record<string, unknown>[];
+    };
+  }>(
+    `SELECT r.revision,r.reason,r.settled_delta_paise,r.accounting_review,r.created_at,
+        u.name AS created_by_name,r.previous_snapshot
+       FROM billing_invoice_revisions r LEFT JOIN identity_users u ON u.id=r.created_by
+      WHERE r.invoice_id=$1 ORDER BY r.revision`,
     [id],
   );
+  // The full prior snapshot stays in the database; the screen gets a readable summary of it.
+  const revisions = revisionRows.rows.map(({ previous_snapshot: snapshot, ...row }) => ({
+    ...row,
+    previous: {
+      invoice_number: snapshot.bill?.invoice_number ?? null,
+      bill_date:
+        typeof snapshot.bill?.bill_date === 'string' ? snapshot.bill.bill_date.slice(0, 10) : null,
+      customer_name: snapshot.bill?.customer_name ?? null,
+      customer_phone: snapshot.bill?.customer_phone ?? null,
+      coupon_code: snapshot.bill?.coupon_code ?? null,
+      payment_method: snapshot.bill?.payment_method ?? null,
+      payment_breakdown: snapshot.bill?.payment_breakdown ?? null,
+      total_paise: snapshot.bill?.total_paise ?? null,
+      items: (snapshot.items ?? []).map((item) => ({
+        sku: item.sku,
+        name: item.name,
+        quantity: item.quantity,
+        unit_price_paise: item.unit_price_paise,
+        line_discount_paise: item.line_discount_paise,
+      })),
+    },
+  }));
   const corrections = await pool.query<Record<string, unknown>>(
     `SELECT id,correction_number,kind,reason,amount_paise,created_by,created_at
        FROM billing_invoice_corrections WHERE invoice_id=$1 ORDER BY created_at,id`,
     [id],
   );
   return {
-    ...invoice.rows[0],
+    ...head,
     items: items.rows,
     corrections: corrections.rows,
-    revisions: revisions.rows,
+    revisions,
   };
 }
 
@@ -99,20 +149,11 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoice_number)}</title>
 <style>@page{size:A4;margin:14mm}body{font:13px Arial,sans-serif;color:#18212d;margin:0}header{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}h1,h2,p{margin:4px 0}.customer{padding:20px 0}table{width:100%;border-collapse:collapse}th,td{padding:9px;border:1px solid #dbe0e6;text-align:left}th{background:#f2f4f7}small{display:block;color:#526072}.totals{width:320px;margin:20px 0 0 auto}.totals p{display:flex;justify-content:space-between}.grand{border-top:2px solid;padding-top:8px;font-size:17px}footer{text-align:center;margin-top:30px}@media print{button{display:none}}</style></head><body>
 <header><div><h1>${escapeHtml(settings.legalName)}</h1><p>${settings.gstin ? `GSTIN: ${escapeHtml(settings.gstin)}` : 'GST not registered'}</p></div>
-<div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoice.created_at)}</p><p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p></div></header>
+<div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoice.bill_date ?? invoice.created_at)}</p><p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p></div></header>
 <section class="customer"><small>BILL TO</small><h2>${escapeHtml(invoice.customer_name)}</h2><p>${escapeHtml(invoice.customer_address)}</p><p>${escapeHtml([invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · '))}</p></section>
 <table><thead><tr><th>Item / code</th><th>HSN</th><th>Qty</th><th>Unit price</th><th>Discount</th><th>Net amount</th></tr></thead><tbody>${rows}</tbody></table>
-<section class="totals"><p><span>Items after row discounts</span><b>${money(Number(invoice.subtotal_paise) - items.reduce((sum, item) => sum + Number(item.line_discount_paise ?? 0), 0))}</b></p><p><span>Discount</span><b>−${money(Number(invoice.discount_paise) - items.reduce((sum, item) => sum + Number(item.line_discount_paise ?? 0), 0))}</b></p><p><span>Shipping</span><b>${money(invoice.shipping_paise)}</b></p><p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p><p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
+<section class="totals"><p><span>Items after row discounts</span><b>${money(Number(invoice.subtotal_paise) - items.reduce((sum, item) => sum + Number(item.line_discount_paise ?? 0), 0))}</b></p><p><span>Discount${invoice.coupon_code ? ` (coupon ${escapeHtml(invoice.coupon_code)})` : ''}</span><b>−${money(Number(invoice.discount_paise) - items.reduce((sum, item) => sum + Number(item.line_discount_paise ?? 0), 0))}</b></p><p><span>Shipping</span><b>${money(invoice.shipping_paise)}</b></p><p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p><p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
 <p>${escapeHtml(invoice.note)}</p><footer>Thank you for collecting with Tiny Kars.<br><small>Issued invoices are immutable.</small></footer></body></html>`;
-}
-
-async function sellerOwnsInvoice(pool: Pool, invoiceId: string, sellerId: string) {
-  const result = await pool.query(
-    `SELECT 1 FROM billing_invoices
-      WHERE id=$1 AND channel='offline' AND created_by=$2`,
-    [invoiceId, sellerId],
-  );
-  return Boolean(result.rowCount);
 }
 
 function tallyPayload(invoice: Record<string, unknown>, exportReference: string) {
@@ -153,6 +194,7 @@ export async function registerBillingRoutes(
   config: ServerConfig,
 ) {
   await registerInvoiceRevisions(app, pool, auth);
+  await registerInvoiceEdit(app, pool, auth);
   app.get(
     '/api/admin/billing-settings',
     { schema: { tags: ['Billing settings'] } },
@@ -398,10 +440,12 @@ export async function registerBillingRoutes(
       if (session.user.role === 'seller')
         where.push(`b.created_by=${add(session.user.id)} AND b.channel='offline'`);
       if (query.eventId) where.push(`b.event_id=${add(query.eventId)}`);
-      if (query.from)
-        where.push(`(b.created_at AT TIME ZONE 'Asia/Kolkata')::date >= ${add(query.from)}::date`);
-      if (query.to)
-        where.push(`(b.created_at AT TIME ZONE 'Asia/Kolkata')::date <= ${add(query.to)}::date`);
+      // Admins and sellers only ever see today's bills (India date, server clock); the date
+      // filters below cannot widen that.
+      if (session.user.role !== 'super_admin')
+        where.push(`b.bill_date=${add(await todayIst(pool))}::date`);
+      if (query.from) where.push(`b.bill_date >= ${add(query.from)}::date`);
+      if (query.to) where.push(`b.bill_date <= ${add(query.to)}::date`);
       if (query.payment) {
         const token = add(query.payment);
         where.push(
@@ -415,6 +459,7 @@ export async function registerBillingRoutes(
       }
       const base = `WITH classified AS (SELECT b.id,b.invoice_number,b.order_id,b.channel,b.customer_name,b.subtotal_paise,b.shipping_paise,
         b.discount_paise,b.tax_paise,b.total_paise,b.created_at,b.payment_method,b.payment_breakdown,b.event_id,
+        to_char(b.bill_date,'YYYY-MM-DD') AS bill_date,b.coupon_code,b.customer_phone,
         CASE WHEN EXISTS (SELECT 1 FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id AND (i.product_id IS NULL OR u.stock_type='Custom'))
           THEN CASE WHEN EXISTS (SELECT 1 FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id AND i.product_id IS NOT NULL AND COALESCE(u.stock_type,'Regular')='Regular') THEN 'Mixed' ELSE 'Custom' END
           ELSE 'Regular' END AS stock_type
@@ -433,7 +478,8 @@ export async function registerBillingRoutes(
         if (count.rows[0].total > 10000)
           return fail(reply, 400, 'EXPORT_TOO_LARGE', 'Choose a shorter date range for export.');
         const result = await pool.query(
-          base + `SELECT * FROM classified ${filter} ORDER BY created_at DESC,id DESC`,
+          base +
+            `SELECT * FROM classified ${filter} ORDER BY bill_date DESC,created_at DESC,id DESC`,
           values,
         );
         const cell = (value: unknown) =>
@@ -443,10 +489,10 @@ export async function registerBillingRoutes(
             .replaceAll('"', '""') +
           '"';
         const rows = [
-          ['Bill', 'Date (IST)', 'Customer', 'Stock', 'Payment', 'Amount (INR)'],
+          ['Bill', 'Date', 'Customer', 'Stock', 'Payment', 'Amount (INR)'],
           ...result.rows.map((row) => [
             row.invoice_number,
-            new Date(row.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            row.bill_date,
             row.customer_name,
             row.stock_type,
             row.payment_method,
@@ -461,7 +507,7 @@ export async function registerBillingRoutes(
       }
       const result = await pool.query(
         base +
-          `SELECT * FROM classified ${filter} ORDER BY created_at DESC,id DESC LIMIT 50 OFFSET ${add(query.offset ?? 0)}`,
+          `SELECT * FROM classified ${filter} ORDER BY bill_date DESC,created_at DESC,id DESC LIMIT 50 OFFSET ${add(query.offset ?? 0)}`,
         values,
       );
       return reply.header('Cache-Control', 'no-store').send({
@@ -476,12 +522,25 @@ export async function registerBillingRoutes(
     '/api/admin/billing/invoices/:id/prices',
     { schema: { params: idParams } },
     async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+      const session = await requireIdentityRole(pool, request, reply, auth, [
+        'admin',
+        'super_admin',
+      ]);
+      if (!session) return reply;
+      if (
+        !(await guardInvoice(
+          pool,
+          session.user.role,
+          session.user.id,
+          request.params.id,
+          rejectWith(reply),
+        ))
+      )
         return reply;
       const result = await pool.query(
         `SELECT i.name,i.sku,u.serial_code,u.purchase_price_paise,u.sticker_price_paise,
       i.unit_price_paise,i.line_discount_paise,i.quantity
-      FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=$1 ORDER BY i.name,u.serial_code`,
+      FROM billing_invoice_items i LEFT JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=$1 ORDER BY i.position,i.name,u.serial_code`,
         [request.params.id],
       );
       return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
@@ -516,10 +575,15 @@ export async function registerBillingRoutes(
       ]);
       if (!session) return reply;
       if (
-        session.user.role === 'seller' &&
-        !(await sellerOwnsInvoice(pool, request.params.id, session.user.id))
+        !(await guardInvoice(
+          pool,
+          session.user.role,
+          session.user.id,
+          request.params.id,
+          rejectWith(reply),
+        ))
       )
-        return fail(reply, 404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+        return reply;
       const invoice = await invoiceDetail(pool, request.params.id);
       return invoice
         ? reply.header('Cache-Control', 'no-store').send({ invoice })
@@ -538,10 +602,15 @@ export async function registerBillingRoutes(
       ]);
       if (!session) return reply;
       if (
-        session.user.role === 'seller' &&
-        !(await sellerOwnsInvoice(pool, request.params.id, session.user.id))
+        !(await guardInvoice(
+          pool,
+          session.user.role,
+          session.user.id,
+          request.params.id,
+          rejectWith(reply),
+        ))
       )
-        return fail(reply, 404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+        return reply;
       const invoice = await invoiceDetail(pool, request.params.id);
       if (!invoice) return fail(reply, 404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
       const filename = String((invoice as Record<string, unknown>).invoice_number).replace(
@@ -589,6 +658,16 @@ export async function registerBillingRoutes(
         'super_admin',
       ]);
       if (!session) return reply;
+      if (
+        !(await guardInvoice(
+          pool,
+          session.user.role,
+          session.user.id,
+          request.params.id,
+          rejectWith(reply),
+        ))
+      )
+        return reply;
       const repeated = await pool.query<{ invoice_id: string } & Record<string, unknown>>(
         'SELECT * FROM billing_invoice_corrections WHERE idempotency_key=$1',
         [request.body.idempotencyKey],
@@ -671,7 +750,10 @@ export async function registerBillingRoutes(
       customerEmail?: string;
       customerPhone?: string;
       customerAddress?: string;
-      paymentMethod?: 'cash' | 'upi' | 'card' | 'bank_transfer' | 'split';
+      invoiceNumber?: string;
+      billDate?: string;
+      couponCode?: string;
+      paymentMethod?: '' | 'cash' | 'upi' | 'card' | 'bank_transfer' | 'split';
       paymentBreakdown?: { cash: number; upi: number; card: number };
       expectedTotalPaise?: number;
       eventId?: string;
@@ -681,11 +763,13 @@ export async function registerBillingRoutes(
       items?: {
         productId?: string;
         name?: string;
+        sku?: string;
         unitPricePaise?: number;
         quantity: number;
         hsn?: string;
         lineDiscountPaise?: number;
         serialCodes?: string[];
+        customFields?: Record<string, string>;
       }[];
       idempotencyKey: string;
     };
@@ -701,13 +785,16 @@ export async function registerBillingRoutes(
           properties: {
             channel: { type: 'string', enum: ['online', 'offline'] },
             orderId: { type: 'string', format: 'uuid' },
-            customerName: { type: 'string', minLength: 2, maxLength: 200 },
+            customerName: { type: 'string', maxLength: 200 },
             customerEmail: { type: 'string', maxLength: 320 },
             customerPhone: { type: 'string', maxLength: 30 },
             customerAddress: { type: 'string', maxLength: 500 },
+            invoiceNumber: { type: 'string', pattern: invoiceNumberPattern },
+            billDate: { type: 'string', format: 'date' },
+            couponCode: { type: 'string', maxLength: 80 },
             paymentMethod: {
               type: 'string',
-              enum: ['cash', 'upi', 'card', 'bank_transfer', 'split'],
+              enum: ['', 'cash', 'upi', 'card', 'bank_transfer', 'split'],
             },
             expectedTotalPaise: { type: 'integer', minimum: 0, maximum: 2147483647 },
             paymentBreakdown: {
@@ -735,7 +822,9 @@ export async function registerBillingRoutes(
                 required: ['quantity'],
                 properties: {
                   productId: { type: 'string', format: 'uuid' },
-                  name: { type: 'string', minLength: 2, maxLength: 200 },
+                  name: { type: 'string', maxLength: 200 },
+                  sku: { type: 'string', maxLength: 80 },
+                  customFields: lineCustomFields,
                   unitPricePaise: { type: 'integer', minimum: 0, maximum: 10000000 },
                   quantity: { type: 'integer', minimum: 1, maximum: 100 },
                   lineDiscountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
@@ -772,6 +861,8 @@ export async function registerBillingRoutes(
         !(await isEventCashier(pool, b.eventId, session.user.id))
       )
         return fail(reply, 403, 'FORBIDDEN', 'You are not assigned to this event.');
+      // The event cash-up needs a payment on every bill, so an unspecified one counts as cash.
+      if (b.eventId && !b.paymentMethod) b.paymentMethod = 'cash';
       if (
         b.eventId &&
         (b.channel !== 'offline' ||
@@ -783,6 +874,16 @@ export async function registerBillingRoutes(
           400,
           'EVENT_SALE_INVALID',
           'Event sales require catalogue items and an event payment method.',
+        );
+      if (
+        session.user.role !== 'super_admin' &&
+        (b.invoiceNumber || (b.billDate && b.billDate !== (await todayIst(pool))))
+      )
+        return fail(
+          reply,
+          403,
+          'FORBIDDEN',
+          'Only the super admin can choose the invoice number or a bill date other than today.',
         );
       if (session.user.role === 'seller' && b.channel !== 'offline')
         return fail(reply, 403, 'FORBIDDEN', 'Sellers can issue counter-sale invoices only.');
@@ -803,27 +904,37 @@ export async function registerBillingRoutes(
       const managerOnly =
         customItems.length > 0 ||
         (b.discountPaise ?? 0) > 0 ||
-        b.items?.some((item) => (item.lineDiscountPaise ?? 0) > 0);
+        b.items?.some(
+          (item) => (item.lineDiscountPaise ?? 0) > 0 || item.unitPricePaise !== undefined,
+        );
       if (b.channel === 'offline' && managerOnly && session.user.role === 'seller')
         return fail(
           reply,
           403,
           'FORBIDDEN',
-          'Only an admin can add a discount or an item that is not in the catalogue.',
+          'Only an admin can add a discount, change a price, or add an item that is not in the catalogue.',
         );
-      if (customItems.some((item) => !item.name?.trim() || item.unitPricePaise === undefined))
-        return fail(reply, 400, 'CUSTOM_ITEM_INVALID', 'Give each custom item a name and price.');
+      if (
+        customItems.some(
+          (item) => !(item.name?.trim() || item.sku?.trim()) || item.unitPricePaise === undefined,
+        )
+      )
+        return fail(
+          reply,
+          400,
+          'CUSTOM_ITEM_INVALID',
+          'Give each item that is not in the catalogue a name (or SKU) and a price.',
+        );
       if (
         b.channel === 'offline' &&
-        (!b.customerName ||
-          !b.items?.length ||
+        (!b.items?.length ||
           new Set(catalogueItems.map((item) => item.productId)).size !== catalogueItems.length)
       )
         return fail(
           reply,
           400,
           'OFFLINE_DETAILS_REQUIRED',
-          'Add the customer and each offline product once.',
+          'Add at least one product, and each catalogue product only once.',
         );
       const client = await pool.connect();
       try {
@@ -859,7 +970,18 @@ export async function registerBillingRoutes(
             publicCode: 'BILLING_NOT_CONFIGURED',
           });
         const rule = settings.rows[0];
-        const number = await reserveInvoiceNumber(client, rule.invoice_prefix);
+        if (b.invoiceNumber) {
+          const taken = await client.query(
+            'SELECT 1 FROM billing_invoices WHERE invoice_number=$1',
+            [b.invoiceNumber],
+          );
+          if (taken.rowCount)
+            throw Object.assign(new Error(`Invoice number ${b.invoiceNumber} is already used.`), {
+              httpStatus: 409,
+              publicCode: 'INVOICE_NUMBER_TAKEN',
+            });
+        }
+        const number = b.invoiceNumber || (await reserveInvoiceNumber(client, rule.invoice_prefix));
         const invoiceId = randomUUID();
         const customerName = b.customerName?.trim() || '';
         const customerEmail = b.customerEmail?.trim() || '';
@@ -879,6 +1001,7 @@ export async function registerBillingRoutes(
           unitPricePaise: number;
           hsn?: string;
           lineDiscountPaise?: number;
+          customFields?: Record<string, string>;
           units?: {
             id: string;
             serialCode: string;
@@ -930,12 +1053,13 @@ export async function registerBillingRoutes(
             sku: product.sku,
             name: product.name,
             quantity: item.quantity,
-            unitPricePaise: product.price_paise,
+            unitPricePaise: item.unitPricePaise ?? product.price_paise,
             hsn: item.hsn || '',
             lineDiscountPaise: item.lineDiscountPaise ?? 0,
+            customFields: cleanCustomFields(item.customFields),
             units: [],
           });
-          subtotalPaise += product.price_paise * item.quantity;
+          subtotalPaise += (item.unitPricePaise ?? product.price_paise) * item.quantity;
           if (!b.eventId) {
             const updated = await client.query<{ available: number }>(
               'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
@@ -1003,12 +1127,13 @@ export async function registerBillingRoutes(
         for (const item of customItems) {
           lines.push({
             productId: null,
-            sku: 'CUSTOM',
-            name: item.name!.trim(),
+            sku: item.sku?.trim().toUpperCase() || 'CUSTOM',
+            name: item.name?.trim() || item.sku!.trim(),
             quantity: item.quantity,
             unitPricePaise: item.unitPricePaise!,
             hsn: item.hsn || '',
             lineDiscountPaise: item.lineDiscountPaise ?? 0,
+            customFields: cleanCustomFields(item.customFields),
           });
           subtotalPaise += item.unitPricePaise! * item.quantity;
         }
@@ -1048,8 +1173,10 @@ export async function registerBillingRoutes(
           `INSERT INTO billing_invoices
             (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
              customer_phone,subtotal_paise,shipping_paise,discount_paise,tax_paise,total_paise,
-             settings_snapshot,created_by,customer_address,payment_method,note,event_id,payment_breakdown)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+             settings_snapshot,created_by,customer_address,payment_method,note,event_id,payment_breakdown,
+             bill_date,coupon_code,coupon_discount_paise)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
+             COALESCE($22::date,${todayIstSql}),$23,$24)`,
           [
             invoiceId,
             b.idempotencyKey,
@@ -1072,14 +1199,17 @@ export async function registerBillingRoutes(
             b.note?.trim() || '',
             b.eventId ?? null,
             b.paymentBreakdown ? JSON.stringify(b.paymentBreakdown) : null,
+            b.billDate ?? null,
+            b.couponCode?.trim() || '',
+            b.discountPaise ?? 0,
           ],
         );
-        for (const line of lines) {
+        for (const [position, line] of lines.entries()) {
           const invoiceItemId = randomUUID();
           await client.query(
             `INSERT INTO billing_invoice_items
-              (id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,hsn,line_discount_paise)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              (id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,hsn,line_discount_paise,position,custom_fields)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
             [
               invoiceItemId,
               invoiceId,
@@ -1091,6 +1221,8 @@ export async function registerBillingRoutes(
               line.unitPricePaise * line.quantity,
               line.hsn || '',
               line.lineDiscountPaise ?? 0,
+              position,
+              JSON.stringify(line.customFields ?? {}),
             ],
           );
           for (const unit of line.units || [])
@@ -1162,8 +1294,38 @@ export async function registerBillingRoutes(
         JOIN billing_invoices i ON i.id=j.invoice_id
        ORDER BY j.created_at DESC,j.id DESC LIMIT 200`,
     );
-    return { items: result.rows };
+    const counts = await pool.query<{ status: string; n: string }>(
+      'SELECT status,count(*)::text AS n FROM billing_tally_jobs GROUP BY status',
+    );
+    return {
+      items: result.rows,
+      counts: Object.fromEntries(counts.rows.map((row) => [row.status, Number(row.n)])),
+      connectorConfigured: Boolean(config.tallyConnectorSecret),
+    };
   });
+
+  app.post(
+    '/api/admin/tally-jobs/retry-failed',
+    { schema: { tags: ['Tally sync'] } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [
+        'admin',
+        'super_admin',
+      ]);
+      if (!session) return reply;
+      const result = await pool.query(
+        `UPDATE billing_tally_jobs SET status='pending',available_at=now(),last_error=NULL,
+        lease_until=NULL,lease_owner=NULL WHERE status='failed' RETURNING id`,
+      );
+      if (result.rowCount)
+        await pool.query(
+          `INSERT INTO identity_audit_log(id,actor_id,action,request_id,metadata)
+         VALUES($1,$2,'tally.retry_failed',$3,$4)`,
+          [randomUUID(), session.user.id, request.id, JSON.stringify({ retried: result.rowCount })],
+        );
+      return { retried: result.rowCount ?? 0 };
+    },
+  );
 
   app.post<{ Params: { id: string } }>(
     '/api/admin/tally-jobs/:id/retry',

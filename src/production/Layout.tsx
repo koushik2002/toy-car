@@ -13,6 +13,8 @@ import {
   ShoppingBag,
   Truck,
   UserRound,
+  Moon,
+  Sun,
   X,
 } from 'lucide-react';
 import {
@@ -26,6 +28,7 @@ import { useSession } from './session';
 import { useCart } from './cart';
 import { useWishlist } from './wishlistStore';
 import { Empty, Modal, Photo, Quantity, useUI } from './ui';
+import { setAdminTheme, useAdminTheme } from './admin/theme';
 
 const scales = ['1:64', '1:43', '1:32', '1:24', '1:18'];
 const budgets = [499, 799, 999, 1499];
@@ -160,6 +163,7 @@ export function Layout({ children }: { children: ReactNode }) {
     };
   }, [query, browsable]);
 
+  const adminTheme = useAdminTheme();
   const billingDesk = location.pathname === '/admin/billing';
   const eventsDesk = /^\/admin\/events(?:\/|$)/.test(location.pathname);
   if (team && /^\/admin(?:\/|$)/.test(location.pathname)) {
@@ -187,16 +191,28 @@ export function Layout({ children }: { children: ReactNode }) {
               ) : user?.role === 'admin' || user?.role === 'super_admin' ? (
                 <Link to="/admin">Dashboard</Link>
               ) : null}
-              <Link to="/shop">
-                Customer view <ArrowUpRight size={15} />
+              <Link to="/shop" aria-label="Customer view">
+                <span className="counter-label">Customer view</span> <ArrowUpRight size={15} />
               </Link>
-              <Link to="/account">
-                <UserRound size={17} /> Account
+              <Link to="/account" aria-label="Account">
+                <UserRound size={17} /> <span className="counter-label">Account</span>
               </Link>
+              <button
+                type="button"
+                className="theme-toggle"
+                aria-label={
+                  adminTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
+                }
+                title={adminTheme === 'dark' ? 'Light theme' : 'Dark theme'}
+                onClick={() => setAdminTheme(adminTheme === 'dark' ? 'light' : 'dark')}
+              >
+                {adminTheme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
+                <span className="counter-label">{adminTheme === 'dark' ? 'Light' : 'Dark'}</span>
+              </button>
             </nav>
           </div>
         </header>
-        <main id="main-content" className="admin-workspace" tabIndex={-1}>
+        <main id="main-content" className="admin-workspace" data-theme={adminTheme} tabIndex={-1}>
           {children}
         </main>
       </>
@@ -244,7 +260,13 @@ export function Layout({ children }: { children: ReactNode }) {
             : 'PAN-INDIA DELIVERY 🇮🇳'}
         </span>
       </div>
-      <header className={location.pathname === '/' ? 'site-header compact-header' : 'site-header'}>
+      <header
+        className={
+          location.pathname === '/'
+            ? 'site-header compact-header home-overlay-header'
+            : 'site-header'
+        }
+      >
         <div className="container header-main">
           <Logo />
           <div className="header-search">

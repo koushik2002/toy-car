@@ -1,0 +1,85 @@
+.admin-workspace .tally-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px 28px;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+.admin-workspace .tally-status > div:first-child {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  flex: 1 1 360px;
+  min-width: 0;
+}
+.admin-workspace .tally-status h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+}
+.admin-workspace .tally-status p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.admin-workspace .tally-plug {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.admin-workspace .tally-plug.on {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+.admin-workspace .tally-needs {
+  flex: 1 1 300px;
+  min-width: 0;
+  font-size: 13px;
+}
+.admin-workspace .tally-needs ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+}
+.admin-workspace .tally-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.admin-workspace .tally-chips button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--ws-cell-border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.admin-workspace .tally-chips button.active {
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+  border-color: var(--ws-selected-border);
+}
+.admin-workspace .tally-chips strong {
+  font-variant-numeric: tabular-nums;
+}
+.admin-workspace .tally-error {
+  white-space: normal;
+  min-width: 220px;
+  max-width: 420px;
+  color: var(--bad-text);
+}
+.admin-workspace .tally-needs ul {
+  list-style: disc;
+}

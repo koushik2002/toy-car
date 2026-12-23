@@ -237,21 +237,166 @@
   width: 104px;
   height: 84px;
 }
+/* Home page, large screens: the header sits inside the garage photo's dark top band (search and
+   account icons) with the menu just under it, both clear of the logo painted into the photo. The
+   band is 8% of the 16:9 photo's height, i.e. 4.5% of the viewport width. */
+@media (min-width: 1100px) {
+  .site-header.home-overlay-header {
+    --band: 4.5vw;
+    --nav-row: 42px;
+    margin-bottom: calc(-1 * (var(--band) + var(--nav-row)));
+    background: transparent;
+    border-bottom: 0;
+  }
+  .home-overlay-header .header-main,
+  .home-overlay-header .nav-inner {
+    width: auto;
+    padding: 0 2.5vw 0 21vw;
+  }
+  .site-header.home-overlay-header .header-main {
+    height: var(--band);
+    gap: 3vw;
+  }
+  .home-overlay-header .header-main > .brand {
+    display: none;
+  }
+  .home-overlay-header .header-search {
+    max-width: 620px;
+  }
+  .home-overlay-header .header-search form {
+    height: min(42px, calc(var(--band) - 16px));
+    background: #151a23e6;
+  }
+  .home-overlay-header .header-actions .icon-btn {
+    gap: 3px;
+    padding: 2px 5px;
+  }
+  .home-overlay-header .nav-wrap {
+    border-top: 0;
+    position: relative;
+    /* A solid menu bar in the photo band's colour, starting right of the logo, fading out below. */
+    background: linear-gradient(to right, #0b0e1300 18vw, #0b0e13 21vw);
+  }
+  .home-overlay-header .nav-wrap::after {
+    content: '';
+    position: absolute;
+    inset: 100% 0 auto 18vw;
+    height: 22px;
+    background: linear-gradient(#0b0e13, #0b0e1300);
+    pointer-events: none;
+  }
+  .home-overlay-header .nav-inner {
+    height: var(--nav-row);
+  }
+  .home-overlay-header .nav-inner nav > a,
+  .home-overlay-header .mega-trigger > button {
+    text-shadow: 0 1px 3px #000;
+  }
+}
 .garage-hero {
   position: relative;
   background: #0c1218;
   color: #fff;
 }
 .garage-hero-art {
-  /* Show the garage between the mockup's navigation and its illustrated button. */
-  aspect-ratio: 1600 / 712;
+  /* Show the garage from the top (so its logo is whole) down to just above its painted button. */
+  aspect-ratio: 1600 / 880;
   overflow: hidden;
 }
-.garage-hero-art img {
+.garage-stage {
+  position: relative;
+}
+/* The photo has a menu painted into its top band; cover it in the band's own colour, leaving the logo. */
+.garage-stage-mask {
+  position: absolute;
+  top: 0;
+  left: 12%;
+  right: 0;
+  height: 8%;
+  background: linear-gradient(to right, #0b0e1300, #0b0e13 1.5%);
+  pointer-events: none;
+}
+/* The real Tiny Kars logo replaces the simplified one painted into the photo: a soft dark patch hides
+   the painted logo, and the logo's black background blends into it. */
+.garage-logo {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 18.5%;
+  height: 21%;
+  background: radial-gradient(ellipse 50% 50% at 50% 42%, #0b0e13 72%, #0b0e1300 100%);
+  pointer-events: none;
+}
+.garage-logo img {
+  position: absolute;
+  left: 4%;
+  top: -10%;
+  width: 76%;
+  aspect-ratio: 1;
+  mix-blend-mode: lighten;
+}
+/* Each pedestal's painted brand logo is covered by a plate naming the real brand of its car. */
+.garage-plate {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  padding: 0 0.4em;
+  overflow: hidden;
+  border-radius: 6px;
+  background: linear-gradient(#24272e, #101216 55%, #17191e);
+  box-shadow: inset 0 1px 0 #ffffff1f;
+  color: #fff;
+  font:
+    italic 800 1.55vw / 1 'Barlow Condensed',
+    sans-serif;
+  letter-spacing: 0.02em;
+  text-align: center;
+  text-overflow: ellipsis;
+  text-shadow: 0 0 10px #ff8a1f99;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.garage-plate-1 {
+  left: 5.3%;
+  top: 55%;
+  width: 10%;
+  height: 6.4%;
+}
+.garage-plate-2 {
+  left: 18.4%;
+  top: 58.3%;
+  width: 9.7%;
+  height: 6.2%;
+}
+.garage-plate-3 {
+  left: 31.3%;
+  top: 57.8%;
+  width: 11.8%;
+  height: 7.3%;
+}
+.garage-plate-4 {
+  left: 59.7%;
+  top: 58%;
+  width: 9.4%;
+  height: 7.3%;
+}
+.garage-plate-5 {
+  left: 73.1%;
+  top: 58%;
+  width: 9.7%;
+  height: 6.4%;
+}
+.garage-plate-6 {
+  left: 87.2%;
+  top: 56.2%;
+  width: 8.7%;
+  height: 5.6%;
+}
+.garage-stage > img {
   display: block;
   width: 100%;
   height: auto;
-  transform: translateY(-8.1%);
 }
 .garage-hero-actions {
   display: grid;
@@ -314,116 +459,125 @@
   }
 }
 
-.garage-live {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(180px, 34%);
-  align-items: center;
-  max-width: 1300px;
-  padding: 30px clamp(20px, 5vw, 76px) 0;
-  margin: auto;
-}
 .garage-hero {
-  background: radial-gradient(ellipse at 70% 45%, #244963 0%, #121e2b 40%, #0b1018 75%);
   border-bottom: 2px solid #e47c20;
 }
-.garage-live-copy h1 {
-  font:
-    800 clamp(48px, 7vw, 104px)/0.95 'Barlow Condensed',
-    sans-serif;
-  text-transform: uppercase;
-  margin: 16px 0 20px;
-  max-width: 700px;
-}
-.garage-live-copy h1 span {
-  display: block;
-  color: #ff990e;
-}
-.garage-live-copy p {
-  color: #c6d3e1;
-  font-weight: 600;
-  line-height: 1.5;
-}
-.garage-live-copy .garage-shop-link {
-  margin-top: 26px;
-}
-.garage-mascot {
-  display: block;
-  width: 100%;
-  height: clamp(250px, 36vw, 500px);
-  object-fit: contain;
-  object-position: bottom;
-}
-.garage-featured {
-  max-width: 1300px;
-  margin: auto;
-  padding: 18px clamp(20px, 5vw, 76px) 24px;
-}
-.garage-featured h2 {
-  font:
-    700 26px 'Barlow Condensed',
-    sans-serif;
-  margin: 0 0 12px;
-}
-.garage-feature-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-  gap: 12px;
-}
-.garage-feature-grid a {
+/* Flagship cars sit in lit display cases on the photo's six pedestals, covering the painted cars.
+   Boxes are percentages of the 1600 x 900 garage photo, so they scale with it. */
+.garage-podium {
+  position: absolute;
   overflow: hidden;
-  display: grid;
-  background: #141e2b;
-  color: white;
-  border: 1px solid #46556b;
-  border-radius: 12px;
+  display: block;
+  border: 1px solid #ffb25e;
+  border-radius: 10px;
+  background: #e9edf1;
+  box-shadow:
+    0 0 0 1px #0008,
+    0 0 18px #ff8a1f80,
+    0 10px 18px #000a;
+  color: #fff;
   text-decoration: none;
+  transition:
+    transform 0.2s ease,
+    box-shadow 0.2s ease;
 }
-.garage-feature-grid img {
+.garage-podium img {
   width: 100%;
-  aspect-ratio: 4/3;
+  height: 100%;
   object-fit: cover;
+  object-position: 50% 54%;
 }
-.garage-feature-grid a div {
-  padding: 12px;
-  display: grid;
-  gap: 4px;
+.garage-podium:hover,
+.garage-podium:focus-visible {
+  transform: translateY(-4%) scale(1.04);
+  box-shadow:
+    0 0 0 1px #0008,
+    0 0 26px #ffa53dcc,
+    0 14px 22px #000c;
+  outline: none;
+  z-index: 1;
 }
-.garage-feature-grid a small {
-  color: #b4c3d2;
+.garage-podium-price {
+  position: absolute;
+  top: 6%;
+  right: 4%;
+  padding: 0.15em 0.55em;
+  border-radius: 999px;
+  background: #ba3d00;
+  font:
+    800 clamp(9px, 0.85vw, 14px) / 1.3 'Barlow Condensed',
+    sans-serif;
 }
-.garage-feature-grid a b {
-  color: #ffd03c;
+.garage-podium-name {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 1.6em 0.7em 0.45em;
+  overflow: hidden;
+  background: linear-gradient(transparent, #000d 55%);
+  font:
+    700 clamp(10px, 0.85vw, 14px) / 1.2 'DM Sans',
+    sans-serif;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(100%);
+  transition:
+    opacity 0.2s ease,
+    transform 0.2s ease;
+}
+.garage-podium:hover .garage-podium-name,
+.garage-podium:focus-visible .garage-podium-name {
+  opacity: 1;
+  transform: none;
+}
+.garage-podium-1 {
+  left: 2.875%;
+  top: 41.78%;
+  width: 14.25%;
+  height: 11.56%;
+}
+.garage-podium-2 {
+  left: 17.625%;
+  top: 44.22%;
+  width: 12.375%;
+  height: 12.44%;
+}
+.garage-podium-3 {
+  left: 30.375%;
+  top: 42.67%;
+  width: 14.5%;
+  height: 13.56%;
+}
+.garage-podium-4 {
+  left: 55.625%;
+  top: 42.78%;
+  width: 13.625%;
+  height: 13.56%;
+}
+.garage-podium-5 {
+  left: 69.375%;
+  top: 42.11%;
+  width: 14.375%;
+  height: 14.22%;
+}
+.garage-podium-6 {
+  left: 83.875%;
+  top: 42.22%;
+  width: 12.75%;
+  height: 13.33%;
 }
 @media (max-width: 640px) {
-  .garage-live {
-    padding: 20px 14px 0;
-    gap: 0;
-    grid-template-columns: minmax(0, 1fr) minmax(110px, 40%);
+  .garage-podium {
+    border-radius: 5px;
   }
-  .garage-live-copy h1 {
-    font-size: clamp(34px, 9vw, 56px);
+  .garage-podium-price {
+    display: none;
   }
-  .garage-live-copy p {
-    font-size: 11px;
-  }
-  .garage-mascot {
-    height: 250px;
-  }
-  .garage-live-copy .garage-shop-link {
-    padding: 8px 12px;
-    font-size: 12px;
-    margin-top: 12px;
-    gap: 5px;
-  }
-  .garage-feature-grid {
-    display: flex;
-    overflow-x: auto;
-    scroll-snap-type: x mandatory;
-    padding-bottom: 8px;
-  }
-  .garage-feature-grid a {
-    flex: 0 0 150px;
-    scroll-snap-align: start;
+}
+@media (prefers-reduced-motion: reduce) {
+  .garage-podium,
+  .garage-podium-name {
+    transition: none;
   }
 }
 
@@ -437,4 +591,188 @@
   .toasts .toast button {
     pointer-events: auto;
   }
+}
+
+/* Shop Now sits on the photo, over the button painted into it (desktop and tablet). */
+.garage-stage-shop {
+  position: absolute;
+  left: 39.1%;
+  top: 87.4%;
+  width: 21.25%;
+  height: 8%;
+  min-height: 0;
+  padding: 0;
+  gap: 0.6em;
+  font-size: max(12px, 1.45vw);
+  border-width: 2px;
+  box-shadow:
+    0 0 0 3px #0b0e13,
+    0 0 24px #fb6800a0;
+}
+.garage-stage-shop svg {
+  width: 1.25em;
+  height: 1.25em;
+}
+.garage-hero-actions,
+.garage-mobile-cars {
+  display: none;
+}
+@media (max-width: 640px) {
+  /* Phones: the photo is small, so crop above its painted button and use real controls below. */
+  .garage-hero-art {
+    aspect-ratio: 1600 / 784;
+  }
+  .garage-stage-shop {
+    display: none;
+  }
+  .garage-hero-actions {
+    display: grid;
+  }
+  .garage-mobile-cars {
+    display: flex;
+    gap: 10px;
+    overflow-x: auto;
+    padding: 14px 16px 2px;
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: 16px;
+    scrollbar-width: none;
+  }
+  .garage-mobile-cars > a {
+    flex: 0 0 62%;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 42% 1fr;
+    align-items: center;
+    border: 1px solid #ff9c4466;
+    border-radius: 12px;
+    background: #141b25;
+    color: #fff;
+    scroll-snap-align: start;
+  }
+  .garage-mobile-cars img {
+    width: 100%;
+    height: 100%;
+    aspect-ratio: 1;
+    object-fit: cover;
+    background: #e9edf1;
+  }
+  .garage-mobile-cars span {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+    padding: 10px 12px;
+  }
+  .garage-mobile-cars small {
+    color: #b4c3d2;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .garage-mobile-cars strong {
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    font-size: 13px;
+    line-height: 1.25;
+  }
+  .garage-mobile-cars b {
+    color: #ffd03c;
+    font-size: 14px;
+  }
+}
+.closing-section .garage-shop-link {
+  margin-top: 6px;
+}
+@media (min-width: 901px) {
+  /* As many tiles as there are scales in stock. */
+  .scale-grid {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  }
+}
+
+/* Readability: lift the smallest labels (many were 7-10px) to comfortable sizes. */
+.announcement {
+  font-size: 11px;
+}
+.header-actions span {
+  font-size: 11px;
+}
+.header-actions i {
+  width: 17px;
+  height: 17px;
+  font-size: 10px;
+}
+.nav-inner nav > a,
+.mega-trigger > button {
+  font-size: 12.5px;
+}
+.nav-tag {
+  font-size: 9px;
+}
+.header-search input {
+  font-size: 13px;
+}
+.promise-strip b {
+  font-size: 14px;
+}
+.promise-strip small {
+  font-size: 12px;
+}
+.section-kicker,
+.eyebrow {
+  font-size: 11.5px;
+}
+.brand-tile span {
+  font-size: 11.5px;
+}
+.collection-tabs button {
+  font-size: 13px;
+}
+.collection-tabs button span {
+  font-size: 9px;
+}
+.tabs-caption {
+  font-size: 12px;
+}
+.card-badges span {
+  font-size: 9.5px;
+}
+.product-meta span {
+  font-size: 10.5px;
+}
+.product-series,
+.product-bottom del {
+  font-size: 11.5px;
+}
+.stock-note,
+.offer-note {
+  font-size: 11px;
+}
+.offer-stamp span {
+  font-size: 9px;
+}
+.offer-banner p {
+  font-size: 14px;
+}
+.offer-banner .btn {
+  font-size: 13px;
+}
+.scale-no {
+  font-size: 10.5px;
+}
+.scale-grid > a > span:not(.scale-no) {
+  font-size: 12px;
+}
+.budget-row > span {
+  font-size: 11px;
+}
+.budget-row a {
+  font-size: 12.5px;
+}
+.rare-section-actions p {
+  font-size: 13.5px;
+}
+.closing-trust span {
+  font-size: 12.5px;
 }

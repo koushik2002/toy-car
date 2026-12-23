@@ -1,0 +1,261 @@
+/* Admin dashboard. Colours come only from the workspace theme tokens (control-room.css). */
+.dash {
+  display: grid;
+  gap: 22px;
+}
+.dash .admin-page-heading {
+  margin-bottom: 0;
+}
+.dash-greeting {
+  margin: -14px 0 0;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+}
+.dash-greeting span {
+  color: var(--muted);
+  font-weight: 400;
+}
+.dash-section-title {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font:
+    700 12px/1.2 'DM Sans',
+    sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.dash-grid {
+  display: grid;
+  gap: 12px;
+}
+.dash-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.dash-grid-month {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* KPI tile: tinted icon, label, value, optional note. */
+.admin-workspace .dash-kpi {
+  --tone-text: var(--red);
+  --tone-bg: var(--bad-bg);
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-height: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--ws-shadow);
+  color: var(--text);
+  text-decoration: none;
+  transition:
+    border-color 0.15s ease,
+    transform 0.15s ease;
+}
+.admin-workspace .dash-kpi:hover {
+  border-color: var(--tone-text);
+  transform: translateY(-1px);
+}
+.admin-workspace .dash-kpi:focus-visible {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: 2px;
+}
+.dash-kpi.tone-amber {
+  --tone-text: var(--warn-text);
+  --tone-bg: var(--warn-bg);
+}
+.dash-kpi.tone-green {
+  --tone-text: var(--ok-text);
+  --tone-bg: var(--ok-bg);
+}
+.dash-kpi.tone-blue {
+  --tone-text: var(--info-text);
+  --tone-bg: var(--info-bg);
+}
+.dash-kpi.tone-violet {
+  --tone-text: var(--violet-text);
+  --tone-bg: var(--violet-bg);
+}
+.dash-kpi-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--tone-bg);
+  color: var(--tone-text);
+}
+.dash-kpi-text {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.dash-kpi-label {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+.admin-workspace .dash-kpi strong {
+  color: var(--text);
+  font:
+    700 22px/1.15 'DM Sans',
+    sans-serif;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.dash-kpi small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.dash-kpi-go {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.dash-kpi:hover .dash-kpi-go,
+.dash-kpi:focus-visible .dash-kpi-go {
+  opacity: 1;
+}
+.dash-kpi-large {
+  padding: 18px;
+}
+.dash-kpi-large .dash-kpi-icon {
+  width: 42px;
+  height: 42px;
+}
+.admin-workspace .dash-kpi-large strong {
+  font-size: 30px;
+}
+
+/* 30-day figures beside the attention list. */
+.dash-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 34%);
+  gap: 18px;
+  align-items: start;
+}
+.dash-footnote {
+  margin: 10px 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.dash-attention {
+  margin: 0;
+  padding: 16px;
+}
+.admin-workspace .dash-attention h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+.dash-attention h2 > svg {
+  color: var(--warn-text);
+}
+.dash-pill {
+  margin-left: auto;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.dash-pill.ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+.dash-pill.warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.dash-attention ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.dash-attention a {
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 14px;
+  text-decoration: none;
+}
+.dash-attention a:hover {
+  background: var(--ws-hover);
+  color: var(--text);
+}
+.dash-attention a:focus-visible {
+  outline: 2px solid var(--ws-focus);
+}
+.dash-attention a b {
+  color: var(--ok-text);
+}
+.dash-attention a.is-due {
+  color: var(--text);
+  font-weight: 600;
+}
+.dash-attention a.is-due svg {
+  color: var(--warn-text);
+}
+.dash-attention a.is-due b {
+  min-width: 28px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  text-align: center;
+}
+.dash-charts {
+  margin: 0;
+}
+
+@media (max-width: 1100px) {
+  .dash-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dash-split {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 520px) {
+  .dash-grid-4 {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .dash-kpi-large,
+  .admin-workspace .dash-kpi {
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+  }
+  .admin-workspace .dash-kpi-large strong {
+    font-size: 24px;
+  }
+}
+
+/* Let grid children shrink below their content width so phones never scroll sideways. */
+.dash,
+.dash > *,
+.dash-split > *,
+.dash-grid > *,
+.dash-charts > * {
+  min-width: 0;
+}
+.dash-kpi-label {
+  overflow-wrap: anywhere;
+}

@@ -5,7 +5,15 @@ import { requireIdentityRole } from './routes.js';
 
 export async function registerAuditRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
   app.get<{
-    Querystring: { q?: string; action?: string; actorId?: string; limit?: number; offset?: number };
+    Querystring: {
+      q?: string;
+      action?: string;
+      actorId?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+      offset?: number;
+    };
   }>(
     '/api/admin/audit-logs',
     {
@@ -18,6 +26,8 @@ export async function registerAuditRoutes(app: FastifyInstance, pool: Pool, auth
             q: { type: 'string', maxLength: 100 },
             action: { type: 'string', maxLength: 120 },
             actorId: { type: 'string', format: 'uuid' },
+            from: { type: 'string', format: 'date' },
+            to: { type: 'string', format: 'date' },
             limit: { type: 'integer', minimum: 1, maximum: 100 },
             offset: { type: 'integer', minimum: 0, maximum: 100000 },
           },
@@ -36,6 +46,19 @@ export async function registerAuditRoutes(app: FastifyInstance, pool: Pool, auth
       if (request.query.actorId) {
         values.push(request.query.actorId);
         where.push(`a.actor_id=$${values.length}`);
+      }
+      // Dates are days in India time: from the start of `from` up to the end of `to`.
+      if (request.query.from) {
+        values.push(request.query.from);
+        where.push(
+          `a.created_at >= ($${values.length}::date)::timestamp AT TIME ZONE 'Asia/Kolkata'`,
+        );
+      }
+      if (request.query.to) {
+        values.push(request.query.to);
+        where.push(
+          `a.created_at < (($${values.length}::date)+1)::timestamp AT TIME ZONE 'Asia/Kolkata'`,
+        );
       }
       if (request.query.q?.trim()) {
         values.push(`%${request.query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
@@ -78,6 +101,27 @@ export async function registerAuditRoutes(app: FastifyInstance, pool: Pool, auth
             : null,
         })),
       });
+    },
+  );
+
+  // Options for the filter drop-downs: every action ever logged and everyone who has acted.
+  app.get(
+    '/api/admin/audit-logs/filters',
+    { schema: { tags: ['Admin audit'] } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
+        return reply;
+      const actions = await pool.query<{ action: string }>(
+        'SELECT DISTINCT action FROM identity_audit_log ORDER BY action LIMIT 500',
+      );
+      const actors = await pool.query<{ id: string; name: string; email: string }>(
+        `SELECT u.id,u.name,u.email FROM identity_users u
+          WHERE EXISTS (SELECT 1 FROM identity_audit_log a WHERE a.actor_id=u.id)
+          ORDER BY lower(u.name),u.id LIMIT 500`,
+      );
+      return reply
+        .header('Cache-Control', 'no-store')
+        .send({ actions: actions.rows.map((row) => row.action), actors: actors.rows });
     },
   );
 }
