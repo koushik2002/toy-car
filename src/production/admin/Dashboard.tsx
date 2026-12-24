@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Boxes,
+  CalendarDays,
   CheckCircle2,
   IndianRupee,
   MailWarning,
@@ -30,7 +31,7 @@ import {
 import { dateTime, money } from '../api';
 import { useResource } from '../useResource';
 import { Badge, Empty, ErrorPanel, PageLoading } from '../ui';
-import { PageHeading, useRole } from './shared';
+import { PageHeading } from './shared';
 import { chartColours, useAdminTheme } from './theme';
 import './dashboard.css';
 
@@ -46,6 +47,16 @@ type Dashboard = {
   averageOrderPaise: number;
   offlineRevenueTodayPaise: number;
   offlineBillsToday: number;
+  eventRevenueTodayPaise: number;
+  eventBillsToday: number;
+  liveEvents: {
+    id: string;
+    name: string | null;
+    eventDate: string | null;
+    carsTaken: number;
+    carsSold: number;
+    salesPaise: number;
+  }[];
   lowStock: number;
   pendingShipments: number;
   failedTallyJobs: number;
@@ -93,18 +104,8 @@ function KpiTile({ tile, large = false }: { tile: Tile; large?: boolean }) {
   );
 }
 
-const greeting = () => {
-  const hour = Number(
-    new Intl.DateTimeFormat('en-IN', { hour: 'numeric', hour12: false, timeZone: 'Asia/Kolkata' })
-      .format(new Date())
-      .replace(/\D/g, ''),
-  );
-  return hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
-};
-
 export function DashboardPage() {
   const data = useResource<Dashboard>('/admin/dashboard');
-  const { user } = useRole();
   const colours = chartColours[useAdminTheme()];
   if (data.loading) return <PageLoading label="Loading the dashboard…" />;
   if (data.error || !data.data)
@@ -129,6 +130,14 @@ export function DashboardPage() {
       Icon: ReceiptText,
       to: '/admin/billing',
       tone: 'amber',
+    },
+    {
+      label: 'Event sales today',
+      value: money(d.eventRevenueTodayPaise),
+      note: `${d.eventBillsToday} ${d.eventBillsToday === 1 ? 'bill' : 'bills'}`,
+      Icon: CalendarDays,
+      to: '/admin/events',
+      tone: 'violet',
     },
     {
       label: 'Waiting to ship',
@@ -211,18 +220,6 @@ export function DashboardPage() {
   return (
     <div className="dash">
       <PageHeading title="Dashboard" />
-      <p className="dash-greeting">
-        {greeting()}
-        {user?.name ? `, ${user.name.split(' ')[0]}` : ''}.{' '}
-        <span>
-          {new Intl.DateTimeFormat('en-IN', {
-            weekday: 'long',
-            day: 'numeric',
-            month: 'long',
-            timeZone: 'Asia/Kolkata',
-          }).format(new Date())}
-        </span>
-      </p>
 
       <section aria-labelledby="dash-today">
         <h2 id="dash-today" className="dash-section-title">
@@ -233,6 +230,43 @@ export function DashboardPage() {
             <KpiTile key={tile.label} tile={tile} large />
           ))}
         </div>
+        {d.liveEvents.length > 0 && (
+          <div className="panel dash-live" aria-label="Live events">
+            <h3>
+              <span className="live-dot" aria-hidden="true" /> Live events
+            </h3>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Event</th>
+                    <th>Date</th>
+                    <th className="num">Cars taken</th>
+                    <th className="num">Sold</th>
+                    <th className="num">Sales so far</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {d.liveEvents.map((event) => (
+                    <tr key={event.id}>
+                      <td>
+                        <Link to={`/admin/events/${event.id}`}>
+                          {event.name || 'Untitled event'}
+                        </Link>
+                      </td>
+                      <td>{event.eventDate || '—'}</td>
+                      <td className="num">{event.carsTaken}</td>
+                      <td className="num">{event.carsSold}</td>
+                      <td className="num">
+                        <b>{money(event.salesPaise)}</b>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </section>
 
       <div className="dash-split">
@@ -245,10 +279,6 @@ export function DashboardPage() {
               <KpiTile key={tile.label} tile={tile} />
             ))}
           </div>
-          <p className="dash-footnote">
-            Gross profit counts only bills with complete purchase costs, before other expenses and
-            refunds. Bills with credit or void corrections are left out.
-          </p>
         </section>
         <section className="panel dash-attention" aria-labelledby="dash-attention">
           <h2 id="dash-attention">
@@ -315,7 +345,6 @@ export function DashboardPage() {
         </div>
         <div className="panel chart-panel">
           <h2>SALES BY BRAND</h2>
-          <small className="muted">Item value of paid online orders · before discounts</small>
           <div className="chart-box">
             {brands.length ? (
               <ResponsiveContainer width="100%" height="100%">

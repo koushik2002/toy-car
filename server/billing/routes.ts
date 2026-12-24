@@ -437,8 +437,7 @@ export async function registerBillingRoutes(
         values.push(value);
         return '$' + values.length;
       };
-      if (session.user.role === 'seller')
-        where.push(`b.created_by=${add(session.user.id)} AND b.channel='offline'`);
+      if (session.user.role === 'seller') where.push(`b.channel='offline'`);
       if (query.eventId) where.push(`b.event_id=${add(query.eventId)}`);
       // Admins and sellers only ever see today's bills (India date, server clock); the date
       // filters below cannot widen that.

@@ -912,8 +912,7 @@ export function InvoiceSheet({ mode, invoice, event, onSaved }: Props) {
           >
             {pending
               ? `Adding ${pending === 1 ? 'item' : `${pending} items`}…`
-              : notice.text ||
-                'Scanning fills the next empty row. You can also type a SKU or product name straight into the table.'}
+              : notice.text || 'Scan a barcode or type a SKU in the table.'}
           </p>
         </form>
       )}
@@ -1025,8 +1024,8 @@ export function InvoiceSheet({ mode, invoice, event, onSaved }: Props) {
 
         <div className="inv-grid-bar">
           <span className="muted">
-            {filledRows} {filledRows === 1 ? 'line' : 'lines'} · {sum.pieces} pieces. Click a cell
-            and type, or paste a block copied from Excel. Enter moves down.
+            {filledRows} {filledRows === 1 ? 'line' : 'lines'} · {sum.pieces}{' '}
+            {sum.pieces === 1 ? 'piece' : 'pieces'}
           </span>
           <button
             type="button"
@@ -1291,11 +1290,6 @@ export function InvoiceSheet({ mode, invoice, event, onSaved }: Props) {
               Auto-pick the missing numbered cars
             </button>
           )}
-          <span className="muted">
-            {manager
-              ? 'A SKU that is not in the catalogue becomes a typed item: give it a name and price.'
-              : 'Pick products from the catalogue; prices follow the catalogue.'}
-          </span>
         </div>
 
         <div className="inv-coupon">
@@ -1369,7 +1363,7 @@ export function InvoiceSheet({ mode, invoice, event, onSaved }: Props) {
                   ? `Payments match G. TOTAL (${money(sum.total)}).`
                   : state.bank
                     ? 'Bank transfer for the whole bill.'
-                    : 'Leave all three blank if the payment mode is not known. Amounts you enter must add up to G. TOTAL.')}
+                    : '')}
             {!online && paymentProblem && (
               <span className="inv-fixes">
                 {' '}
@@ -1493,11 +1487,6 @@ export function InvoiceSheet({ mode, invoice, event, onSaved }: Props) {
             {busy ? 'SAVING…' : 'SUBMIT'}
           </button>
         </div>
-        {editing && !dirty && !locked && (
-          <p className="muted inv-actions-note">
-            Change any cell, then SUBMIT to record a revision.
-          </p>
-        )}
       </div>
     </section>
   );

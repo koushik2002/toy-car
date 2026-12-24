@@ -52,6 +52,8 @@ const migrations = [
   new URL('./identity/004_team_sheet.sql', import.meta.url),
   new URL('./commerce/012_offer_finance_sheets.sql', import.meta.url),
   new URL('./catalogue/023_label_templates_optional.sql', import.meta.url),
+  new URL('./catalogue/024_purchase_payment.sql', import.meta.url),
+  new URL('./catalogue/025_barcode_designs.sql', import.meta.url),
 ];
 
 export async function migrate(pool: pg.Pool) {

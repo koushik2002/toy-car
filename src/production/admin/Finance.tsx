@@ -80,11 +80,7 @@ export function FinancePage() {
   );
   return (
     <>
-      <PageHeading title="REWARDS, CREDIT & REFUNDS." />
-      <p className="muted">
-        Every change is saved as a permanent ledger entry and can be traced later. Card, UPI and
-        bank details are never stored here.
-      </p>
+      <PageHeading title="Loyalty & refunds" />
       <div className="fsheet-tabs" role="tablist" aria-label="Loyalty and refunds">
         {tabs.map(([id, label]) => (
           <button
@@ -271,7 +267,6 @@ function Refunds() {
           </select>
         </>
       }
-      hint="Amounts, methods and reasons of recorded refunds never change. You can type in your own columns here. Use Add row to record a new refund."
       confirmSave={(_changes, created) => {
         if (!created.length) return null;
         const lines = created.map((c) => {
@@ -408,7 +403,6 @@ function Balances() {
           )}
         </>
       }
-      hint="Type the new points or store-credit balance. The difference is saved as an adjustment in the ledger, with your reason if you add one. Store credit cannot go below ₹0."
       confirmSave={(changes) =>
         `Save these adjustments? They are written to the ledger and logged.\n\n${changes
           .map(({ row, cells }) => {
@@ -705,7 +699,6 @@ function Rules() {
           throw new Error('A rule needs the value of one point in rupees.');
         await send('POST', '/admin/loyalty-policies', out, csrfToken);
       }}
-      hint="Click a cell and type. Leave a limit empty if there is none. Changing the live rule changes what customers earn and redeem at once, and is logged."
       rowActions={
         superAdmin
           ? (p) => (

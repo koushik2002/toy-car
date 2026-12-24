@@ -6,7 +6,7 @@ import './team.css';
 export function TeamPage() {
   return (
     <>
-      <PageHeading title="THE TEAM & THE CODES." />
+      <PageHeading title="Team & codes" />
       <div className="team-sheets">
         <MembersSheet />
         <CodesSheet />

@@ -1,20 +1,15 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Barcode,
-  ClipboardCheck,
-  Search,
-  SlidersHorizontal,
-} from 'lucide-react';
-import { apiBase, dateTime, mutate, request, send } from '../api';
+import { ArrowLeft, ArrowRight, ClipboardCheck, Search, SlidersHorizontal } from 'lucide-react';
+import { dateTime, mutate, request, send } from '../api';
 import { Badge, Empty, Modal, useUI } from '../ui';
 import { useResource } from '../useResource';
 import type { AdminProduct } from './Products';
 import { CountStock } from './CountStock';
 import { InventoryPieces } from './InventoryPieces';
 import { newKey, PageHeading, useRole } from './shared';
+import { BarcodesDialog } from './BarcodesDialog';
+import './products.css';
 import './inventory.css';
 
 type Movement = {
@@ -28,7 +23,6 @@ type Movement = {
   actor: string;
   at: string;
 };
-type Unit = { id: string; serialCode: string; state: string };
 const pageSize = 50;
 const reasons = ['Received', 'Damaged', 'Sold offline', 'Correction'];
 
@@ -156,7 +150,6 @@ export function InventoryPage() {
               <table className="inv-table">
                 <thead>
                   <tr>
-                    <th>Code</th>
                     <th>Model</th>
                     <th>Website stock</th>
                     <th>Alert at</th>
@@ -181,7 +174,7 @@ export function InventoryPage() {
                 <thead>
                   <tr>
                     <th>When (IST)</th>
-                    <th>Code</th>
+                    <th>Model</th>
                     <th>Before → After</th>
                     <th>Reason</th>
                     <th>Who</th>
@@ -192,8 +185,7 @@ export function InventoryPage() {
                     <tr key={movement.id}>
                       <td className="inv-nowrap">{dateTime(movement.at)}</td>
                       <td className="inv-product">
-                        <span className="inv-ellipsis">{movement.sku}</span>
-                        <small className="inv-ellipsis">{movement.name}</small>
+                        <span className="inv-ellipsis">{movement.name}</span>
                       </td>
                       <td>
                         <b>{movement.before}</b> →{' '}
@@ -267,7 +259,13 @@ export function InventoryPage() {
           }}
         />
       )}
-      {serials && <SerialsDialog product={serials} onClose={() => setSerials(null)} />}
+      {serials && (
+        <BarcodesDialog
+          productId={serials.id}
+          name={serials.name}
+          onClose={() => setSerials(null)}
+        />
+      )}
     </>
   );
 }
@@ -290,11 +288,15 @@ function StockRow({
   const low = product.available <= product.lowStockThreshold;
   return (
     <tr>
-      <td className="inv-code">{product.sku}</td>
       <td className="inv-product">
-        <span className="inv-ellipsis" title={product.name}>
+        <button
+          type="button"
+          className="inv-ellipsis link-button"
+          title="Show all barcodes"
+          onClick={onSerials}
+        >
           {product.name}
-        </span>
+        </button>
         <small className="inv-ellipsis">
           {product.brand} · {product.scale || '—'}
           {product.serialTracking ? ' · numbered units' : ''}
@@ -331,7 +333,7 @@ function StockRow({
                     { lowStockThreshold: value },
                     csrfToken,
                   ),
-                `Alert for ${product.sku} set to ${value}.`,
+                `Alert for ${product.name} set to ${value}.`,
               )
               .then((ok) =>
                 ok ? onSaved() : (event.target.value = String(product.lowStockThreshold)),
@@ -348,11 +350,6 @@ function StockRow({
           >
             <SlidersHorizontal size={15} /> Adjust
           </button>
-          {product.serialTracking && (
-            <button className="btn btn-small" onClick={onSerials}>
-              <Barcode size={15} /> Serials
-            </button>
-          )}
           {onCount && (
             <button className="btn btn-small" type="button" onClick={onCount}>
               <ClipboardCheck size={15} /> Count stock
@@ -480,71 +477,6 @@ function AdjustDialog({
           Save adjustment <ArrowRight size={17} />
         </button>
       </form>
-    </Modal>
-  );
-}
-
-function SerialsDialog({ product, onClose }: { product: AdminProduct; onClose: () => void }) {
-  const [units, setUnits] = useState<Unit[] | null>(null);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    void request<{ units: Unit[] }>(`/admin/products/${product.id}/units`).then(
-      (result) => setUnits(result.units),
-      (reason: Error) => setError(reason.message),
-    );
-  }, [product.id]);
-  return (
-    <Modal title={`Serials · ${product.name}`} onClose={onClose} className="wide-modal">
-      <p className="muted">
-        Each physical car has its own printable label. Showing up to 500 units.
-      </p>
-      {error && <p className="form-error">{error}</p>}
-      {!units && !error && <p className="muted">Loading…</p>}
-      {units && !units.length && (
-        <Empty title="No numbered units yet" detail="Add stock to create them." />
-      )}
-      {units && units.length > 0 && (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Serial</th>
-                <th>State</th>
-                <th>Label</th>
-              </tr>
-            </thead>
-            <tbody>
-              {units.map((unit) => (
-                <tr key={unit.id}>
-                  <td>{unit.serialCode}</td>
-                  <td>
-                    <Badge
-                      status={
-                        unit.state === 'available'
-                          ? 'live'
-                          : unit.state === 'sold'
-                            ? 'delivered'
-                            : 'pending'
-                      }
-                      label={unit.state}
-                    />
-                  </td>
-                  <td>
-                    <a
-                      className="text-link"
-                      href={`${apiBase}/admin/units/${unit.id}/label.svg`}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Print label
-                    </a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
     </Modal>
   );
 }

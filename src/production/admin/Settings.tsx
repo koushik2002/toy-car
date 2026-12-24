@@ -3,15 +3,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { Empty } from '../ui';
 import { HomepageSettings } from './HomepageSettings';
 import { SettingsBarcodes } from './SettingsBarcodes';
-import { SettingsTemplates } from './SettingsTemplates';
 import { PageHeading, useRole } from './shared';
 import './settings.css';
 
-export type { LabelLayout } from './LabelDesigner';
-
 const sections = [
   ['barcodes', 'Barcodes & reprints'],
-  ['templates', 'Label templates'],
   ['homepage', 'Homepage products'],
 ] as const;
 type Section = (typeof sections)[number][0];
@@ -25,12 +21,10 @@ export function SettingsPage() {
     : 'barcodes';
   const [dirty, setDirty] = useState<Record<Section, boolean>>({
     barcodes: false,
-    templates: false,
     homepage: false,
   });
   const anyDirty = Object.values(dirty).some(Boolean);
   const markBarcodes = useCallback((v: boolean) => setDirty((d) => ({ ...d, barcodes: v })), []);
-  const markTemplates = useCallback((v: boolean) => setDirty((d) => ({ ...d, templates: v })), []);
   const markHomepage = useCallback((v: boolean) => setDirty((d) => ({ ...d, homepage: v })), []);
 
   // Closing the tab, or following a link out of Settings, asks first when something is unsaved.
@@ -86,9 +80,6 @@ export function SettingsPage() {
         </div>
         <div hidden={section !== 'barcodes'}>
           <SettingsBarcodes initialQuery={params.get('serial') ?? ''} onDirty={markBarcodes} />
-        </div>
-        <div hidden={section !== 'templates'}>
-          <SettingsTemplates onDirty={markTemplates} />
         </div>
       </div>
     </>

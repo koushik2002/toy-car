@@ -320,10 +320,6 @@ export function MembersSheet() {
       <h2 className="team-title">
         <UserCog size={18} /> TEAM ACCESS
       </h2>
-      <p className="muted team-lede">
-        The person first creates and verifies their own account, then you give them access here.
-        They must sign in again to see their new screens.
-      </p>
       <div className="kit-bar">
         <div className="kit-filters">
           <div className="search-input">
@@ -418,13 +414,6 @@ export function MembersSheet() {
           onClose={() => setPanel(false)}
           placeholder="New column, e.g. Phone, Shift"
         />
-      )}
-      {editing && (
-        <p className="muted csheet-hint">
-          Click a cell and type. Enter moves down. Email is how a person signs in, so it only
-          changes for a new row. Accounts are disabled with the button at the end of the row, never
-          deleted.
-        </p>
       )}
       {list.error ? (
         <ErrorPanel error={list.error} retry={list.reload} />

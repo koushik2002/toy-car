@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Download, Printer, ReceiptText, Save, Settings2 } from 'lucide-react';
+import { ArrowLeft, Download, Pencil, Printer, ReceiptText, Save, Settings2 } from 'lucide-react';
+import './products.css';
 import { ApiError, dateTime, money, mutate, apiBase } from '../api';
 import { EditEventBill } from './EditEventBill';
 import { InvoiceDocument } from '../InvoiceDocument';
@@ -10,6 +11,7 @@ import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
 import { InvoiceSheet, type EventBilling } from './InvoiceSheet';
 import { InvoiceRevisions } from './InvoiceRevisions';
 import { todayIst, type SavedInvoice } from './invoiceModel';
+import { EditableBarcode } from './EditableBarcode';
 
 type InvoiceSummary = {
   id: string;
@@ -108,13 +110,11 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
   return (
     <>
       {!event && <PageHeading title="Billing desk" />}
-      <div className="billing-context">
-        <span>{event ? event.name + ' · Selling' : 'Shop counter'}</span>
-        <span>
-          {new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })} · Bill no. assigned
-          on save
-        </span>
-      </div>
+      {event && (
+        <div className="billing-context">
+          <span>{event.name} · Selling</span>
+        </div>
+      )}
       <div className="billing-page inv-desk">
         <div className="billing-actions" role="group" aria-label="Billing views">
           <button
@@ -316,6 +316,9 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
                         <th>Stock</th>
                         <th>Payment</th>
                         <th>Total</th>
+                        <th>
+                          <span className="psheet-sr">Edit</span>
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
@@ -346,6 +349,15 @@ export function BillingPage({ event }: { event?: EventBilling } = {}) {
                           <td>{invoice.stock_type}</td>
                           <td>{paymentLabel(invoice)}</td>
                           <td className="nowrap">{money(invoice.total_paise)}</td>
+                          <td>
+                            <Link
+                              className="btn btn-small"
+                              to={`/admin/billing/invoices/${invoice.id}`}
+                              aria-label={`Edit ${invoice.invoice_number}`}
+                            >
+                              <Pencil size={14} /> Edit
+                            </Link>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -627,11 +639,14 @@ export function InvoicePage() {
               <tbody>
                 {pricing.data.items.map((row, index) => (
                   <tr key={index}>
+                    <td>{row.name}</td>
                     <td>
-                      {row.name}
-                      <small>{row.sku}</small>
+                      {row.serial_code ? (
+                        <EditableBarcode serialCode={row.serial_code} onSaved={pricing.reload} />
+                      ) : (
+                        '—'
+                      )}
                     </td>
-                    <td>{row.serial_code || '—'}</td>
                     <td>
                       {row.purchase_price_paise === null
                         ? 'Unknown'

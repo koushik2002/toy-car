@@ -1,4 +1,4 @@
-/* Purchases: spreadsheet list, spreadsheet entry and owner-defined columns.
+/* Purchases: an invoice-style entry sheet, the history list and owner-defined columns.
    Colours come only from the workspace tokens in control-room.css. */
 
 /* ---- Toolbar ---------------------------------------------------------------------------- */
@@ -208,90 +208,52 @@
   white-space: normal;
 }
 
-/* ---- Add purchase (entry grid) ---------------------------------------------------------- */
-.modal.pg-modal {
-  width: min(1320px, 100%);
-  padding: 18px 20px;
+/* ---- New purchase: the sale invoice's layout (invoice.css supplies the inv-* look) ------- */
+.pg-sheet {
+  margin-bottom: 16px;
 }
-.pg-modal .modal-heading {
-  margin-bottom: 12px;
-}
-.pg-modal .modal-heading h2 {
-  font-size: 22px;
-}
-.pg-entry {
-  border: 0;
+.pg-sheet fieldset.pg-entry {
+  margin: 0 auto;
   padding: 0;
-  margin: 0;
+  border: 0;
   min-width: 0;
 }
-.pg-head {
+.pg-tools {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 16px 12px;
-  padding: 10px 12px 14px;
-  border: 1px solid var(--ws-cell-border);
-  border-radius: 6px;
-  background: var(--surface-raised);
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 12px;
 }
-.pg-head > label:not(.pg-upload) {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--ws-nav);
+.admin-workspace .pg-tools .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  font-size: 12px;
 }
-.pg-head > label:not(.pg-upload) input {
-  height: 34px;
-  min-width: 150px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  font-size: 13px;
-  font-weight: 400;
-}
-.pg-head > label.pg-grow {
-  flex: 1 1 200px;
-}
-.pg-head > label.pg-grow input {
-  width: 100%;
-}
-.pg-head > label.pg-bad input {
-  border-color: var(--bad-text);
-  background: var(--bad-bg);
-}
-.pg-head > label {
-  position: relative;
-}
-.pg-head .pg-cellmsg {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  padding: 1px 0 0;
-  font-size: 10px;
-}
-.pg-mode > div {
+.pg-mode {
   display: flex;
-  border: 1px solid var(--line);
-  border-radius: 4px;
+  margin-right: auto;
   overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--ws-input-bg);
 }
-.pg-mode label {
+.pg-sheet .pg-mode label {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  height: 30px;
   margin: 0;
-  height: 32px;
-  padding: 0 11px;
-  font-size: 12.5px;
-  font-weight: 600;
+  padding: 0 10px;
   color: var(--text);
-  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
   white-space: nowrap;
+  cursor: pointer;
 }
 .pg-mode label + label {
   border-left: 1px solid var(--line);
@@ -301,121 +263,90 @@
   color: var(--ws-selected-text);
 }
 .pg-mode input {
-  accent-color: var(--ws-focus);
   margin: 0;
+  accent-color: var(--ws-focus);
 }
-.pg-upload {
+.pg-sheet .pg-upload {
   position: relative;
-  height: 34px;
-  margin: 0 0 0 auto;
-  display: inline-flex;
-  align-items: center;
   cursor: pointer;
 }
 .pg-upload input {
   position: absolute;
+  bottom: 0;
+  left: 0;
   width: 1px;
   height: 1px;
   opacity: 0;
-  left: 0;
-  bottom: 0;
 }
 .pg-upload:focus-within {
   outline: 2px solid var(--ws-focus);
 }
 .pg-pdfnote {
-  margin: 8px 0 0;
-  font-size: 12px;
+  max-width: 100%;
   color: var(--muted);
-}
-.pg-pdfnote details {
-  display: inline;
 }
 .pg-pdfnote summary {
-  display: inline;
-  cursor: pointer;
-  color: var(--blue);
-}
-.pg-gridbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: 12px 0 6px;
-  font-size: 11.5px;
-}
-.pg-entry-scroll {
-  max-height: min(56dvh, 560px);
-}
-.admin-workspace .pg-entry-table td {
-  padding: 0;
-  background: var(--ws-input-bg);
-}
-.admin-workspace .pg-entry-table tbody td.pg-ro {
-  padding: 5px 8px;
-  background: var(--surface-raised);
-  color: var(--muted);
-  max-width: 240px;
+  max-width: 220px;
   overflow: hidden;
+  color: var(--blue);
   text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
 }
-.admin-workspace .pg-entry-table :is(input, select) {
-  display: block;
-  width: 100%;
-  min-width: 90px;
-  height: 30px;
+.pg-sheet .pg-columns {
+  margin: 0;
+}
+
+/* Item table cells */
+.admin-workspace .pg-entry-table td.pg-ro {
+  max-width: 260px;
   padding: 0 8px;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.admin-workspace .pg-entry-table td.pg-name-col.pg-ro {
+  color: var(--text);
+  font-weight: 600;
+}
+.admin-workspace .pg-entry-table thead th {
+  text-transform: none;
+}
+.pg-entry-table .pg-sku-col {
+  min-width: 160px;
+}
+.pg-entry-table td.pg-narrow,
+.pg-entry-table th.num {
+  width: 120px;
+}
+.pg-entry-table .pg-name-col {
+  min-width: 220px;
+}
+.admin-workspace .pg-entry-table .pg-narrow input:not([type='checkbox']):not([type='radio']) {
+  min-width: 70px;
+}
+.admin-workspace .pg-entry-table td select {
+  width: 100%;
+  height: 38px;
+  padding: 0 6px;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--text);
   font: inherit;
-  text-align: inherit;
 }
-.admin-workspace .pg-entry-table :is(input, select):focus {
-  outline: 2px solid var(--ws-focus);
-  outline-offset: -2px;
-  background: var(--ws-input-bg);
+.admin-workspace .pg-entry-table td.pg-bad {
+  background: var(--bad-bg);
 }
-.admin-workspace .pg-entry-table .pg-narrow :is(input) {
-  min-width: 78px;
-  width: 90px;
+.admin-workspace .pg-entry-table td.num.pg-bad {
+  padding: 0;
 }
-.admin-workspace .pg-entry-table .pg-sku-col {
-  min-width: 170px;
-}
-.admin-workspace .pg-entry-table .pg-name-col {
-  min-width: 220px;
-}
-.admin-workspace .pg-entry-table .pg-rownum,
-.admin-workspace .pg-entry-table tbody td.pg-rownum {
-  width: 34px;
-  min-width: 34px;
-  padding: 0 6px;
-  text-align: center;
-  color: var(--muted);
-  background: var(--ws-th-bg);
-  font-size: 11px;
-}
-.admin-workspace .pg-entry-table tbody tr.pg-newrow td.pg-rownum {
+.pg-entry-table tr.pg-newrow td.inv-sl {
   box-shadow: inset 3px 0 0 var(--info-text);
 }
-.admin-workspace .pg-entry-table tbody tr:hover > td {
-  background: var(--ws-input-bg);
-}
-.admin-workspace .pg-entry-table tbody tr:hover > td.pg-ro,
-.admin-workspace .pg-entry-table tbody tr:hover > td.pg-rownum {
-  background: var(--ws-hover);
-}
-.admin-workspace .pg-entry-table td.pg-bad,
-.admin-workspace .pg-entry-table tbody tr:hover > td.pg-bad {
-  background: var(--bad-bg);
-  box-shadow: inset 0 0 0 1px var(--bad-text);
-}
-.admin-workspace .pg-entry-table tfoot td {
-  padding: 4px 8px;
-}
-.pg-total {
+.inv-grand td.num.pg-totalqty {
+  color: var(--muted);
   font-size: 13px;
 }
 .pg-remove {
@@ -446,22 +377,23 @@
 .pg-tag {
   display: block;
   padding: 0 8px 3px;
+  color: var(--info-text);
   font-size: 10.5px;
   font-weight: 600;
-  color: var(--info-text);
 }
 .pg-options {
   position: fixed;
   z-index: 20;
-  margin: 2px 0 0;
-  padding: 4px;
-  list-style: none;
   min-width: 280px;
   max-width: 420px;
+  margin: 2px 0 0;
+  padding: 4px;
+  overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--surface);
   box-shadow: var(--ws-shadow);
+  list-style: none;
 }
 .pg-options button {
   display: block;
@@ -483,120 +415,82 @@
   color: var(--ws-selected-text);
 }
 .pg-message {
-  margin: 8px 0 0;
-}
-.pg-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--ws-cell-border);
-  border-radius: 6px;
-  background: var(--surface-raised);
-}
-.pg-summary p {
   margin: 0;
-  font-size: 13px;
-  color: var(--text);
-}
-.pg-summary.pg-confirm {
-  border-color: var(--ws-selected-border);
-  background: var(--ws-selected-bg);
-}
-.pg-summary.pg-confirm p {
-  color: var(--ws-selected-text);
-}
-.pg-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-left: auto;
 }
 
-/* ---- Column manager --------------------------------------------------------------------- */
-.pg-colmenu {
-  position: relative;
-  flex: none;
-}
-.pg-colmenu > .btn {
-  white-space: nowrap;
-}
-.pg-colpanel {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 30;
-  width: min(400px, calc(100vw - 32px));
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  box-shadow: var(--ws-shadow);
-}
-.pg-coladd {
+/* Payment type, PAID and BALANCE under the table, on the right */
+.pg-pay {
   display: flex;
-  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
 }
-.pg-colpanel input:not([type='checkbox']),
-.pg-colpanel select {
-  height: 32px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
+.pg-paymodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.admin-workspace .pg-paymode {
+  justify-content: center;
+  min-width: 70px;
+  height: 46px;
+  font: inherit;
   font-size: 13px;
-  min-width: 0;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  cursor: pointer;
 }
-.pg-coladd input {
-  flex: 1;
+.admin-workspace .pg-paymode[aria-pressed='true'] {
+  border-color: var(--ws-selected-border);
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
 }
-.pg-colpanel :is(input, select):focus-visible {
+.pg-paymode:focus-visible {
   outline: 2px solid var(--ws-focus);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
-.pg-collist {
-  display: grid;
-  gap: 6px;
-  margin: 10px 0 0;
-  padding: 10px 0 0;
-  border-top: 1px solid var(--line);
-  list-style: none;
+.pg-paid,
+.pg-balance {
+  width: 230px;
 }
-.pg-collist li {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 50px auto auto;
-  align-items: center;
-  gap: 6px;
+.admin-workspace .pg-paid input:not([type='checkbox']):not([type='radio']) {
+  text-align: right;
 }
-.pg-coltype {
-  font-size: 11px;
-  color: var(--muted);
-}
-.pg-colshow {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 4px;
-  margin: 0;
-  font-size: 12px;
-  color: var(--text);
-}
-.admin-workspace .btn.pg-coldelete:hover {
-  color: var(--bad-text);
+.admin-workspace .pg-paid input.is-bad:not([type='checkbox']):not([type='radio']) {
   background: var(--bad-bg);
-}
-.pg-colerror {
-  margin: 8px 0 0;
-  font-size: 12px;
   color: var(--bad-text);
 }
-.pg-colhint {
-  margin: 10px 0 0;
-  font-size: 11px;
-  color: var(--muted);
+.pg-balance {
+  justify-content: space-between;
+  height: 50px;
+  background: var(--surface-raised);
+}
+.inv-box.pg-phone-total {
+  display: none;
+}
+.pg-balance b {
+  color: var(--red);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inside the Products page's "Receive PDF" dialog the sheet needs no card of its own. */
+.modal.pg-modal {
+  width: min(1180px, 100%);
+  padding: 18px 20px;
+}
+.pg-modal .modal-heading {
+  margin-bottom: 12px;
+}
+.pg-modal .modal-heading h2 {
+  font-size: 22px;
+}
+.pg-modal .pg-sheet {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
 }
 
 @media (max-width: 720px) {
@@ -617,9 +511,6 @@
     flex: 1;
     min-width: 0;
   }
-  .pg-toolbar .btn-primary {
-    margin-left: auto;
-  }
   .admin-workspace .pg-table .pg-pin {
     position: static;
     min-width: 150px;
@@ -630,19 +521,89 @@
   .modal.pg-modal {
     padding: 14px 12px;
   }
-  .pg-head > label:not(.pg-upload) {
-    flex: 1 1 140px;
+  .pg-tools {
+    justify-content: flex-start;
   }
-  .pg-head > label:not(.pg-upload) input {
-    width: 100%;
+  .pg-mode {
+    margin-right: 0;
+  }
+  .pg-pay,
+  .pg-paymodes {
+    justify-content: stretch;
+  }
+  .admin-workspace .pg-paymode {
+    flex: 1 1 0;
     min-width: 0;
+    padding: 0 4px;
   }
-  .pg-upload {
-    margin-left: 0;
+  .pg-paymodes,
+  .pg-paid,
+  .pg-balance {
+    width: 100%;
   }
-  .pg-gridbar {
-    flex-wrap: wrap;
+  .pg-sheet .inv-box.pg-phone-total {
+    display: flex;
   }
+}
+
+/* Printing: the purchase alone on plain paper, like the sale invoice. */
+@media print {
+  body:has(.pg-sheet) * {
+    visibility: hidden;
+  }
+  body:has(.pg-sheet) .pg-sheet,
+  body:has(.pg-sheet) .pg-sheet * {
+    visibility: visible;
+  }
+  .inv-sheet.pg-sheet {
+    position: absolute;
+    inset: 0 0 auto 0;
+    padding: 0;
+    border: 0;
+    box-shadow: none;
+    color-scheme: light;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .pg-sheet .pg-tools,
+  .pg-sheet .pg-columns,
+  .pg-sheet .inv-more,
+  .pg-sheet .inv-grid-foot,
+  .pg-sheet .inv-actions,
+  .pg-sheet .inv-rowact,
+  .pg-sheet .is-blank,
+  .pg-sheet .pg-message,
+  .pg-sheet .pg-cellmsg,
+  .pg-sheet .pg-tag,
+  .pg-sheet .pg-paymode[aria-pressed='false'] {
+    display: none !important;
+  }
+  .pg-sheet,
+  .pg-sheet * {
+    --surface: Canvas;
+    --surface-raised: Canvas;
+    --text: CanvasText;
+    --muted: CanvasText;
+    --line: GrayText;
+    --ws-cell-border: GrayText;
+    --ws-th-bg: Canvas;
+    --ws-input-bg: Canvas;
+    --ws-selected-bg: Canvas;
+    --ws-selected-text: CanvasText;
+    --ws-selected-border: CanvasText;
+    --ws-focus-ring: transparent;
+    --ws-nav: CanvasText;
+    --red: CanvasText;
+    --bad-bg: Canvas;
+    --info-text: CanvasText;
+  }
+}
+
+/* ---- Column manager --------------------------------------------------------------------- */
+.pg-colhint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 /* ---- Purchases page: sheet on top, history below ---------------------------------------- */
@@ -657,29 +618,11 @@
 .pg-toolbar .pg-section-title {
   margin: 0 8px 0 0;
 }
-.pg-head > label.pg-grow-sm {
-  flex: 1 1 160px;
-}
-.pg-head > label.pg-grow-sm input {
-  width: 100%;
-}
-.admin-workspace .pg-entry-table .pg-date-col input {
-  min-width: 96px;
-  width: 104px;
-}
-.admin-workspace .pg-entry-table .pg-vendor-col input {
-  min-width: 130px;
-}
-.admin-workspace .pg-entry-table tbody td.pg-calc {
-  color: var(--text);
-  font-weight: 600;
-}
 .pg-saved {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 14px;
-  margin-top: 10px;
   padding: 8px 12px;
   border-radius: 6px;
   background: var(--ok-bg);
@@ -729,6 +672,18 @@
 .pg-meta {
   font-size: 12px;
   color: var(--muted);
+}
+.pg-money {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pg-money b {
+  color: var(--text);
+}
+.pg-chip.pg-paychip {
+  margin-left: 8px;
+  background: var(--info-bg);
+  color: var(--info-text);
 }
 .pg-chip {
   padding: 1px 8px;
@@ -789,36 +744,9 @@
   }
 }
 
-/* ---- Products-style sheet chrome (bar, columns panel, edit mode) ------------------------- */
-.pg-sheet {
-  margin-bottom: 16px;
-}
-.pg-sheet .pg-entry {
-  padding: 12px 14px 14px;
-}
-.pg-sheet .psheet-actions,
+/* ---- Products-style chrome (columns panel, history edit mode) --------------------------- */
 .pg-editbar .psheet-actions {
   flex-wrap: wrap;
-}
-.pg-sheet .psheet-bar .pg-mode > div {
-  height: 32px;
-}
-.pg-sheet .psheet-bar .pg-mode label {
-  height: 30px;
-  font-size: 12px;
-}
-.pg-sheetfoot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 14px;
-  margin-top: 10px;
-  font-size: 12px;
-}
-.admin-workspace .pg-sheetfoot .btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 .pg-saved + .pg-panel,
 .pg-sheet + .pg-panel {
@@ -906,6 +834,7 @@
   font-weight: 700;
   color: var(--ws-nav);
 }
+.pg-headedit select,
 .pg-headedit input {
   height: 28px;
   min-width: 0;
@@ -931,8 +860,5 @@
   .pg-headedit input,
   .pg-headedit.pg-headname input {
     width: 100%;
-  }
-  .pg-sheet .pg-entry {
-    padding: 10px;
   }
 }

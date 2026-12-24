@@ -66,12 +66,16 @@ export function product(row: Row) {
     widthMm: row.width_mm ?? null,
     heightMm: row.height_mm ?? null,
     images: row.images || [],
+    // Barcodes of the pieces in stock, oldest first: the only code shown on screen.
+    barcodes: (row.barcodes as string[] | null) || [],
     createdAt: row.created_at,
   };
 }
 
 export const productColumns = `p.*, COALESCE((SELECT jsonb_agg(jsonb_build_object('slot',i.slot,'url',i.url,'alt',i.alt) ORDER BY i.slot)
-  FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images`;
+  FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images,
+  COALESCE((SELECT jsonb_agg(u.serial_code ORDER BY u.created_at,u.serial_code) FROM inventory_units u
+    WHERE u.product_id=p.id AND u.state='available'), '[]'::jsonb) AS barcodes`;
 
 export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) {
   app.get('/api/homepage/featured', async (_request, reply) => {

@@ -289,6 +289,127 @@ async function loadEvent(pool: Pool, id: string) {
 
 export type EventReport = NonNullable<Awaited<ReturnType<typeof loadEvent>>>;
 
+type CarRow = {
+  key: string;
+  productId: string;
+  unitId: string | null;
+  barcode: string;
+  sku: string;
+  name: string;
+  brand: string;
+  scale: string;
+  pricePaise: number;
+  quantity: number;
+  sold: number;
+  status: 'at_event' | 'sold' | 'returned' | 'missing';
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  customFields: CustomFields;
+};
+
+/** Every car of an event, one row each (models without numbered units are one row with a quantity). */
+async function eventCars(client: Pool | PoolClient, id: string): Promise<CarRow[] | null> {
+  const {
+    rows: [event],
+  } = await client.query<{ closed_at: Date | null; closing: Closing | null }>(
+    'SELECT closed_at,closing FROM billing_events WHERE id=$1',
+    [id],
+  );
+  if (!event) return null;
+  const returned = Object.values(event.closing?.returnedSerials ?? {}).flat();
+  const missing = (event.closing?.missingUnits ?? []).map((unit) => unit.serial_code);
+  const { rows: units } = await client.query<{
+    unit_id: string;
+    serial_code: string;
+    state: string;
+    product_id: string;
+    sku: string;
+    name: string;
+    brand: string;
+    scale: string;
+    price_paise: number;
+    invoice_id: string | null;
+    invoice_number: string | null;
+    custom_fields: CustomFields | null;
+  }>(
+    `SELECT u.id AS unit_id,u.serial_code,u.state,p.id AS product_id,p.sku,p.name,p.brand,p.scale,p.price_paise,
+       s.invoice_id,s.invoice_number,st.custom_fields
+     FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id
+     LEFT JOIN LATERAL (
+       SELECT i.id AS invoice_id,i.invoice_number FROM billing_invoice_item_units iu
+       JOIN billing_invoice_items it ON it.id=iu.invoice_item_id
+       JOIN billing_invoices i ON i.id=it.invoice_id
+       WHERE iu.unit_id=u.id AND i.event_id=$1 AND u.state='sold' AND u.sale_reference=i.invoice_number
+       ORDER BY i.created_at DESC LIMIT 1
+     ) s ON true
+     LEFT JOIN billing_event_stock st ON st.event_id=$1 AND st.product_id=u.product_id
+     WHERE (u.sale_reference=$1::text AND u.state IN ('reserved','missing'))
+        OR s.invoice_id IS NOT NULL
+        OR u.serial_code=ANY($2::text[])
+     ORDER BY p.name,u.serial_code`,
+    [id, [...returned, ...missing]],
+  );
+  const returnedSet = new Set(returned);
+  const cars: CarRow[] = units.map((unit) => ({
+    key: unit.unit_id,
+    productId: unit.product_id,
+    unitId: unit.unit_id,
+    barcode: unit.serial_code,
+    sku: unit.sku,
+    name: unit.name,
+    brand: unit.brand,
+    scale: unit.scale,
+    pricePaise: unit.price_paise,
+    quantity: 1,
+    sold: unit.invoice_id ? 1 : 0,
+    status: unit.invoice_id
+      ? 'sold'
+      : !event.closed_at
+        ? 'at_event'
+        : returnedSet.has(unit.serial_code)
+          ? 'returned'
+          : 'missing',
+    invoiceId: unit.invoice_id,
+    invoiceNumber: unit.invoice_number,
+    customFields: unit.custom_fields ?? {},
+  }));
+  const { rows: loose } = await client.query<{
+    product_id: string;
+    taken: number;
+    sold: number;
+    sku: string;
+    name: string;
+    brand: string;
+    scale: string;
+    price_paise: number;
+    custom_fields: CustomFields | null;
+  }>(
+    `SELECT s.product_id,s.taken,s.sold,s.custom_fields,p.sku,p.name,p.brand,p.scale,p.price_paise
+     FROM billing_event_stock s JOIN catalogue_products p ON p.id=s.product_id
+     WHERE s.event_id=$1 AND NOT p.serial_tracking ORDER BY p.name`,
+    [id],
+  );
+  for (const line of loose)
+    cars.push({
+      key: line.product_id,
+      productId: line.product_id,
+      unitId: null,
+      barcode: line.sku,
+      sku: line.sku,
+      name: line.name,
+      brand: line.brand,
+      scale: line.scale,
+      pricePaise: line.price_paise,
+      quantity: line.taken,
+      sold: line.sold,
+      status: line.sold >= line.taken ? 'sold' : event.closed_at ? 'returned' : 'at_event',
+      invoiceId: null,
+      invoiceNumber: null,
+      customFields: line.custom_fields ?? {},
+    });
+  return cars;
+}
+
 async function moveStock(
   client: PoolClient,
   eventId: string,
@@ -430,6 +551,48 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         [request.params.id],
       );
       return { ...report, cashiers: cashiers.rows.map((row) => row.email) };
+    },
+  );
+  app.get<{ Params: { id: string } }>(
+    '/api/admin/events/:id/units',
+    { schema: { tags, params } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      const items = await eventCars(pool, request.params.id);
+      if (!items) return reply.code(404).send({ error: { message: 'Event not found.' } });
+      return reply.header('Cache-Control', 'no-store').send({ items });
+    },
+  );
+  app.get<{ Params: { id: string }; Querystring: { q: string } }>(
+    '/api/admin/events/:id/find',
+    {
+      schema: {
+        tags,
+        params,
+        querystring: shape({ q: string(1, 100) }),
+      },
+    },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
+      const query = request.query.q.trim();
+      const columns =
+        'p.id AS "productId",p.sku,p.name,p.brand,p.scale,p.price_paise AS "pricePaise",p.serial_tracking AS "serialTracking"';
+      const unit = await pool.query(
+        `SELECT ${columns},u.id AS "unitId",u.serial_code AS barcode,u.state,u.sale_reference AS "saleReference"
+         FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id
+         WHERE upper(u.serial_code)=upper($1) LIMIT 1`,
+        [query],
+      );
+      if (unit.rowCount)
+        return reply.header('Cache-Control', 'no-store').send({ unit: unit.rows[0], products: [] });
+      const contains = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
+      const products = await pool.query(
+        `SELECT ${columns},p.available FROM catalogue_products p
+         WHERE p.published_at IS NOT NULL AND (p.sku ILIKE $1 ESCAPE '\\' OR p.name ILIKE $1 ESCAPE '\\')
+         ORDER BY CASE WHEN upper(p.sku)=upper($2) THEN 0 ELSE 1 END,p.name,p.id LIMIT 12`,
+        [contains, query],
+      );
+      return reply.header('Cache-Control', 'no-store').send({ products: products.rows });
     },
   );
   app.put<{ Params: { id: string }; Body: { email: string; assigned: boolean } }>(

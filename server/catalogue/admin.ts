@@ -502,7 +502,7 @@ export async function registerAdminCatalogueRoutes(
     if (query.q?.trim()) {
       values.push(`%${query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
       where.push(
-        `(p.name ILIKE $${values.length} ESCAPE '\\' OR p.sku ILIKE $${values.length} ESCAPE '\\' OR p.brand ILIKE $${values.length} ESCAPE '\\' OR EXISTS(SELECT 1 FROM catalogue_product_sku_aliases a WHERE a.product_id=p.id AND a.sku ILIKE $${values.length} ESCAPE '\\'))`,
+        `(p.name ILIKE $${values.length} ESCAPE '\\' OR p.sku ILIKE $${values.length} ESCAPE '\\' OR p.brand ILIKE $${values.length} ESCAPE '\\' OR EXISTS(SELECT 1 FROM catalogue_product_sku_aliases a WHERE a.product_id=p.id AND a.sku ILIKE $${values.length} ESCAPE '\\') OR EXISTS(SELECT 1 FROM inventory_units u WHERE u.product_id=p.id AND u.serial_code ILIKE $${values.length} ESCAPE '\\'))`,
       );
     }
     if (query.brand) {

@@ -6,7 +6,8 @@ type Db = Pick<Pool | PoolClient, 'query'>;
 /**
  * Who may open or edit which bill.
  *  - super_admin: every invoice, any date.
- *  - admin / seller: only an invoice whose bill date is today's calendar date in India.
+ *  - admin / seller: any counter or event invoice whose bill date is today's calendar date in
+ *    India, whoever made it (a seller never sees online-order invoices).
  *    "Today" is always taken from the database clock, never from the browser.
  *  - everybody else (delivery staff, customers): no billing access at all.
  */
@@ -63,7 +64,7 @@ export async function guardInvoice(
     reject(403, 'INVOICE_DATE_LOCKED', SUPER_ONLY_DATE_MESSAGE);
     return null;
   }
-  if (role === 'seller' && (access.channel !== 'offline' || access.created_by !== userId)) {
+  if (role === 'seller' && access.channel !== 'offline') {
     reject(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
     return null;
   }

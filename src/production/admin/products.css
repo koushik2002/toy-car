@@ -388,3 +388,224 @@
 .admin-workspace .psheet .csheet td.psheet-rowact {
   padding: 4px 8px;
 }
+
+/* A barcode the super admin can click to change (EditableBarcode). */
+.barcode-code {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+.admin-workspace .barcode-edit {
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: 1px dashed transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 700;
+  cursor: text;
+}
+.admin-workspace .barcode-edit:hover,
+.admin-workspace .barcode-edit:focus-visible {
+  border-color: var(--ws-focus);
+  background: var(--ws-hover);
+  outline: none;
+}
+.barcode-editing {
+  display: inline-grid;
+  gap: 2px;
+}
+.admin-workspace .barcode-editing input {
+  width: 110px;
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid var(--ws-focus);
+  outline: 2px solid var(--ws-focus-ring);
+  font-weight: 700;
+}
+.barcode-error {
+  color: var(--bad-text);
+  font-size: 11px;
+}
+
+/* Barcodes in place of the long product code. */
+.admin-workspace td.barcode-list,
+.admin-workspace .psheet .product-sheet td.psheet-barcodes {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.admin-workspace .psheet .product-sheet td.psheet-barcodes {
+  padding: 0 8px;
+  background: var(--surface-raised);
+  font-size: 13px;
+}
+.barcode-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+}
+.admin-workspace td.barcode-list {
+  width: 110px;
+  min-width: 110px;
+  white-space: nowrap;
+}
+/* Every barcode of the model: compact, wrapping, and scrolling inside the cell when there are many. */
+.admin-workspace td.barcode-list .barcode-chips {
+  display: flex;
+  flex-wrap: wrap;
+  max-height: 76px;
+  overflow-y: auto;
+  gap: 2px 12px;
+  font-size: 13px;
+}
+
+/* A model name that opens its barcodes. */
+.admin-workspace .link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.admin-workspace .link-button:hover,
+.admin-workspace .link-button:focus-visible {
+  color: var(--blue);
+  text-decoration: underline;
+  outline: none;
+}
+
+/* Keep the product list inside the panel. */
+.admin-workspace .products-table th,
+.admin-workspace .products-table td {
+  padding-inline: 7px;
+}
+.admin-workspace .products-table .table-actions {
+  gap: 4px;
+}
+.admin-workspace .products-table .table-actions .btn {
+  padding-inline: 9px;
+}
+.admin-workspace .products-table .table-actions .icon-btn {
+  min-width: 30px;
+  padding: 4px;
+}
+.admin-workspace .products-table th:nth-child(7),
+.admin-workspace .products-table th:nth-child(8) {
+  min-width: 0;
+}
+/* Edit / Archive stay in view when the table scrolls sideways on a narrow window. */
+.admin-workspace .products-table th:last-child,
+.admin-workspace .products-table td:last-child {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: -1px 0 0 var(--line);
+}
+.admin-workspace .products-table th:last-child {
+  background: var(--ws-th-bg);
+  z-index: 2;
+}
+
+/* Barcode summary in the list, and the panel that opens under a row. */
+.admin-workspace td.barcode-list {
+  width: 190px;
+  min-width: 190px;
+  white-space: normal;
+}
+.admin-workspace td.barcode-list .barcode-chips {
+  display: flex;
+  flex-wrap: wrap;
+  max-height: none;
+  overflow: visible;
+  gap: 2px 10px;
+}
+.admin-workspace .barcode-toggle {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--blue);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.admin-workspace .barcode-toggle:hover,
+.admin-workspace .barcode-toggle:focus-visible,
+.admin-workspace .barcode-toggle[aria-expanded='true'] {
+  border-color: var(--ws-selected-border);
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+  outline: none;
+}
+.admin-workspace tr.barcode-expand > td {
+  padding: 0;
+  background: var(--surface-raised);
+  box-shadow: inset 3px 0 0 var(--ws-selected-border);
+}
+.barcode-panel {
+  display: grid;
+  gap: 10px;
+  padding: 12px 16px 14px 20px;
+}
+.barcode-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.barcode-summary b {
+  color: var(--text);
+}
+.barcode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 8px;
+}
+.admin-workspace .bpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+}
+.admin-workspace .bpill.is-match {
+  border-color: var(--ws-focus);
+  box-shadow: 0 0 0 2px var(--ws-focus-ring);
+}
+.bdot {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.bdot-available {
+  background: var(--ok-text);
+}
+.bdot-sold {
+  background: var(--muted);
+}
+.bdot-reserved {
+  background: var(--info-text);
+}
+.bdot-missing {
+  background: var(--bad-text);
+}
+.bdot-frozen {
+  background: var(--warn-text);
+}

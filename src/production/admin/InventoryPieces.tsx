@@ -15,6 +15,7 @@ import { Badge, Modal, ErrorPanel, Empty, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, rupeesToPaise, useRole } from './shared';
 import { RowMenu, type RowMenuItem } from './InventoryRowMenu';
+import { EditableBarcode } from './EditableBarcode';
 import './inventory.css';
 
 type Unit = {
@@ -555,12 +556,6 @@ export function InventoryPieces({
         <ErrorPanel error={resource.error} retry={resource.reload} />
       ) : (
         <section className={`panel table-panel inv-panel${editing ? ' is-editing' : ''}`}>
-          {editing && (
-            <p className="muted inv-hint">
-              Click a cell and type. Tab / Shift+Tab moves across, Enter moves down, Esc reverts a
-              cell. Paste a block copied from Excel to fill several cells at once.
-            </p>
-          )}
           {resource.loading ? (
             <p role="status">Loading pieces…</p>
           ) : !units.length ? (
@@ -623,7 +618,13 @@ export function InventoryPieces({
                     return (
                       <Fragment key={u.id}>
                         <tr className={error ? 'inv-row-failed' : draft ? 'inv-row-dirty' : ''}>
-                          <td className="inv-sticky-col inv-code">{u.serialCode}</td>
+                          <td className="inv-sticky-col inv-code">
+                            <EditableBarcode
+                              unitId={u.id}
+                              serialCode={u.serialCode}
+                              onSaved={() => resource.reload()}
+                            />
+                          </td>
                           <td className="inv-product">
                             <span className="inv-ellipsis" title={u.name}>
                               {u.name}

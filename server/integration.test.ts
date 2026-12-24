@@ -3412,4 +3412,136 @@ suite('production catalogue and identity against PostgreSQL', () => {
       await pool.query('UPDATE billing_settings SET active=true WHERE id=$1', [previousSettings]);
     }
   });
+
+  it('lists every car of an event with its live status, one row per car', async () => {
+    const password = 'event cars password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ownerId = randomUUID();
+    const email = `event-cars-${randomUUID()}@example.com`;
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Event Cars Owner',$2,$3,'super_admin',now())`,
+      [ownerId, email, hash],
+    );
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: origin,
+      payload: { email, password },
+    });
+    const owner = {
+      ...origin,
+      cookie: String(login.headers['set-cookie']).split(';')[0],
+      'x-csrf-token': login.json().csrfToken,
+    };
+    const previousSettings = (
+      await pool.query<{ id: string }>('SELECT id FROM billing_settings WHERE active')
+    ).rows[0]?.id;
+    await pool.query('UPDATE billing_settings SET active=false WHERE active');
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       VALUES($1,'Event Cars Shop','EC',0,true,$2,now())`,
+      [randomUUID(), ownerId],
+    );
+    const tracked = randomUUID(),
+      loose = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,scale,price_paise,mrp_paise,available,published_at,serial_tracking)
+       VALUES($1,$2,'Cars Tracked','Acme','Cars','1:64',12000,12000,3,now(),true),
+             ($3,$4,'Cars Loose','Acme','Cars','1:43',5000,5000,4,now(),false)`,
+      [tracked, `CARS-T-${tracked}`, loose, `CARS-L-${loose}`],
+    );
+    const serials = [0, 1, 2].map((index) => `CARSU-${tracked}-${index}`);
+    for (const code of serials)
+      await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+        randomUUID(),
+        tracked,
+        code,
+      ]);
+    const eventId = randomUUID();
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/admin/events',
+          headers: owner,
+          payload: { id: eventId, name: 'Cars expo' },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const path = `/api/admin/events/${eventId}`;
+    const found = await app.inject({
+      method: 'GET',
+      url: `${path}/find?q=${serials[0].toLowerCase()}`,
+      headers: owner,
+    });
+    expect(found.json().unit).toMatchObject({
+      barcode: serials[0],
+      brand: 'Acme',
+      scale: '1:64',
+      pricePaise: 12000,
+      state: 'available',
+    });
+    const entry = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: `${path}/entries`,
+        headers: owner,
+        payload: { entryId: randomUUID(), ...payload },
+      });
+    const taken = await entry({
+      kind: 'stock-batch',
+      items: [{ productId: tracked, quantity: 3, serialCodes: serials }],
+    });
+    expect(taken.statusCode, taken.body).toBe(200);
+    expect((await entry({ kind: 'stock', productId: loose, quantity: 2 })).statusCode).toBe(200);
+    const cars = async () =>
+      (await app.inject({ method: 'GET', url: `${path}/units`, headers: owner })).json().items as {
+        barcode: string;
+        status: string;
+        quantity: number;
+        invoiceNumber: string;
+      }[];
+    expect((await cars()).map((car) => [car.barcode, car.status, car.quantity])).toEqual([
+      [serials[0], 'at_event', 1],
+      [serials[1], 'at_event', 1],
+      [serials[2], 'at_event', 1],
+      [`CARS-L-${loose}`, 'at_event', 2],
+    ]);
+    const bill = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: owner,
+      payload: {
+        channel: 'offline',
+        eventId,
+        paymentMethod: 'cash',
+        items: [{ productId: tracked, quantity: 1, serialCodes: [serials[0]] }],
+        idempotencyKey: randomUUID(),
+      },
+    });
+    expect(bill.statusCode, bill.body).toBe(201);
+    const sold = (await cars())[0];
+    expect(sold).toMatchObject({
+      status: 'sold',
+      invoiceId: bill.json().invoice.id,
+      invoiceNumber: bill.json().invoice.invoice_number,
+    });
+    const closed = await entry({
+      kind: 'close',
+      countedStock: { [tracked]: 1, [loose]: 2 },
+      returnedSerials: { [tracked]: [serials[1]] },
+      missingSerials: [serials[2]],
+    });
+    expect(closed.statusCode, closed.body).toBe(200);
+    expect((await cars()).map((car) => car.status)).toEqual([
+      'sold',
+      'returned',
+      'missing',
+      'returned',
+    ]);
+    await pool.query('UPDATE billing_settings SET active=false WHERE active');
+    if (previousSettings)
+      await pool.query('UPDATE billing_settings SET active=true WHERE id=$1', [previousSettings]);
+  });
 });

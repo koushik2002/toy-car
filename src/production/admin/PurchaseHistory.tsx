@@ -10,11 +10,12 @@ import { Columns3, Lock, PencilLine, Search } from 'lucide-react';
 import { money, send } from '../api';
 import { Empty, ErrorPanel, useUI } from '../ui';
 import { useRole } from './shared';
-import { suggestName, toIsoDate } from './PurchaseSheet';
+import { paymentModes, suggestName, toIsoDate, type PaymentMode } from './PurchaseSheet';
 import {
   ColumnsPanel,
   customProblem,
   isCustom,
+  plainLabel,
   usePurchaseColumns,
   type PurchaseColumn,
 } from './purchaseColumns';
@@ -38,9 +39,12 @@ export type Purchase = {
   invoice_reference: string | null;
   purchase_date: string;
   record_only: boolean;
+  paid_paise?: number | null;
+  payment_mode?: PaymentMode | null;
   items: Line[];
 };
-type HeaderField = 'name' | 'purchaseDate' | 'supplier' | 'invoiceReference';
+type HeaderField =
+  'name' | 'purchaseDate' | 'supplier' | 'invoiceReference' | 'paidPaise' | 'paymentMode';
 type Drafts = {
   purchases: Record<string, Partial<Record<HeaderField, string>>>;
   lines: Record<string, Record<string, string>>;
@@ -80,7 +84,18 @@ const headerValue = (p: Purchase, field: HeaderField) =>
       ? p.purchase_date
       : field === 'supplier'
         ? (p.supplier ?? '')
-        : (p.invoice_reference ?? '');
+        : field === 'paidPaise'
+          ? rupees(p.paid_paise ?? null)
+          : field === 'paymentMode'
+            ? (p.payment_mode ?? '')
+            : (p.invoice_reference ?? '');
+/** The value the server holds for a header field, used as the stale-edit check. */
+const serverValue = (p: Purchase, field: HeaderField) =>
+  field === 'paidPaise'
+    ? (p.paid_paise ?? null)
+    : field === 'paymentMode'
+      ? (p.payment_mode ?? null)
+      : headerValue(p, field);
 // A sticker or selling price of 0 means "not set", so it edits as an empty cell.
 const lineValue = (line: Line, key: string) =>
   key in priceKeys
@@ -280,16 +295,23 @@ export function PurchaseHistory({
     const purchases = Object.entries(drafts.purchases).flatMap(([id, fields]) => {
       const p = byId.get(id);
       if (!p || !Object.keys(fields).length) return [];
-      const changes: Record<string, string> = {};
-      const previous: Record<string, string> = {};
+      const changes: Record<string, string | number | null> = {};
+      const previous: Record<string, string | number | null> = {};
       for (const [field, value] of Object.entries(fields) as [HeaderField, string][]) {
-        let next = value.trim();
+        let next: string | number | null = value.trim();
         if (field === 'purchaseDate' && next) {
           next = toIsoDate(next);
           if (!next) problems.push(`${titleOf(p)}: use a date like 19/12/2026`);
         }
+        if (field === 'paidPaise') {
+          const text = next.replace(/[₹,\s]/g, '');
+          if (text && !/^\d{1,8}(\.\d{1,2})?$/.test(text))
+            problems.push(`${titleOf(p)}: enter the paid amount as a number`);
+          next = text ? Math.round(Number(text) * 100) : null;
+        }
+        if (field === 'paymentMode') next = next || null;
         changes[field] = next;
-        previous[field] = headerValue(p, field);
+        previous[field] = serverValue(p, field);
       }
       return [{ id, ...changes, previous }];
     });
@@ -426,7 +448,7 @@ export function PurchaseHistory({
         >
           <input
             data-hcell={`${row}:${col}`}
-            aria-label={`${labelOf(key).replace(/ ₹$/, '')} for ${line.name}`}
+            aria-label={`${plainLabel(labelOf(key))} for ${line.name}`}
             type={column?.type === 'date' ? 'date' : 'text'}
             inputMode={numeric(key) ? 'decimal' : undefined}
             maxLength={500}
@@ -509,10 +531,28 @@ export function PurchaseHistory({
 
   function headerInput(p: Purchase, field: HeaderField, label: string, extra = '') {
     const changed = drafts.purchases[p.id]?.[field] !== undefined;
+    if (field === 'paymentMode')
+      return (
+        <label className={`pg-headedit ${extra} ${changed ? 'pg-changed' : ''}`}>
+          <span>{label}</span>
+          <select
+            value={draftHeader(p, field)}
+            onChange={(e) => setHeader(p, field, e.target.value)}
+          >
+            <option value="">—</option>
+            {paymentModes.map((mode) => (
+              <option key={mode} value={mode}>
+                {mode.toUpperCase()}
+              </option>
+            ))}
+          </select>
+        </label>
+      );
     return (
       <label className={`pg-headedit ${extra} ${changed ? 'pg-changed' : ''}`}>
         <span>{label}</span>
         <input
+          inputMode={field === 'paidPaise' ? 'decimal' : undefined}
           type={field === 'purchaseDate' ? 'date' : 'text'}
           value={draftHeader(p, field)}
           maxLength={field === 'invoiceReference' ? 120 : 160}
@@ -539,7 +579,7 @@ export function PurchaseHistory({
           <Search size={16} />
           <input
             aria-label="Search purchases"
-            placeholder="Search name, vendor, invoice, product"
+            placeholder="Search name, supplier, bill no., product"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -599,9 +639,7 @@ export function PurchaseHistory({
       {editing && (
         <div className="psheet-bar pg-editbar">
           <p>
-            <b>Editing saved purchases.</b> Change dates, vendors, invoice numbers, names, prices
-            and your own columns, then save. Qty and SKU are locked: stock changes go through
-            counts. A corrected cost also updates the pieces still in stock.
+            <b>Editing saved purchases.</b> Qty and SKU are locked.
           </p>
           <div className="psheet-actions">
             {changeCount > 0 && (
@@ -643,11 +681,7 @@ export function PurchaseHistory({
       ) : !purchases.length ? (
         <Empty
           title={items.length ? 'No matching purchases' : 'No purchases yet'}
-          detail={
-            items.length
-              ? 'Try another search or date range.'
-              : 'Fill in the sheet above and press Save.'
-          }
+          detail={items.length ? 'Try another search or date range.' : undefined}
         />
       ) : (
         <div className="pg-scroll pg-list-scroll" tabIndex={0} aria-label="Purchase history">
@@ -697,8 +731,10 @@ export function PurchaseHistory({
                           <span className="pg-sticky pg-purchasehead pg-headedits">
                             {headerInput(p, 'name', 'Name', 'pg-headname')}
                             {headerInput(p, 'purchaseDate', 'Date')}
-                            {headerInput(p, 'supplier', 'Vendor')}
-                            {headerInput(p, 'invoiceReference', 'Invoice no.')}
+                            {headerInput(p, 'supplier', 'Supplier')}
+                            {headerInput(p, 'invoiceReference', 'Bill no.')}
+                            {headerInput(p, 'paidPaise', 'Paid')}
+                            {headerInput(p, 'paymentMode', 'Payment')}
                           </span>
                         ) : (
                           <span className="pg-sticky pg-purchasehead">
@@ -706,20 +742,32 @@ export function PurchaseHistory({
                               className="pg-name"
                               label="Purchase name"
                               value={p.name ?? ''}
-                              shown={
-                                <>
-                                  {titleOf(p)}
-                                  {!p.name && <small className="pg-muted"> (suggested)</small>}
-                                </>
-                              }
+                              shown={titleOf(p)}
                               maxLength={160}
                               save={(next) => rename(p, next)}
                             />
                             <span className="pg-meta">
-                              {p.supplier || 'Vendor unknown'} · Invoice{' '}
-                              {p.invoice_reference || '—'} · {p.items.length}{' '}
-                              {p.items.length === 1 ? 'line' : 'lines'} · {qty}{' '}
-                              {qty === 1 ? 'car' : 'cars'} · {money(cost)}
+                              {[
+                                p.supplier,
+                                p.invoice_reference && `Bill ${p.invoice_reference}`,
+                                `${qty} ${qty === 1 ? 'car' : 'cars'}`,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                            <span className="pg-money">
+                              Total <b>{money(cost)}</b> · Paid{' '}
+                              <b>{p.paid_paise == null ? '—' : money(p.paid_paise)}</b> · Balance{' '}
+                              <b>
+                                {p.paid_paise == null && !p.payment_mode
+                                  ? '—'
+                                  : money(cost - (p.paid_paise ?? 0))}
+                              </b>
+                              {p.payment_mode && (
+                                <span className="pg-chip pg-paychip">
+                                  {p.payment_mode.toUpperCase()}
+                                </span>
+                              )}
                             </span>
                             {p.record_only ? (
                               <span className="pg-chip">Recorded only</span>

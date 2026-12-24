@@ -150,11 +150,6 @@ export function OrdersPage() {
       <div className="od-list-head">
         <div>
           <h1>Orders &amp; delivery</h1>
-          <p className="muted">
-            {staff
-              ? 'Take shipped parcels out for delivery and confirm who received them.'
-              : 'Pack, ship and deliver online orders, and answer customer requests.'}
-          </p>
         </div>
       </div>
 

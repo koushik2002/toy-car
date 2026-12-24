@@ -81,16 +81,25 @@ test('a day in the shop: receive stock, sell, ship, run an event, and the number
       // Row 1: a brand-new model with only what is known. Row 2: more of an existing model.
       await page.getByLabel('Product name row 1').fill(modelName);
       await page.getByLabel('Qty row 1').fill('3');
-      await page.getByLabel('Cost each row 1').fill('100');
+      await page.getByLabel('Cost row 1').fill('100');
+      // A new model's selling price is an optional column, shown from the Columns panel.
+      const sellingColumn = async (show: boolean) => {
+        await page.getByRole('button', { name: 'Columns', exact: true }).first().click();
+        await page.getByLabel('Show Selling (Rs.)').setChecked(show);
+        await page.getByRole('button', { name: 'Save columns' }).click();
+      };
+      await sellingColumn(true);
       await page.getByLabel('Selling row 1').fill('299');
       await page.getByLabel('SKU row 2').fill('Blue Sports');
       await page.getByRole('button', { name: new RegExp(`Blue Sports Car · ${BLUE_SKU}`) }).click();
       await page.getByLabel('Qty row 2').fill('2');
-      await page.getByLabel('Cost each row 2').fill('90');
-      await page.getByRole('button', { name: /^Save \d+ lines?$/ }).click();
+      await page.getByLabel('Cost row 2').fill('90');
+      await expect(page.getByTestId('pg-total')).toHaveText('₹480');
+      await page.getByRole('button', { name: 'SAVE', exact: true }).click();
       await expect(
         page.getByText('5 cars received. Their unique labels are ready to print.').first(),
       ).toBeVisible();
+      await sellingColumn(false);
       // History: grouped by day, the purchase has a suggested name, both lines are listed.
       await expect(page.getByText(/Purchase · /).first()).toBeVisible();
       await expect(page.getByText(modelName).first()).toBeVisible();
@@ -220,8 +229,10 @@ test('a day in the shop: receive stock, sell, ship, run an event, and the number
       await packing.fill(serial);
       await packing.press('Enter');
       const stock = page.getByRole('region', { name: 'Event stock' });
-      await expect(stock.getByText(/1 row to take/)).toBeVisible();
+      await expect(stock.getByRole('row').filter({ hasText: serial })).toContainText('Packed');
+      await expect(stock.getByText(/1 car to take/)).toBeVisible();
       await stock.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(stock.getByRole('row').filter({ hasText: serial })).toContainText('At event');
       await expect
         .poll(async () => {
           const found = await json(api, `/api/admin/products?q=${encodeURIComponent(modelName)}`);

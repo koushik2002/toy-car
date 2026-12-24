@@ -1,18 +1,10 @@
-import { Fragment, useEffect, useState, type KeyboardEvent } from 'react';
-import {
-  Check,
-  Columns3,
-  Download,
-  LockKeyhole,
-  Pencil,
-  Printer,
-  Search,
-  UnlockKeyhole,
-} from 'lucide-react';
-import { apiBase, dateTime, mutate, request, send } from '../api';
+import { Fragment, useEffect, useState } from 'react';
+import { Columns3, Download, LockKeyhole, Printer, Search, UnlockKeyhole } from 'lucide-react';
+import { apiBase, dateTime, mutate, request } from '../api';
 import { Badge, Empty, useUI } from '../ui';
 import { ColumnToggles, useColumnVisibility } from './SettingsColumns';
 import { useRole } from './shared';
+import { EditableBarcode } from './EditableBarcode';
 import './products.css';
 import './settings.css';
 
@@ -35,7 +27,6 @@ const columns = [
   { id: 'state', label: 'State' },
   { id: 'reprints', label: 'Reprints' },
 ];
-const serialPattern = /^[A-Za-z0-9_-]{1,80}$/;
 
 /** Find a barcode, correct it, reprint a damaged label, or freeze a car (super admin only). */
 export function SettingsBarcodes({
@@ -49,10 +40,6 @@ export function SettingsBarcodes({
   const { csrfToken } = useRole();
   const [q, setQ] = useState(initialQuery);
   const [units, setUnits] = useState<Unit[] | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState('');
   const [panel, setPanel] = useState(false);
   const visibility = useColumnVisibility(
@@ -60,8 +47,8 @@ export function SettingsBarcodes({
     columns.map((c) => c.id),
   );
   const shown = columns.filter((c) => visibility.isVisible(c.id));
-  const changed = Object.keys(drafts).length;
-  useEffect(() => onDirty(changed > 0), [changed, onDirty]);
+  // Barcodes save the moment they are changed, so there is never unsaved work here.
+  useEffect(() => onDirty(false), [onDirty]);
 
   async function load(value = q.trim()) {
     const result = await request<{ units: Unit[] }>(
@@ -78,64 +65,6 @@ export function SettingsBarcodes({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
 
-  const serialOf = (unit: Unit) => drafts[unit.id] ?? unit.serialCode;
-  function update(unit: Unit, value: string) {
-    setDrafts((old) => {
-      const rest = { ...old };
-      delete rest[unit.id];
-      return value === unit.serialCode ? rest : { ...rest, [unit.id]: value };
-    });
-  }
-  function onKey(event: KeyboardEvent<HTMLInputElement>, row: number) {
-    const delta =
-      event.key === 'Enter' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
-    if (!delta) return;
-    const next = document.querySelector<HTMLInputElement>(`[data-barcode-cell="${row + delta}"]`);
-    if (!next) return;
-    event.preventDefault();
-    next.focus();
-    next.select();
-  }
-  async function save() {
-    if (saving || !changed) return;
-    setSaving(true);
-    const failed: Record<string, string> = {};
-    let saved = 0;
-    for (const unit of units ?? []) {
-      const next = drafts[unit.id]?.trim();
-      if (next === undefined) continue;
-      if (!serialPattern.test(next)) {
-        failed[unit.id] = next
-          ? 'Use letters, numbers, dashes or underscores only (up to 80).'
-          : 'A car needs a barcode so it can be scanned.';
-        continue;
-      }
-      try {
-        await send(
-          'PATCH',
-          `/admin/units/${unit.id}/serial`,
-          { serialCode: next, previousSerial: unit.serialCode },
-          csrfToken,
-        );
-        saved++;
-        setDrafts(({ [unit.id]: _done, ...rest }) => rest);
-      } catch (error) {
-        failed[unit.id] = (error as Error).message;
-      }
-    }
-    setErrors(failed);
-    setSaving(false);
-    const bad = Object.keys(failed).length;
-    if (saved) await load();
-    if (bad) ui.toast(`${saved} saved, ${bad} could not be saved. See the highlighted rows.`, true);
-    else if (saved) ui.toast('Barcode changed. Print the replacement label.');
-  }
-  function stopEditing() {
-    if (changed && !window.confirm(`Discard ${changed} unsaved changes?`)) return;
-    setDrafts({});
-    setErrors({});
-    setEditing(false);
-  }
   async function recover(unit: Unit) {
     const reason = window.prompt(`Why is ${unit.serialCode} returning to stock? (optional)`);
     if (reason === null) return;
@@ -236,40 +165,6 @@ export function SettingsBarcodes({
           >
             <Download size={15} /> CSV
           </button>
-          <button
-            type="button"
-            className={`btn btn-small${editing ? ' is-on' : ''}`}
-            aria-pressed={editing}
-            onClick={() => (editing ? stopEditing() : setEditing(true))}
-          >
-            {editing ? <Check size={15} /> : <Pencil size={15} />} {editing ? 'Done' : 'Edit'}
-          </button>
-          {changed > 0 && (
-            <>
-              <span className="psheet-count" role="status">
-                {changed} {changed === 1 ? 'barcode' : 'barcodes'} changed
-              </span>
-              <button
-                type="button"
-                className="btn btn-small"
-                disabled={saving}
-                onClick={() => {
-                  setDrafts({});
-                  setErrors({});
-                }}
-              >
-                Discard
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-small"
-                disabled={saving}
-                onClick={() => void save()}
-              >
-                {saving ? 'Saving…' : 'Save changes'}
-              </button>
-            </>
-          )}
         </div>
       </div>
       {panel && (
@@ -280,12 +175,6 @@ export function SettingsBarcodes({
           onClose={() => setPanel(false)}
           note="The barcode and the row buttons always show."
         />
-      )}
-      {editing && (
-        <p className="muted csheet-hint">
-          Click a barcode and type the new one. Enter moves down. The old barcode is retired for
-          good, so print a replacement label afterwards. No reason is needed.
-        </p>
       )}
       <div className="table-wrap product-sheet csheet">
         <table>
@@ -303,28 +192,17 @@ export function SettingsBarcodes({
             </tr>
           </thead>
           <tbody>
-            {units?.map((unit, row) => {
-              const error = errors[unit.id];
+            {units?.map((unit) => {
               return (
                 <Fragment key={unit.id}>
-                  <tr className={error ? 'inv-row-failed' : undefined}>
-                    {editing ? (
-                      <td className={drafts[unit.id] !== undefined ? 'sheet-changed' : undefined}>
-                        <input
-                          aria-label={`Barcode of ${unit.name} ${unit.serialCode}`}
-                          data-barcode-cell={row}
-                          value={serialOf(unit)}
-                          maxLength={80}
-                          readOnly={saving}
-                          onChange={(event) => update(unit, event.target.value)}
-                          onKeyDown={(event) => onKey(event, row)}
-                        />
-                      </td>
-                    ) : (
-                      <td>
-                        <b>{unit.serialCode}</b>
-                      </td>
-                    )}
+                  <tr>
+                    <td>
+                      <EditableBarcode
+                        unitId={unit.id}
+                        serialCode={unit.serialCode}
+                        onSaved={() => void load()}
+                      />
+                    </td>
                     {shown.map((c) => (
                       <td key={c.id} className={c.id === 'reprints' ? 'num' : undefined}>
                         {c.id === 'model' ? (
@@ -400,15 +278,6 @@ export function SettingsBarcodes({
                       )}
                     </td>
                   </tr>
-                  {error && (
-                    <tr className="inv-error-row">
-                      <td colSpan={shown.length + 2}>
-                        <span role="alert">
-                          {unit.serialCode} was not saved: {error}
-                        </span>
-                      </td>
-                    </tr>
-                  )}
                 </Fragment>
               );
             })}
@@ -417,10 +286,6 @@ export function SettingsBarcodes({
       </div>
       {units && !units.length && <Empty title="No serial matches this search" />}
       {!units && <p className="muted psheet-note">Loading unique serials…</p>}
-      <p className="muted psheet-note">
-        Barcodes are created when a purchase is received, so there is no Add row here; a car is
-        never deleted, only frozen or retired, to keep the stock history true.
-      </p>
     </section>
   );
 }

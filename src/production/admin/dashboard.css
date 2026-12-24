@@ -259,3 +259,30 @@
 .dash-kpi-label {
   overflow-wrap: anywhere;
 }
+
+/* Five "Today" tiles on desktop (orders, counter, events, shipping, requests). */
+@media (min-width: 1101px) {
+  .dash-grid-4 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+/* Open events, read live from their bills. */
+.dash-live {
+  margin: 12px 0 0;
+  padding: 14px 16px;
+}
+.admin-workspace .dash-live h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  color: var(--text);
+  font:
+    700 15px/1.3 'DM Sans',
+    sans-serif;
+}
+.dash-live td.num,
+.dash-live th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

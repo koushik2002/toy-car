@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Ban, Info, Power, Search, Trash2 } from 'lucide-react';
+import { Ban, Power, Search, Trash2 } from 'lucide-react';
 import { date, money, send } from '../api';
 import { Badge, useUI } from '../ui';
 import { useResource } from '../useResource';
@@ -59,33 +59,13 @@ const voucherState = (v: Voucher) =>
 export function OffersPage() {
   return (
     <>
-      <PageHeading title="A LITTLE EXTRA JOY." />
-      <div className="panel cr-info">
-        <Info size={20} />
-        <div>
-          <h2>AUTOMATIC BUNDLE OFFERS</h2>
-          <p>
-            The demo showed “Any 3 for ₹550” and “Buy 2, get 1 free”. These are waiting for the
-            client to confirm the exact rules (which models, how they combine with vouchers, points
-            and refunds). Until then, products can carry an offer label, but no automatic discount
-            is applied at checkout.
-          </p>
-        </div>
-      </div>
+      <PageHeading title="Offers & shipping" />
       <div className="fsheet-section-head">
-        <h2>DISCOUNT VOUCHERS</h2>
-        <p className="muted">
-          “Once in total” means the first customer to use a code uses it up; “once per customer”
-          lets every customer use it once. A code that has been used is kept for the records, so
-          disable it instead of deleting it.
-        </p>
+        <h2>Discount vouchers</h2>
       </div>
       <Vouchers />
       <div className="fsheet-section-head">
-        <h2>SHIPPING CHARGES</h2>
-        <p className="muted">
-          Exactly one rule is live at checkout. Add a rule as a draft, check it, then use Make live.
-        </p>
+        <h2>Shipping charges</h2>
       </div>
       <Shipping />
     </>
@@ -354,7 +334,6 @@ function Vouchers() {
           </select>
         </>
       }
-      hint="Click a cell and type. Enter moves down. Leave a date or limit empty if it does not apply. Percent codes are capped at 50% and ₹100."
       rowActions={
         superAdmin
           ? (v) =>
@@ -584,7 +563,6 @@ function Shipping() {
           <option value="draft">Draft</option>
         </select>
       }
-      hint="Click a cell and type. For PIN zones write prefix, rupees and an optional name, and separate zones with a semicolon. The longest matching prefix wins."
       rowActions={
         superAdmin
           ? (p) => (

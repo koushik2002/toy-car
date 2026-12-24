@@ -7,6 +7,7 @@ export interface StoreConfig {
 export interface CatalogueProduct {
   id: string;
   sku: string;
+  barcodes?: string[];
   name: string;
   brand: string;
   series: string;

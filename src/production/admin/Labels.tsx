@@ -1,181 +1,363 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Columns3, Download, Printer, Search } from 'lucide-react';
-import { Link, useSearchParams } from 'react-router-dom';
-import { apiBase, date, request } from '../api';
-import { Empty, ErrorPanel } from '../ui';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { Eye, Plus, Printer, Save, Search, X } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { apiBase, money, request, send } from '../api';
+import { Modal } from '../ui';
 import { PageHeading, useRole } from './shared';
-import type { LabelLayout } from './LabelDesigner';
-import { ColumnToggles, useColumnVisibility } from './SettingsColumns';
+import {
+  BarcodeDesigner,
+  DesignedLabel,
+  defaultDesign,
+  type Design,
+  type LabelData,
+} from './BarcodeDesigner';
 import { useResource } from '../useResource';
-import './products.css';
 import './labels.css';
 
 type Piece = {
   id: string;
   serialCode: string;
-  state: string;
-  createdAt: string;
-  customFields: Record<string, string>;
   productId: string;
   name: string;
   sku: string;
-  brand: string;
-  series: string;
-  receiptId: string | null;
-  receiptName: string | null;
-  reprintCount: number;
+  pricePaise: number;
+  mrpPaise: number;
 };
-type Result = {
-  items: Piece[];
-  total: number;
-  models: { id: string; name: string }[];
-  receipts: { id: string; name: string; date: string }[];
+type Row = {
+  key: string;
+  productId: string;
+  name: string;
+  sku: string;
+  pricePaise: number;
+  mrpPaise: number;
+  pieces: { id: string; serialCode: string }[];
+  count: number;
 };
-type PieceColumn = { id: string; label: string; visible: boolean };
+type Field = 'shop' | 'product' | 'price' | 'mrp' | 'none' | 'custom';
+type LineKey = 'header' | 'line1' | 'line2';
+type TextSettings = Record<LineKey, { field: Field; custom: string }>;
+type Size = { id: string; label: string; w: number; h: number; sheet?: SheetGrid };
+type SheetGrid = { cols: number; rows: number; top: number; left: number; gap: number };
 
-const LIMIT = 500;
-const PREVIEW = 60;
-const states = ['available', 'reserved', 'sold', 'quarantine', 'frozen', 'missing', 'opened'];
-const builtins = [
-  { id: 'model', label: 'Model' },
-  { id: 'sku', label: 'SKU' },
-  { id: 'series', label: 'Series' },
-  { id: 'state', label: 'State' },
-  { id: 'purchase', label: 'Purchase' },
-  { id: 'added', label: 'Added' },
-  { id: 'reprints', label: 'Reprints' },
+const sizes: Size[] = [
+  { id: 't50x25', label: 'Thermal · 50 × 25 mm', w: 50, h: 25 },
+  { id: 't38x25', label: 'Thermal · 38 × 25 mm', w: 38, h: 25 },
+  {
+    id: 'a4-65',
+    label: 'A4 sheet · 65 labels (38 × 21 mm)',
+    w: 38,
+    h: 21,
+    sheet: { cols: 5, rows: 13, top: 12, left: 5, gap: 2.5 },
+  },
+  {
+    id: 'a4-24',
+    label: 'A4 sheet · 24 labels (64 × 34 mm)',
+    w: 64,
+    h: 34,
+    sheet: { cols: 3, rows: 8, top: 12.5, left: 7, gap: 2 },
+  },
 ];
-const title = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+const fields: [Field, string][] = [
+  ['shop', 'Shop name'],
+  ['product', 'Product name'],
+  ['price', 'Selling price'],
+  ['mrp', 'MRP'],
+  ['none', 'None'],
+  ['custom', 'Custom text'],
+];
+const lines: [LineKey, string][] = [
+  ['header', 'Header'],
+  ['line1', 'Line 1'],
+  ['line2', 'Line 2'],
+];
+const defaults: TextSettings = {
+  header: { field: 'shop', custom: '' },
+  line1: { field: 'product', custom: '' },
+  line2: { field: 'price', custom: '' },
+};
+const STORE = 'tinykars.barcode-labels';
 
-/** The pieces-to-print sheet: filter, tick the cars, set copies, then print the queue. */
+type Mode = 'simple' | 'custom';
+
+function loadSaved(): { size: string; text: TextSettings; mode: Mode } {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORE) ?? '{}') as {
+      size?: string;
+      text?: Partial<TextSettings>;
+      mode?: Mode;
+    };
+    const text = { ...defaults };
+    for (const [key] of lines) {
+      const line = saved.text?.[key];
+      if (line && fields.some(([f]) => f === line.field))
+        text[key] = { field: line.field, custom: String(line.custom ?? '').slice(0, 40) };
+    }
+    const size = sizes.some((s) => s.id === saved.size) ? saved.size! : sizes[0].id;
+    return { size, text, mode: saved.mode === 'custom' ? 'custom' : 'simple' };
+  } catch {
+    return { size: sizes[0].id, text: defaults, mode: 'simple' };
+  }
+}
+
+function toRows(pieces: Piece[]): Row[] {
+  const rows = new Map<string, Row>();
+  for (const p of pieces) {
+    const row = rows.get(p.productId) ?? {
+      key: p.productId,
+      productId: p.productId,
+      name: p.name,
+      sku: p.sku,
+      pricePaise: p.pricePaise,
+      mrpPaise: p.mrpPaise,
+      pieces: [],
+      count: 0,
+    };
+    row.pieces.push({ id: p.id, serialCode: p.serialCode });
+    row.count = row.pieces.length;
+    rows.set(p.productId, row);
+  }
+  return [...rows.values()];
+}
+
+type Label = { key: string; code: string; texts: string[]; data: LabelData };
+
+function LabelArt({ label }: { label: Label }) {
+  return (
+    <div className="bc-label">
+      {label.texts[0] && <b className="bc-text">{label.texts[0]}</b>}
+      <img
+        src={`${apiBase}/admin/barcode.svg?text=${encodeURIComponent(label.code)}`}
+        alt={`Barcode ${label.code}`}
+      />
+      <span className="bc-code">{label.code}</span>
+      {label.texts[1] && <span className="bc-text">{label.texts[1]}</span>}
+      {label.texts[2] && <span className="bc-text">{label.texts[2]}</span>}
+    </div>
+  );
+}
+
+/** The labels laid out as they print: one per page on thermal rolls, a grid on A4 sheets. */
+function Sheet({
+  labels,
+  size,
+  className,
+  design,
+}: {
+  labels: Label[];
+  size: Size;
+  className: string;
+  design: Design | null;
+}) {
+  const art = (label: Label) =>
+    design ? (
+      <div key={label.key} className="bc-cell">
+        <DesignedLabel design={design} data={label.data} w={size.w} h={size.h} />
+      </div>
+    ) : (
+      <LabelArt key={label.key} label={label} />
+    );
+  const style = {
+    '--mm': '1mm',
+    '--bc-w': `${size.w}mm`,
+    '--bc-h': `${size.h}mm`,
+    '--bc-font': `${size.h <= 21 ? 5.6 : size.h <= 25 ? 6.4 : 8}pt`,
+  } as CSSProperties;
+  if (!size.sheet)
+    return (
+      <div className={`${className} bc-thermal`} style={style}>
+        {labels.map(art)}
+      </div>
+    );
+  const grid = size.sheet;
+  const perPage = grid.cols * grid.rows;
+  const pages = Array.from({ length: Math.ceil(labels.length / perPage) }, (_, i) =>
+    labels.slice(i * perPage, (i + 1) * perPage),
+  );
+  return (
+    <div className={`${className} bc-a4`} style={style}>
+      {pages.map((page, index) => (
+        <div
+          key={index}
+          className="bc-page"
+          style={{
+            padding: `${grid.top}mm ${grid.left}mm`,
+            gridTemplateColumns: `repeat(${grid.cols}, ${size.w}mm)`,
+            gridAutoRows: `${size.h}mm`,
+            columnGap: `${grid.gap}mm`,
+          }}
+        >
+          {page.map(art)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Vyapar-style barcode printing: printer size, items and how many, three text lines, print. */
 export function LabelsPage() {
-  const { superAdmin } = useRole();
   const [params] = useSearchParams();
   const receiptParam = params.get('receipt') ?? '';
   const serialParam = params.get('serial') ?? '';
-  const [q, setQ] = useState(serialParam);
-  const [search, setSearch] = useState(serialParam.trim());
-  const [productId, setProductId] = useState('');
-  const [receiptId, setReceiptId] = useState(receiptParam);
-  const [state, setState] = useState('available');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
-  const [panel, setPanel] = useState(false);
-  const [printMode, setPrintMode] = useState<'a4' | 'thermal'>('thermal');
-  const [result, setResult] = useState<Result | null>(null);
-  const [error, setError] = useState<Error | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [reloads, setReloads] = useState(0);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [copies, setCopies] = useState<Record<string, number>>({});
-  const known = useRef(new Map<string, Piece>());
-  const autoSelect = useRef(!!receiptParam || !!serialParam);
+  const saved = useRef(loadSaved());
+  const [sizeId, setSizeId] = useState(saved.current.size);
+  const [text, setText] = useState<TextSettings>(saved.current.text);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [status, setStatus] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [q, setQ] = useState('');
+  const [results, setResults] = useState<Piece[] | null>(null);
+  const [preview, setPreview] = useState(false);
   const [printing, setPrinting] = useState(false);
-  const [fullSheet, setFullSheet] = useState(false);
-
-  const layout = useResource<{ layout: LabelLayout }>('/admin/unit-label-layout');
-  const pieceColumns = useResource<{ columns: PieceColumn[] }>('/admin/inventory-columns');
-  const custom = useMemo(
-    () => (pieceColumns.data?.columns ?? []).filter((c) => c.id.startsWith('custom-')),
-    [pieceColumns.data],
-  );
-  const allColumns = useMemo(() => [...builtins, ...custom], [custom]);
-  const visibility = useColumnVisibility(
-    'tinykars.labels.columns',
-    allColumns.map((c) => c.id),
-  );
-  const shown = allColumns.filter((c) => visibility.isVisible(c.id));
-  const width = layout.data?.layout.width_mm ?? 50;
-  const height = layout.data?.layout.height_mm ?? 25;
+  const [mode, setMode] = useState<Mode>(saved.current.mode);
+  const [designs, setDesigns] = useState<Record<string, Design>>({});
+  const [drafts, setDrafts] = useState<Record<string, Design>>({});
+  const [designStatus, setDesignStatus] = useState('');
+  const { superAdmin, csrfToken } = useRole();
+  const layout = useResource<{ layout: { brand?: string } }>('/admin/unit-label-layout');
+  const shop = layout.data?.layout.brand?.trim() || 'Tiny Kars';
+  const size = sizes.find((s) => s.id === sizeId) ?? sizes[0];
+  const savedDesign = designs[sizeId] ?? null;
+  const design = drafts[sizeId] ?? savedDesign ?? defaultDesign(size.w, size.h);
+  const dirty = !!drafts[sizeId];
 
   useEffect(() => {
-    const id = setTimeout(() => setSearch(q.trim()), 250);
-    return () => clearTimeout(id);
-  }, [q]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const query = new URLSearchParams({ state, limit: String(LIMIT) });
-    if (search) query.set('q', search);
-    if (productId) query.set('productId', productId);
-    if (receiptId) query.set('receiptId', receiptId);
-    if (from) query.set('from', from);
-    if (to) query.set('to', to);
-    setLoading(true);
-    void request<Result>(`/admin/label-pieces?${query}`, { signal: controller.signal }).then(
-      (data) => {
-        if (controller.signal.aborted) return;
-        for (const piece of data.items) known.current.set(piece.id, piece);
-        setResult(data);
-        setError(null);
-        setLoading(false);
-        if (autoSelect.current) {
-          autoSelect.current = false;
-          const exact = serialParam
-            ? data.items.filter((p) => p.serialCode.toLowerCase() === serialParam.toLowerCase())
-            : data.items;
-          setSelected(new Set(exact.map((p) => p.id)));
-        }
-      },
-      (reason: Error) => {
-        if (controller.signal.aborted) return;
-        setError(reason);
-        setLoading(false);
-      },
+    request<{ designs: Record<string, Design> }>('/admin/barcode-designs').then(
+      (data) => setDesigns(data.designs),
+      () => undefined,
     );
+  }, []);
+
+  async function saveDesign() {
+    setDesignStatus('Saving…');
+    try {
+      const result = await send<{ design: Design }>(
+        'PUT',
+        `/admin/barcode-designs/${sizeId}`,
+        { elements: design.elements },
+        csrfToken,
+      );
+      setDesigns((d) => ({ ...d, [sizeId]: result.design }));
+      setDrafts(({ [sizeId]: _saved, ...rest }) => rest);
+      setDesignStatus('Saved');
+    } catch (reason) {
+      setDesignStatus((reason as Error).message);
+    }
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ size: sizeId, text, mode }));
+    } catch {
+      // Private windows may block storage; the choices still work for this visit.
+    }
+  }, [sizeId, text, mode]);
+
+  // Deep links from Purchases (?receipt=) and from a piece (?serial=) start with those cars.
+  useEffect(() => {
+    if (!receiptParam && !serialParam) return;
+    const controller = new AbortController();
+    const query = receiptParam
+      ? `receiptId=${encodeURIComponent(receiptParam)}&sort=oldest&limit=500`
+      : `q=${encodeURIComponent(serialParam)}&state=all&limit=50`;
+    setStatus('Loading…');
+    request<{ items: Piece[] }>(`/admin/label-pieces?${query}`, { signal: controller.signal })
+      .then(({ items }) => {
+        const pieces = serialParam
+          ? items.filter((p) => p.serialCode.toLowerCase() === serialParam.toLowerCase())
+          : items;
+        setRows(toRows(pieces));
+        setStatus(
+          pieces.length
+            ? ''
+            : receiptParam
+              ? 'No available pieces from this purchase.'
+              : `No piece ${serialParam}.`,
+        );
+      })
+      .catch((reason: Error) => {
+        if (!controller.signal.aborted) setStatus(reason.message);
+      });
     return () => controller.abort();
-  }, [search, productId, receiptId, state, from, to, reloads, serialParam]);
+  }, [receiptParam, serialParam]);
 
-  const items = result?.items ?? [];
-  const copiesOf = (id: string) => copies[id] ?? 1;
-  const queue = [...selected]
-    .map((id) => known.current.get(id))
-    .filter((piece): piece is Piece => !!piece);
-  const labels = queue.flatMap((piece) =>
-    Array.from({ length: copiesOf(piece.id) }, (_, index) => ({
-      key: `${piece.id}-${index}`,
-      src: `${apiBase}/admin/units/${piece.id}/label.svg`,
+  useEffect(() => {
+    const search = q.trim();
+    if (!adding || !search) {
+      setResults(null);
+      return;
+    }
+    const controller = new AbortController();
+    const id = setTimeout(() => {
+      request<{ items: Piece[] }>(`/admin/label-pieces?q=${encodeURIComponent(search)}&limit=200`, {
+        signal: controller.signal,
+      }).then(
+        ({ items }) => setResults(items),
+        () => !controller.signal.aborted && setResults([]),
+      );
+    }, 250);
+    return () => {
+      clearTimeout(id);
+      controller.abort();
+    };
+  }, [q, adding]);
+
+  const models = results ? toRows(results).slice(0, 8) : [];
+
+  async function addModel(model: Row) {
+    setAdding(false);
+    setQ('');
+    if (rows.some((r) => r.productId === model.productId)) return;
+    try {
+      const { items } = await request<{ items: Piece[] }>(
+        `/admin/label-pieces?productId=${model.productId}&sort=oldest&limit=500`,
+      );
+      const [row] = toRows(items);
+      if (row) setRows((current) => [...current.filter((r) => r.key !== row.key), row]);
+    } catch (reason) {
+      setStatus((reason as Error).message);
+    }
+  }
+
+  const value = (line: LineKey, row: Row) => {
+    const { field, custom } = text[line];
+    if (field === 'shop') return shop;
+    if (field === 'product') return row.name;
+    if (field === 'price') return money(row.pricePaise);
+    if (field === 'mrp') return `MRP ${money(row.mrpPaise)}`;
+    if (field === 'custom') return custom.trim();
+    return '';
+  };
+  const labels: Label[] = rows.flatMap((row) => {
+    const texts = lines.map(([line]) => value(line, row));
+    const base = {
+      shop,
+      product: row.name,
+      price: money(row.pricePaise),
+      mrp: `MRP ${money(row.mrpPaise)}`,
+    };
+    return row.pieces.slice(0, row.count).map((piece) => ({
+      key: piece.id,
       code: piece.serialCode,
-      title: piece.name,
-    })),
-  );
-  const tooMany = labels.length > LIMIT;
-  const allShown = items.length > 0 && items.every((p) => selected.has(p.id));
+      texts,
+      data: { ...base, code: piece.serialCode },
+    }));
+  });
+  const sample: LabelData = labels[0]?.data ?? {
+    code: '100001',
+    shop,
+    product: 'Product name',
+    price: money(49900),
+    mrp: `MRP ${money(59900)}`,
+  };
+  const printDesign = mode === 'custom' ? design : null;
+  const total = labels.length;
 
-  function toggle(id: string, on: boolean) {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (on) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  }
-  function toggleAll(on: boolean) {
-    setSelected((current) => {
-      const next = new Set(current);
-      for (const piece of items) {
-        if (on) next.add(piece.id);
-        else next.delete(piece.id);
-      }
-      return next;
-    });
-  }
-  function onKey(event: React.KeyboardEvent<HTMLInputElement>, row: number) {
-    const delta =
-      event.key === 'Enter' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
-    if (!delta) return;
-    const next = document.querySelector<HTMLInputElement>(`[data-label-copies="${row + delta}"]`);
-    if (!next) return;
-    event.preventDefault();
-    next.focus();
-    next.select();
-  }
-  // Printing waits for the label pictures, so a half-loaded sheet never reaches the printer.
-  const printNow = useRef(false);
+  // Printing waits for every barcode picture, so a half-loaded sheet never reaches the printer.
   useEffect(() => {
     if (!printing) return;
     let cancelled = false;
-    const images = [...document.querySelectorAll<HTMLImageElement>('.label-sheet img')];
+    const images = [...document.querySelectorAll<HTMLImageElement>('.bc-print img')];
     void Promise.all(
       images.map((img) =>
         img.complete
@@ -189,368 +371,284 @@ export function LabelsPage() {
       if (cancelled) return;
       setPrinting(false);
       window.print();
-      window.addEventListener('afterprint', () => setFullSheet(false), { once: true });
     });
     return () => {
       cancelled = true;
     };
   }, [printing]);
-  function printSelected() {
-    if (labels.length && !tooMany) {
-      setFullSheet(true);
-      setPrinting(true);
-    }
-  }
-  function printAllFiltered() {
-    printNow.current = true;
-    setSelected(new Set(items.map((p) => p.id)));
-  }
-  useEffect(() => {
-    if (!printNow.current || !selected.size) return;
-    printNow.current = false;
-    setFullSheet(true);
-    setPrinting(true);
-  }, [selected]);
 
-  const cell = (piece: Piece, id: string) =>
-    id === 'model'
-      ? piece.name
-      : id === 'sku'
-        ? piece.sku
-        : id === 'series'
-          ? piece.series
-          : id === 'state'
-            ? title(piece.state)
-            : id === 'purchase'
-              ? (piece.receiptName ?? '')
-              : id === 'added'
-                ? date(piece.createdAt)
-                : id === 'reprints'
-                  ? String(piece.reprintCount)
-                  : (piece.customFields?.[id] ?? '');
-  function exportCsv() {
-    const quote = (v: string) => `"${v.replace(/"/g, '""')}"`;
-    const csv = [
-      ['Barcode', ...shown.map((c) => c.label), 'Copies'],
-      ...items.map((p) => [
-        p.serialCode,
-        ...shown.map((c) => cell(p, c.id)),
-        selected.has(p.id) ? String(copiesOf(p.id)) : '',
-      ]),
-    ]
-      .map((row) => row.map(quote).join(','))
-      .join('\r\n');
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob(['﻿', csv], { type: 'text/csv' }));
-    link.download = 'tiny-kars-label-pieces.csv';
-    link.click();
-    URL.revokeObjectURL(link.href);
-  }
-
-  const receiptMessage = receiptParam
-    ? loading
-      ? 'Finding cars received in this purchase…'
-      : error
-        ? error.message
-        : items.length
-          ? 'Labels from this purchase. Untick any car you do not want to print.'
-          : 'No available cars from this purchase. Change the State filter to see the others.'
-    : '';
+  const pageRule = size.sheet
+    ? '@page { size: A4; margin: 0; }'
+    : `@page { size: ${size.w}mm ${size.h}mm; margin: 0; }`;
 
   return (
     <>
-      <PageHeading title="Barcode labels">
-        {superAdmin && (
-          <>
-            <Link className="btn" to="/admin/settings?section=templates">
-              Edit label template
-            </Link>
-            <Link className="btn" to="/admin/settings?section=barcodes">
-              Reprint one barcode
-            </Link>
-          </>
-        )}
-      </PageHeading>
-      {receiptParam && (
-        <p className="notice" role={error ? 'alert' : 'status'}>
-          {receiptMessage}
-        </p>
-      )}
-      <div className="ptools lbl-tools">
-        <div className="ptools-filters">
-          <div className="search-input">
-            <Search size={17} />
-            <input
-              aria-label="Search pieces for labels"
-              placeholder="Barcode, model or SKU"
-              value={q}
-              onChange={(event) => setQ(event.target.value)}
-            />
-          </div>
-          <select
-            aria-label="Model"
-            value={productId}
-            onChange={(event) => setProductId(event.target.value)}
-          >
-            <option value="">All models</option>
-            {result?.models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Purchase"
-            value={receiptId}
-            onChange={(event) => setReceiptId(event.target.value)}
-          >
-            <option value="">All purchases</option>
-            {result?.receipts.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.name} · {date(r.date)}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="State"
-            value={state}
-            onChange={(event) => setState(event.target.value)}
-          >
-            <option value="available">Available</option>
-            <option value="all">Every state</option>
-            {states
-              .filter((s) => s !== 'available')
-              .map((s) => (
-                <option key={s} value={s}>
-                  {title(s)}
+      <PageHeading title="Barcode labels" />
+      <div className="bc-screen">
+        <section className="panel bc-panel" aria-label="Printer">
+          <label className="bc-field">
+            <span>Printer & size</span>
+            <select value={sizeId} onChange={(event) => setSizeId(event.target.value)}>
+              {sizes.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.label}
                 </option>
               ))}
-          </select>
-          <label className="lbl-date">
-            <span>Added from</span>
-            <input
-              type="date"
-              aria-label="Added from"
-              value={from}
-              max={to || undefined}
-              onChange={(event) => setFrom(event.target.value)}
-            />
+            </select>
           </label>
-          <label className="lbl-date">
-            <span>to</span>
-            <input
-              type="date"
-              aria-label="Added to"
-              value={to}
-              min={from || undefined}
-              onChange={(event) => setTo(event.target.value)}
-            />
-          </label>
-        </div>
-        <div className="ptools-main">
-          <button
-            type="button"
-            className="btn"
-            aria-expanded={panel}
-            onClick={() => setPanel(!panel)}
-          >
-            <Columns3 size={16} /> Columns
-          </button>
-          <button type="button" className="btn" disabled={!items.length} onClick={exportCsv}>
-            <Download size={16} /> CSV
+        </section>
+
+        <section className="panel bc-panel" aria-label="Items">
+          <h2>Items</h2>
+          {status && (
+            <p className="muted" role="status">
+              {status}
+            </p>
+          )}
+          {rows.length > 0 && (
+            <div className="bc-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Item name</th>
+                    <th className="num">In stock</th>
+                    <th className="num">No. of labels</th>
+                    <th aria-label="Remove" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr key={row.key}>
+                      <td>
+                        <b>{row.name}</b>
+                      </td>
+                      <td className="num">{row.pieces.length}</td>
+                      <td className="num">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          max={row.pieces.length}
+                          aria-label={`No. of labels for ${row.name}`}
+                          value={row.count}
+                          onChange={(event) => {
+                            const count = Math.max(
+                              0,
+                              Math.min(row.pieces.length, Math.round(Number(event.target.value))),
+                            );
+                            setRows((current) =>
+                              current.map((r) =>
+                                r.key === row.key ? { ...r, count: count || 0 } : r,
+                              ),
+                            );
+                          }}
+                        />
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="bc-remove"
+                          aria-label={`Remove ${row.name}`}
+                          onClick={() =>
+                            setRows((current) => current.filter((r) => r.key !== row.key))
+                          }
+                        >
+                          <X size={16} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {adding ? (
+            <div className="bc-add">
+              <div className="search-input">
+                <Search size={17} />
+                <input
+                  autoFocus
+                  aria-label="Find item"
+                  placeholder="Model, SKU or barcode"
+                  value={q}
+                  onChange={(event) => setQ(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') setAdding(false);
+                    if (event.key === 'Enter' && models[0]) void addModel(models[0]);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="bc-remove"
+                  aria-label="Close search"
+                  onClick={() => {
+                    setAdding(false);
+                    setQ('');
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              {results && (
+                <ul className="bc-results" aria-label="Matching items">
+                  {models.map((model) => (
+                    <li key={model.productId}>
+                      <button type="button" onClick={() => void addModel(model)}>
+                        <b>{model.name}</b>
+                      </button>
+                    </li>
+                  ))}
+                  {!models.length && <li className="muted">No items in stock</li>}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <button type="button" className="btn" onClick={() => setAdding(true)}>
+              <Plus size={16} /> Add item
+            </button>
+          )}
+        </section>
+
+        <section className="panel bc-panel" aria-label="Label design">
+          <div className="bc-design-head">
+            <h2>Label design</h2>
+            <div className="bc-modes" role="group" aria-label="Design type">
+              <button
+                type="button"
+                className="btn btn-small"
+                aria-pressed={mode === 'simple'}
+                onClick={() => setMode('simple')}
+              >
+                Simple
+              </button>
+              <button
+                type="button"
+                className="btn btn-small"
+                aria-pressed={mode === 'custom'}
+                onClick={() => setMode('custom')}
+              >
+                Custom design
+              </button>
+            </div>
+          </div>
+          {mode === 'simple' ? (
+            <>
+              <div className="bc-lines">
+                {lines.map(([line, name]) => (
+                  <div key={line} className="bc-line">
+                    <label className="bc-field">
+                      <span>{name}</span>
+                      <select
+                        value={text[line].field}
+                        onChange={(event) =>
+                          setText((t) => ({
+                            ...t,
+                            [line]: { ...t[line], field: event.target.value as Field },
+                          }))
+                        }
+                      >
+                        {fields.map(([field, fieldName]) => (
+                          <option key={field} value={field}>
+                            {fieldName}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {text[line].field === 'custom' && (
+                      <input
+                        aria-label={`${name} text`}
+                        maxLength={40}
+                        value={text[line].custom}
+                        onChange={(event) =>
+                          setText((t) => ({
+                            ...t,
+                            [line]: { ...t[line], custom: event.target.value },
+                          }))
+                        }
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <BarcodeDesigner
+                key={sizeId}
+                design={design}
+                w={size.w}
+                h={size.h}
+                data={sample}
+                onChange={(next) => {
+                  setDrafts((d) => ({ ...d, [sizeId]: next }));
+                  setDesignStatus('');
+                }}
+              />
+              {superAdmin && (
+                <div className="bc-actions bc-design-save">
+                  <span role="status">
+                    {designStatus || (dirty ? 'Unsaved changes' : savedDesign ? 'Saved' : '')}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!dirty || designStatus === 'Saving…'}
+                    onClick={() => void saveDesign()}
+                  >
+                    <Save size={16} /> Save design
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+
+        <div className="bc-actions">
+          <span role="status">
+            <b>{total}</b> {total === 1 ? 'label' : 'labels'}
+          </span>
+          <button type="button" className="btn" disabled={!total} onClick={() => setPreview(true)}>
+            <Eye size={16} /> Preview
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!labels.length || tooMany || printing}
-            onClick={printSelected}
+            disabled={!total || printing}
+            onClick={() => setPrinting(true)}
           >
-            <Printer size={16} /> Print {labels.length ? `${labels.length} ` : ''}selected
+            <Printer size={16} /> Print
           </button>
         </div>
       </div>
-      <section className="panel table-panel psheet" aria-label="Pieces to print">
-        <div className="psheet-bar lbl-bar">
-          <p role="status">
-            <b>{selected.size}</b> {selected.size === 1 ? 'piece' : 'pieces'} selected ·{' '}
-            <b>{labels.length}</b> {labels.length === 1 ? 'label' : 'labels'} to print
-            {result && (
-              <>
-                {' '}
-                · showing {items.length}
-                {result.total > items.length ? ` of ${result.total}` : ''} matching
-              </>
-            )}
-          </p>
-          <div className="psheet-actions">
-            {selected.size > 0 && (
-              <button
-                type="button"
-                className="btn btn-small"
-                onClick={() => setSelected(new Set())}
-              >
-                Clear selection
-              </button>
-            )}
+
+      {preview && (
+        <Modal title="Preview" onClose={() => setPreview(false)} className="bc-modal">
+          <div className="bc-preview-wrap" aria-label="Label preview" role="region">
+            <Sheet labels={labels} size={size} className="bc-preview" design={printDesign} />
+          </div>
+          <div className="bc-actions">
+            <span>
+              <b>{total}</b> {total === 1 ? 'label' : 'labels'} · {size.label}
+            </span>
             <button
               type="button"
-              className="btn btn-small"
-              disabled={!items.length || printing}
-              onClick={printAllFiltered}
+              className="btn btn-primary"
+              disabled={!total || printing}
+              onClick={() => setPrinting(true)}
             >
-              <Printer size={15} /> Print all {items.length || ''} filtered
+              <Printer size={16} /> Print
             </button>
           </div>
-        </div>
-        {panel && (
-          <ColumnToggles
-            columns={allColumns}
-            isVisible={visibility.isVisible}
-            onChange={visibility.set}
-            onClose={() => setPanel(false)}
-            note="Your own piece columns come from Inventory, where the super admin adds, renames and deletes them. The barcode, tick box and copies always show."
-          />
-        )}
-        {result && result.total > items.length && (
-          <p className="muted psheet-note" role="status">
-            Only the first {items.length} of {result.total} matching pieces are listed. Narrow the
-            filters to reach the rest.
-          </p>
-        )}
-        {tooMany && (
-          <p className="form-error psheet-note" role="alert">
-            {labels.length} labels is more than one print run ({LIMIT}). Lower the copies or untick
-            some pieces.
-          </p>
-        )}
-        {error ? (
-          <ErrorPanel error={error} retry={() => setReloads((n) => n + 1)} />
-        ) : (
-          <div className="table-wrap product-sheet csheet lbl-sheet-table">
-            <table>
-              <thead>
-                <tr>
-                  <th className="lbl-check">
-                    <input
-                      type="checkbox"
-                      aria-label="Select every listed piece"
-                      checked={allShown}
-                      onChange={(event) => toggleAll(event.target.checked)}
-                    />
-                  </th>
-                  <th>Barcode</th>
-                  {shown.map((c) => (
-                    <th key={c.id} className={c.id === 'reprints' ? 'num' : undefined}>
-                      {c.label}
-                    </th>
-                  ))}
-                  <th className="num">Copies</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((piece, row) => (
-                  <tr key={piece.id} className={selected.has(piece.id) ? 'lbl-picked' : undefined}>
-                    <td className="lbl-check">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${piece.serialCode}`}
-                        checked={selected.has(piece.id)}
-                        onChange={(event) => toggle(piece.id, event.target.checked)}
-                      />
-                    </td>
-                    <td>
-                      <b>{piece.serialCode}</b>
-                    </td>
-                    {shown.map((c) => (
-                      <td key={c.id} className={c.id === 'reprints' ? 'num' : undefined}>
-                        {cell(piece, c.id) || '—'}
-                      </td>
-                    ))}
-                    <td>
-                      <input
-                        className="num"
-                        type="number"
-                        min={1}
-                        max={50}
-                        inputMode="numeric"
-                        aria-label={`Copies of ${piece.serialCode}`}
-                        data-label-copies={row}
-                        value={copiesOf(piece.id)}
-                        onChange={(event) => {
-                          const value = Math.max(
-                            1,
-                            Math.min(50, Math.round(Number(event.target.value)) || 1),
-                          );
-                          setCopies((c) => ({ ...c, [piece.id]: value }));
-                          if (value > 1) toggle(piece.id, true);
-                        }}
-                        onKeyDown={(event) => onKey(event, row)}
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {loading && <p className="muted psheet-note">Loading pieces…</p>}
-        {!loading && !error && !items.length && (
-          <Empty
-            title="No pieces match"
-            detail="Change the filters, or receive a purchase to create numbered cars."
-          />
-        )}
-      </section>
-      <section className="panel lbl-queue" aria-label="Print queue">
-        <div className="lbl-queue-head">
-          <h2>Print queue</h2>
-          <label className="lbl-printer">
-            <span>Printer layout</span>
-            <select
-              value={printMode}
-              onChange={(event) => setPrintMode(event.target.value as 'a4' | 'thermal')}
-            >
-              <option value="thermal">
-                Thermal label · {width} × {height} mm
-              </option>
-              <option value="a4">A4 label sheet · 3 columns</option>
-            </select>
-          </label>
-        </div>
-        <p className="muted">
-          {labels.length
-            ? `${labels.length} ${labels.length === 1 ? 'label' : 'labels'} from ${queue.length} ${queue.length === 1 ? 'piece' : 'pieces'}. Set copies in the sheet above.`
-            : 'Tick pieces in the sheet to build the queue.'}{' '}
-          Printing uses the Windows or macOS print dialog, so a cable-connected printer works
-          through its installed driver. Check one test label with your scanner first.
-          {labels.length > PREVIEW &&
-            ` The preview shows the first ${PREVIEW}; printing includes all ${labels.length}.`}
-        </p>
-      </section>
-      {labels.length && !tooMany ? (
-        <div
-          className={`label-sheet ${printMode}`}
-          aria-label="Label preview"
-          style={
-            { '--label-width': `${width}mm`, '--label-height': `${height}mm` } as CSSProperties
-          }
-        >
-          {(fullSheet ? labels : labels.slice(0, PREVIEW)).map((label) => (
-            <figure key={label.key}>
-              <img src={label.src} alt={`Barcode ${label.code}`} />
-              <figcaption>{label.title}</figcaption>
-            </figure>
-          ))}
-        </div>
-      ) : (
-        <div className="panel lbl-sample">
-          <h2>Sample label preview</h2>
-          <div className="lbl-paper">
-            <img src={`${apiBase}/admin/label-sample.svg`} alt="Sample barcode 100001" />
-          </div>
-          <p className="muted">Tick pieces above to see the real labels here.</p>
-        </div>
+        </Modal>
       )}
+      {total > 0 &&
+        createPortal(
+          <div className="bc-print" aria-hidden="true">
+            <style>{`@media print { ${pageRule} }`}</style>
+            <Sheet labels={labels} size={size} className="bc-sheet" design={printDesign} />
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

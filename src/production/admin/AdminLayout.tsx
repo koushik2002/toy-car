@@ -1,7 +1,6 @@
 import { Suspense, useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
-  ArrowUpRight,
   Barcode,
   Boxes,
   CalendarDays,
@@ -138,16 +137,6 @@ export function AdminLayout() {
             );
           })}
         </nav>
-        {manager && (
-          <div className="admin-sidebar-note">
-            <span className="live-dot offline" />
-            Tally: not connected yet
-            <small>Needs the client’s TallyPrime details</small>
-          </div>
-        )}
-        <Link className="text-link" to="/shop">
-          ← Customer view <ArrowUpRight size={15} />
-        </Link>
       </aside>
       <section className="admin-content">
         <Suspense

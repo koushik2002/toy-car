@@ -12,17 +12,21 @@ import {
 import pdfWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { money, mutate, request } from '../api';
 import { rupeesToPaise, useRole } from './shared';
-import { Columns3, Plus } from 'lucide-react';
-import { ColumnsPanel, customProblem, isCustom, usePurchaseColumns } from './purchaseColumns';
+import { Columns3, Plus, Printer, X } from 'lucide-react';
+import {
+  ColumnsPanel,
+  customProblem,
+  isCustom,
+  plainLabel,
+  usePurchaseColumns,
+} from './purchaseColumns';
+import './invoice.css';
 import './purchases.css';
 
 type StockType = 'Regular' | 'Custom';
 type StockSource = 'Vendor' | 'Other' | 'Unknown';
 type Row = {
   id: string;
-  date: string;
-  supplier: string;
-  invoice: string;
   sku: string;
   name: string;
   brand: string;
@@ -53,13 +57,12 @@ export type SavedPurchase = {
   recordOnly?: boolean;
   name: string;
 };
+export type PaymentMode = 'cash' | 'upi' | 'card' | 'bank' | 'credit';
+export const paymentModes: PaymentMode[] = ['cash', 'upi', 'card', 'bank', 'credit'];
 
 const maxRows = 50;
 const skuPattern = /^[A-Z0-9._-]{3,80}$/;
 const textFields: TextField[] = [
-  'date',
-  'supplier',
-  'invoice',
   'sku',
   'name',
   'brand',
@@ -69,11 +72,10 @@ const textFields: TextField[] = [
   'sticker',
   'price',
 ];
+/** Qty, cost and amount close every line, the way the sale invoice ends with its prices. */
+const tailKeys = ['quantity', 'cost', 'costTotal'];
 const newRow = (): Row => ({
   id: crypto.randomUUID(),
-  date: '',
-  supplier: '',
-  invoice: '',
   sku: '',
   name: '',
   brand: '',
@@ -180,8 +182,8 @@ function suggestLines(rows: string[]) {
 }
 
 /**
- * The purchase entry sheet: a header strip whose values fill blank cells, then one row per
- * purchase line. Rows are grouped into purchases by date, vendor and invoice when saved.
+ * The purchase entry sheet, laid out like the sale invoice: supplier, bill number and date in
+ * rounded boxes, one table row per line, then the total, what was paid and the balance.
  */
 export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) => void }) {
   const { csrfToken } = useRole();
@@ -194,7 +196,9 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
   const [purchaseName, setPurchaseName] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(today);
   const [supplier, setSupplier] = useState('');
-  const [invoiceReference, setInvoiceReference] = useState('');
+  const [billNo, setBillNo] = useState('');
+  const [paid, setPaid] = useState('');
+  const [paymentMode, setPaymentMode] = useState<PaymentMode>();
   const [recordOnly, setRecordOnly] = useState(false);
   const [pdf, setPdf] = useState<{ hash: string; rows: string[]; name: string }>();
   const [busy, setBusy] = useState<'' | 'reading' | 'saving'>('');
@@ -211,8 +215,15 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
   const grid = useRef<HTMLTableElement>(null);
   const pendingFocus = useRef<{ row: number; col: number }>(undefined);
 
-  // Visible columns in the saved order; SKU and product name are always among them.
-  const keys: string[] = columnState.visible.map((column) => column.id);
+  // SKU and product name first, then any extra or custom columns, then qty, cost and amount.
+  const keys: string[] = [
+    'sku',
+    'name',
+    ...columnState.visible
+      .map((column) => column.id)
+      .filter((id) => id !== 'sku' && id !== 'name' && !tailKeys.includes(id)),
+    ...tailKeys,
+  ];
   const labelOf = (key: string) => columnState.columns.find((c) => c.id === key)?.label ?? key;
 
   // Confirm each typed SKU against the catalogue once it looks like a code.
@@ -276,9 +287,8 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
       controller.abort();
     };
   }, [focusedSku, searchText]);
-  // The suggestion list floats above the sheet (position: fixed) so the sheet's scroll box
-  // cannot clip it on phones. It follows its SKU cell while anything scrolls or resizes and is
-  // kept inside the screen.
+  // The suggestion list floats above the sheet (position: fixed) so the table's scroll box
+  // cannot clip it on phones. It follows its SKU cell while anything scrolls or resizes.
   const anchorRow = suggest?.items.length ? suggest.rowId : undefined;
   const optionCount = suggest?.items.length ?? 0;
   useLayoutEffect(() => {
@@ -389,7 +399,6 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
       return { ...row, stockSource: source ?? 'Unknown' };
     }
     if (key === 'sku') return { ...row, sku: value.toUpperCase() };
-    if (key === 'date') return { ...row, date: toIsoDate(value) || value };
     if (['quantity', 'cost', 'sticker', 'price'].includes(key))
       return { ...row, [key]: numeric(value) };
     if ((textFields as string[]).includes(key)) return { ...row, [key]: value };
@@ -484,6 +493,7 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
       const lines = suggestLines(text);
       setPdf({ hash, rows: text, name: file.name });
       edit(() => setRows(lines.length ? [...lines, newRow()] : blankRows()));
+      if (!text.length) setMessage('No text found in this PDF.');
       setShowAll(false);
       setTouched(new Set());
     } catch (error) {
@@ -502,16 +512,10 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
     return 'new';
   };
   const headerDate = toIsoDate(purchaseDate) || today();
-  const effective = (row: Row) => ({
-    date: (row.date.trim() ? toIsoDate(row.date) : '') || headerDate,
-    supplier: row.supplier.trim() || supplier.trim(),
-    invoice: row.invoice.trim() || invoiceReference.trim(),
-  });
   function problems(row: Row): Record<string, string> {
     const bad: Record<string, string> = {};
     if (isBlank(row)) return bad;
     const kind = kindOf(row);
-    if (row.date.trim() && !toIsoDate(row.date)) bad.date = 'Use a date like 19/12/2026';
     if (kind === 'checking') bad.sku = 'Checking…';
     else if (kind === 'new' && !row.name.trim())
       bad[row.sku.trim() ? 'sku' : 'name'] = row.sku.trim()
@@ -546,11 +550,9 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
   const costOf = (row: Row) => (row.cost.trim() ? rupeesToPaise(numeric(row.cost)) : null);
   const totalQty = filled.reduce((sum, row) => sum + qtyOf(row), 0);
   const totalCost = filled.reduce((sum, row) => sum + qtyOf(row) * (costOf(row) ?? 0), 0);
-  const groupKey = (row: Row) => {
-    const e = effective(row);
-    return `${e.date}\u001f${e.supplier.toLowerCase()}\u001f${e.invoice.toLowerCase()}`;
-  };
-  const groupCount = new Set(filled.map(groupKey)).size;
+  const paidOk = !paid.trim() || isAmount(paid);
+  const paidPaise = paid.trim() && paidOk ? rupeesToPaise(numeric(paid)) : null;
+  const balance = totalCost - (paidPaise ?? 0);
   const badCount = [...rowProblems.values()].filter((bad) => Object.keys(bad).length).length;
   const shown = (rowId: string, key: string) =>
     showAll || touched.has(`${rowId}:${key}`) ? rowProblems.get(rowId)?.[key] : undefined;
@@ -558,11 +560,7 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
     setTouched((old) => (old.has(`${rowId}:${key}`) ? old : new Set(old).add(`${rowId}:${key}`)));
   const firstModel = (row: Row | undefined) =>
     row ? (models[norm(row.sku)]?.name ?? row.name.trim()) : '';
-  const placeholderName = suggestName(
-    headerDate,
-    supplier || filled[0]?.supplier,
-    firstModel(filled[0]),
-  );
+  const placeholderName = suggestName(headerDate, supplier, firstModel(filled[0]));
 
   function itemFor(row: Row) {
     const custom = Object.fromEntries(
@@ -589,6 +587,19 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
     };
   }
 
+  function clear() {
+    setRows(blankRows());
+    setPurchaseName('');
+    setSupplier('');
+    setBillNo('');
+    setPaid('');
+    setPaymentMode(undefined);
+    setPdf(undefined);
+    setShowAll(false);
+    setTouched(new Set());
+    setMessage('');
+  }
+
   async function save() {
     if (busy) return;
     setShowAll(true);
@@ -598,68 +609,34 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
       grid.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
       return;
     }
-    const groups = new Map<string, Row[]>();
-    for (const row of filled)
-      groups.set(groupKey(row), [...(groups.get(groupKey(row)) ?? []), row]);
-    for (const group of groups.values())
-      if (group.reduce((sum, row) => sum + qtyOf(row), 0) > 1000)
-        return setMessage('Receive up to 1,000 cars in one purchase.');
+    if (!paidOk) return setMessage('Enter the paid amount as a number.');
+    if (totalQty > 1000) return setMessage('Receive up to 1,000 cars in one purchase.');
     setBusy('saving');
     setMessage('');
-    const saved: SavedPurchase[] = [];
-    const savedRows = new Set<string>();
+    const name = purchaseName.trim() || placeholderName;
     try {
-      for (const group of groups.values()) {
-        const where = effective(group[0]);
-        const name =
-          purchaseName.trim() || suggestName(where.date, where.supplier, firstModel(group[0]));
-        const result = await mutate<Omit<SavedPurchase, 'name'>>(
-          '/admin/supplier-receipts',
-          {
-            // The PDF identifies the purchase only when everything on the sheet is one purchase.
-            ...(pdf?.hash && groups.size === 1 ? { fileHash: pdf.hash } : {}),
-            name,
-            purchaseDate: where.date,
-            recordOnly,
-            supplier: where.supplier,
-            invoiceReference: where.invoice,
-            items: group.map(itemFor),
-          },
-          csrfToken,
-        );
-        saved.push({ ...result, name });
-        group.forEach((row) => savedRows.add(row.id));
-      }
-    } catch (error) {
-      setMessage(
-        (saved.length
-          ? `${saved.length} ${saved.length === 1 ? 'purchase was' : 'purchases were'} saved; the lines still shown were not. `
-          : '') + (error as Error).message,
+      const result = await mutate<Omit<SavedPurchase, 'name'>>(
+        '/admin/supplier-receipts',
+        {
+          ...(pdf?.hash ? { fileHash: pdf.hash } : {}),
+          name,
+          purchaseDate: headerDate,
+          recordOnly,
+          supplier: supplier.trim(),
+          invoiceReference: billNo.trim(),
+          ...(paidPaise !== null ? { paidPaise } : {}),
+          ...(paymentMode ? { paymentMode } : {}),
+          items: filled.map(itemFor),
+        },
+        csrfToken,
       );
+      clear();
+      onSaved([{ ...result, name }]);
+    } catch (error) {
+      setMessage((error as Error).message);
     } finally {
       setBusy('');
     }
-    if (!saved.length) return;
-    const left = rows.filter((row) => !savedRows.has(row.id) && !isBlank(row));
-    setRows(left.length ? [...left, newRow()] : blankRows());
-    if (!left.length) {
-      setPurchaseName('');
-      setInvoiceReference('');
-      setPdf(undefined);
-      setShowAll(false);
-      setTouched(new Set());
-    }
-    onSaved(saved);
-  }
-
-  function discard() {
-    setRows(blankRows());
-    setPurchaseName('');
-    setInvoiceReference('');
-    setPdf(undefined);
-    setShowAll(false);
-    setTouched(new Set());
-    setMessage('');
   }
 
   // ---- Rendering --------------------------------------------------------------------------
@@ -674,7 +651,7 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
     const problem = shown(row.id, key);
     const common = {
       'data-cell': `${rowIndex}:${col}`,
-      'aria-label': `${labelOf(key).replace(/ ₹$/, '')} row ${rowIndex + 1}`,
+      'aria-label': `${plainLabel(labelOf(key))} row ${rowIndex + 1}`,
       'aria-invalid': problem ? true : undefined,
       onKeyDown: (event: KeyboardEvent<HTMLElement>) => keyDown(event, rowIndex, col),
       onPaste: (event: ClipboardEvent<HTMLElement>) => paste(event, rowIndex, col),
@@ -694,20 +671,15 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
   );
   const dash = <span className="pg-muted">—</span>;
   const disabled = busy !== '';
-  const numeric_ = new Set(['quantity', 'cost', 'sticker', 'price', 'costTotal']);
-  const headClass = (key: string) =>
-    numeric_.has(key) || columnState.columns.find((c) => c.id === key)?.type === 'number'
-      ? 'pg-num'
-      : key === 'sku'
-        ? 'pg-sku-col'
-        : key === 'name'
-          ? 'pg-name-col'
-          : '';
+  const isNumber = (key: string) =>
+    ['quantity', 'cost', 'sticker', 'price', 'costTotal'].includes(key) ||
+    columnState.columns.find((c) => c.id === key)?.type === 'number';
+  const heading = (key: string) => labelOf(key).toUpperCase().replace('(RS.)', '(Rs.)');
 
   function renderCell(key: string, row: Row, index: number) {
     const kind = kindOf(row);
     const model = kind === 'existing' ? models[norm(row.sku)]! : null;
-    const text = (field: TextField, extra = '', numberLike = false, placeholder = '') =>
+    const text = (field: TextField, extra = '', numberLike = false) =>
       cell(
         row,
         index,
@@ -715,8 +687,8 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
         (common) => (
           <input
             {...common}
+            className={numberLike ? 'num' : undefined}
             value={row[field]}
-            placeholder={placeholder}
             inputMode={numberLike ? 'decimal' : undefined}
             onChange={(e) => update(row.id, { [field]: e.target.value })}
           />
@@ -724,12 +696,6 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
         extra,
       );
     switch (key) {
-      case 'date':
-        return text('date', 'pg-date-col', false, headerDate);
-      case 'supplier':
-        return text('supplier', 'pg-vendor-col', false, supplier);
-      case 'invoice':
-        return text('invoice', '', false, invoiceReference);
       case 'sku': {
         const options = suggest?.rowId === row.id && focusedSku === row.id ? suggest.items : [];
         return cell(
@@ -795,24 +761,24 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
       case 'series':
         return model ? readOnly('series', model.series || dash) : text('series');
       case 'quantity':
-        return text('quantity', 'pg-num pg-narrow', true);
+        return text('quantity', 'num pg-narrow', true);
       case 'cost':
-        return text('cost', 'pg-num pg-narrow', true);
+        return text('cost', 'num pg-narrow', true);
       case 'sticker':
         return model
-          ? readOnly('sticker', model.mrpPaise ? money(model.mrpPaise) : dash, 'pg-num')
-          : text('sticker', 'pg-num pg-narrow', true);
+          ? readOnly('sticker', model.mrpPaise ? money(model.mrpPaise) : dash, 'num')
+          : text('sticker', 'num pg-narrow', true);
       case 'price':
         return model
-          ? readOnly('price', model.pricePaise ? money(model.pricePaise) : dash, 'pg-num')
-          : text('price', 'pg-num pg-narrow', true);
+          ? readOnly('price', model.pricePaise ? money(model.pricePaise) : dash, 'num')
+          : text('price', 'num pg-narrow', true);
       case 'costTotal': {
         const qty = qtyOf(row);
         const cost = costOf(row);
-        return readOnly(
-          'costTotal',
-          qty && cost !== null ? money(qty * cost) : dash,
-          'pg-num pg-calc',
+        return (
+          <td key={key} className="num inv-net">
+            {qty && cost !== null ? money(qty * cost) : ''}
+          </td>
         );
       }
       case 'stockType':
@@ -852,6 +818,7 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
               {...common}
               type={column.type === 'date' ? 'date' : 'text'}
               inputMode={column.type === 'number' ? 'decimal' : undefined}
+              className={column.type === 'number' ? 'num' : undefined}
               maxLength={500}
               value={row.custom[column.id] ?? ''}
               onChange={(e) =>
@@ -859,118 +826,36 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
               }
             />
           ),
-          column.type === 'number' ? 'pg-num' : '',
+          column.type === 'number' ? 'num' : '',
         );
       }
     }
   }
 
-  const unsaved = filled.length;
   return (
-    <section className="panel table-panel psheet pg-sheet" aria-label="New purchase sheet">
-      <div className="psheet-bar">
-        <p>
-          <b>New purchase.</b> Type or paste from Excel. Only an SKU or product name is needed (plus
-          Qty to receive stock).
-        </p>
-        <div className="psheet-actions">
-          <button
-            type="button"
-            className="btn btn-small"
-            aria-expanded={configure}
-            onClick={() => setConfigure(!configure)}
-          >
-            <Columns3 size={15} /> Columns
-          </button>
+    <section className="inv-sheet pg-sheet" aria-label="New purchase sheet">
+      <fieldset className="inv-page pg-entry" disabled={busy === 'saving'}>
+        <div className="pg-tools">
           <div className="pg-mode" role="radiogroup" aria-label="When saved">
-            <div>
-              <label>
-                <input
-                  type="radio"
-                  name={modeName}
-                  checked={!recordOnly}
-                  onChange={() => edit(() => setRecordOnly(false))}
-                />
-                Receive stock
-              </label>
-              <label>
-                <input
-                  type="radio"
-                  name={modeName}
-                  checked={recordOnly}
-                  onChange={() => edit(() => setRecordOnly(true))}
-                />
-                Record only
-              </label>
-            </div>
+            <label>
+              <input
+                type="radio"
+                name={modeName}
+                checked={!recordOnly}
+                onChange={() => edit(() => setRecordOnly(false))}
+              />
+              Receive stock
+            </label>
+            <label>
+              <input
+                type="radio"
+                name={modeName}
+                checked={recordOnly}
+                onChange={() => edit(() => setRecordOnly(true))}
+              />
+              Record only
+            </label>
           </div>
-          {unsaved > 0 && (
-            <span className="psheet-count" role="status">
-              {unsaved} unsaved
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn btn-small"
-            disabled={!dirty || disabled}
-            onClick={discard}
-          >
-            Discard
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-small"
-            disabled={!unsaved || disabled}
-            onClick={() => void save()}
-          >
-            {busy === 'saving' ? 'Saving…' : `Save ${unsaved} ${unsaved === 1 ? 'line' : 'lines'}`}
-          </button>
-        </div>
-      </div>
-      {configure && (
-        <ColumnsPanel
-          columns={columnState.columns}
-          save={columnState.save}
-          onClose={() => setConfigure(false)}
-        />
-      )}
-      <fieldset className="pg-entry" disabled={busy === 'saving'}>
-        <div className="pg-head">
-          <label className="pg-grow">
-            Purchase name
-            <input
-              value={purchaseName}
-              maxLength={160}
-              placeholder={placeholderName}
-              onChange={(e) => edit(() => setPurchaseName(e.target.value))}
-            />
-          </label>
-          <label>
-            Purchase date
-            <input
-              type="date"
-              value={purchaseDate}
-              onChange={(e) => edit(() => setPurchaseDate(e.target.value))}
-            />
-          </label>
-          <label className="pg-grow-sm">
-            Supplier
-            <input
-              value={supplier}
-              maxLength={160}
-              placeholder="Optional"
-              onChange={(e) => edit(() => setSupplier(e.target.value))}
-            />
-          </label>
-          <label>
-            Invoice no.
-            <input
-              value={invoiceReference}
-              maxLength={120}
-              placeholder="Optional"
-              onChange={(e) => edit(() => setInvoiceReference(e.target.value))}
-            />
-          </label>
           <label className="btn btn-small pg-upload">
             {busy === 'reading' ? 'Reading PDF…' : pdf ? 'Replace PDF' : 'Import supplier PDF'}
             <input
@@ -985,50 +870,105 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
               }}
             />
           </label>
+          {pdf && pdf.rows.length > 0 && (
+            <details className="pg-pdfnote">
+              <summary>{pdf.name}</summary>
+              <pre className="supplier-pdf-text">{pdf.rows.join('\n')}</pre>
+            </details>
+          )}
+          <button
+            type="button"
+            className="btn btn-small"
+            aria-expanded={configure}
+            onClick={() => setConfigure(!configure)}
+          >
+            <Columns3 size={15} /> Columns
+          </button>
         </div>
-        {pdf && (
-          <div className="pg-pdfnote">
-            Lines pre-filled from <b>{pdf.name}</b>.{' '}
-            {pdf.rows.length ? (
-              <details>
-                <summary>Show the PDF text</summary>
-                <pre className="supplier-pdf-text">{pdf.rows.join('\n')}</pre>
-              </details>
-            ) : (
-              'No selectable text was found — enter the lines below.'
-            )}
+        {configure && (
+          <ColumnsPanel
+            columns={columnState.columns}
+            save={columnState.save}
+            onClose={() => setConfigure(false)}
+          />
+        )}
+
+        <label className="inv-box inv-wide">
+          <span>SUPPLIER :</span>
+          <input
+            aria-label="Supplier"
+            value={supplier}
+            maxLength={160}
+            onChange={(e) => edit(() => setSupplier(e.target.value))}
+          />
+        </label>
+        <div className="inv-row2">
+          <label className="inv-box">
+            <span>BILL NO :</span>
+            <input
+              aria-label="Bill number"
+              value={billNo}
+              maxLength={120}
+              onChange={(e) => edit(() => setBillNo(e.target.value))}
+            />
+          </label>
+          <label className="inv-box">
+            <span>DATE :</span>
+            <input
+              aria-label="Purchase date"
+              type="date"
+              value={purchaseDate}
+              onChange={(e) => edit(() => setPurchaseDate(e.target.value))}
+            />
+          </label>
+        </div>
+        <details className="inv-more">
+          <summary>More details</summary>
+          <div className="inv-more-grid">
+            <label className="inv-more-wide">
+              Purchase name
+              <input
+                value={purchaseName}
+                maxLength={160}
+                placeholder={placeholderName}
+                onChange={(e) => edit(() => setPurchaseName(e.target.value))}
+              />
+            </label>
           </div>
-        )}
-        {(message || columnState.error) && (
-          <p className="form-error pg-message" role="alert">
-            {message || columnState.error}
-          </p>
-        )}
-        <div className="pg-scroll pg-entry-scroll">
-          <table className="pg-table pg-entry-table" ref={grid}>
+        </details>
+
+        <div className="inv-table-wrap">
+          <table className="inv-table pg-entry-table" ref={grid}>
             <thead>
               <tr>
-                <th className="pg-rownum">#</th>
+                <th className="inv-sl">SL NO</th>
                 {keys.map((key) => (
-                  <th key={key} className={headClass(key)}>
-                    {labelOf(key)}
+                  <th
+                    key={key}
+                    className={`${isNumber(key) ? 'num' : ''} ${key === 'costTotal' ? 'inv-net' : ''}`}
+                  >
+                    {heading(key)}
                   </th>
                 ))}
-                <th aria-label="Delete row" />
+                <th className="inv-rowact">
+                  <span className="inv-sr">Row actions</span>
+                </th>
               </tr>
             </thead>
             <tbody>
               {rows.map((row, index) => (
                 <tr
                   key={row.id}
-                  className={kindOf(row) === 'new' && row.name.trim() ? 'pg-newrow' : ''}
+                  className={`inv-line${isBlank(row) ? ' is-blank' : ''}${
+                    kindOf(row) === 'new' && row.name.trim() ? ' pg-newrow' : ''
+                  }`}
                 >
-                  <td className="pg-rownum">{index + 1}</td>
+                  <td className="inv-sl">{index + 1}</td>
                   {keys.map((key) => renderCell(key, row, index))}
-                  <td className="pg-remove">
+                  <td className="inv-rowact">
                     <button
                       type="button"
-                      className="pg-iconbtn"
+                      className="icon-btn"
                       aria-label={`Delete row ${index + 1}`}
                       title="Delete row"
                       onClick={() =>
@@ -1039,32 +979,26 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
                         )
                       }
                     >
-                      ×
+                      <X size={15} />
                     </button>
                   </td>
                 </tr>
               ))}
             </tbody>
             <tfoot>
-              <tr>
-                <td className="pg-rownum" />
-                {keys.map((key, i) => (
-                  <td key={key} className={numeric_.has(key) ? 'pg-num pg-total' : ''}>
-                    {key === 'quantity'
-                      ? totalQty
-                      : key === 'costTotal'
-                        ? money(totalCost)
-                        : i === 0
-                          ? `${unsaved} ${unsaved === 1 ? 'line' : 'lines'}`
-                          : ''}
-                  </td>
-                ))}
+              <tr className="inv-sum inv-grand">
+                <td colSpan={keys.length - 2} className="inv-sum-gap" />
+                <td className="num pg-totalqty">{totalQty || ''}</td>
+                <th scope="row">TOTAL</th>
+                <td className="num" data-testid="pg-total">
+                  {money(totalCost)}
+                </td>
                 <td />
               </tr>
             </tfoot>
           </table>
         </div>
-        <div className="pg-sheetfoot">
+        <div className="inv-grid-foot">
           <button
             type="button"
             className="btn btn-small"
@@ -1076,14 +1010,63 @@ export function PurchaseSheet({ onSaved }: { onSaved: (saved: SavedPurchase[]) =
           >
             <Plus size={15} /> Add row
           </button>
-          <span className="pg-muted">
-            {unsaved} {unsaved === 1 ? 'line' : 'lines'} · {totalQty}{' '}
-            {totalQty === 1 ? 'car' : 'cars'} · {money(totalCost)}
-            {groupCount > 1 && ` · ${groupCount} purchases`} ·{' '}
-            {recordOnly ? 'record only, stock unchanged' : 'receives stock and creates barcodes'}.
-            Blank date, vendor or invoice cells use the values above. Tab moves right · Enter moves
-            down.
-          </span>
+        </div>
+
+        <div className="pg-pay">
+          <div className="pg-paymodes" role="group" aria-label="Payment type">
+            {paymentModes.map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className="inv-box pg-paymode"
+                aria-pressed={paymentMode === mode}
+                onClick={() => edit(() => setPaymentMode(paymentMode === mode ? undefined : mode))}
+              >
+                {mode.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <div className="inv-box pg-balance pg-phone-total" aria-hidden="true">
+            <span>TOTAL :</span>
+            <b>{money(totalCost)}</b>
+          </div>
+          <label className="inv-box pg-paid">
+            <span>PAID :</span>
+            <input
+              aria-label="Paid amount"
+              inputMode="decimal"
+              className={paidOk ? '' : 'is-bad'}
+              value={paid}
+              placeholder="0"
+              onChange={(e) => edit(() => setPaid(e.target.value))}
+            />
+          </label>
+          <div className="inv-box pg-balance" role="status" aria-label="Balance">
+            <span>BALANCE :</span>
+            <b data-testid="pg-balance">{money(balance)}</b>
+          </div>
+        </div>
+
+        {(message || columnState.error) && (
+          <p className="inv-problems pg-message" role="alert">
+            {message || columnState.error}
+          </p>
+        )}
+        <div className="inv-actions">
+          <button type="button" className="btn inv-clear" disabled={disabled} onClick={clear}>
+            Clear
+          </button>
+          <button type="button" className="btn inv-big" onClick={() => window.print()}>
+            <Printer size={18} /> PRINT
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary inv-big"
+            disabled={!filled.length || disabled}
+            onClick={() => void save()}
+          >
+            {busy === 'saving' ? 'SAVING…' : 'SAVE'}
+          </button>
         </div>
       </fieldset>
     </section>

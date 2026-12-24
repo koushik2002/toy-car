@@ -1024,7 +1024,8 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     expect(sellerInvoices.json().items.map((invoice: { id: string }) => invoice.id)).toContain(
       sellerBill.json().invoice.id,
     );
-    expect(sellerInvoices.json().items.map((invoice: { id: string }) => invoice.id)).not.toContain(
+    // Today's counter bills are open to every seller, whoever made them (owner's rule).
+    expect(sellerInvoices.json().items.map((invoice: { id: string }) => invoice.id)).toContain(
       adminBill.json().invoice.id,
     );
     expect(
@@ -1035,7 +1036,7 @@ suite('storefront, account and operations features against PostgreSQL', () => {
           headers: seller.headers,
         })
       ).statusCode,
-    ).toBe(404);
+    ).toBe(200);
     expect(
       (
         await app.inject({
@@ -1044,7 +1045,7 @@ suite('storefront, account and operations features against PostgreSQL', () => {
           headers: seller.headers,
         })
       ).statusCode,
-    ).toBe(404);
+    ).toBe(200);
     expect(
       (
         await app.inject({
@@ -2052,6 +2053,34 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     expect(
       (await call('PATCH', `/api/admin/customers/${seller.id}`, { name: 'x' })).statusCode,
     ).toBe(404);
+  });
+
+  it('finds a product by any one of its barcodes', async () => {
+    const owner = await account('super_admin');
+    const productId = await publishedProduct({ available: 2 });
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    const [first, second] = [
+      `FIND-${randomUUID().slice(0, 10)}`,
+      `FIND-${randomUUID().slice(0, 10)}`,
+    ];
+    await pool.query(
+      'INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3),($4,$2,$5)',
+      [randomUUID(), productId, first, randomUUID(), second],
+    );
+    const search = async (q: string) =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/admin/products?q=${encodeURIComponent(q)}`,
+          headers: owner.headers,
+        })
+      ).json().items as { id: string; barcodes: string[] }[];
+    for (const code of [first, second]) {
+      const found = await search(code);
+      expect(found.map((item) => item.id)).toEqual([productId]);
+      expect(found[0].barcodes).toEqual(expect.arrayContaining([first, second]));
+    }
+    expect(await search(`${first}-nope`)).toEqual([]);
   });
 
   it('edits only the fields sent for one piece, including an unknown cost, and protects sold pieces', async () => {
@@ -3081,5 +3110,162 @@ suite('storefront, account and operations features against PostgreSQL', () => {
       'loyalty_policy.activated',
     ]);
     await pool.query('UPDATE commerce_loyalty_policies SET active=false WHERE active');
+  });
+
+  it('serves Code 128 barcode pictures and lists label pieces oldest first with prices', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const staff = await account('staff');
+    const barcode = (who: typeof owner, text: string) =>
+      app.inject({
+        method: 'GET',
+        url: `/api/admin/barcode.svg?text=${encodeURIComponent(text)}`,
+        headers: who.headers,
+      });
+    expect((await barcode(staff, 'ABC-123')).statusCode).toBe(403);
+    expect((await barcode(manager, 'bad code!')).statusCode).toBe(400);
+    expect((await barcode(manager, 'x'.repeat(81))).statusCode).toBe(400);
+    const svg = await barcode(owner, 'ABC-123');
+    expect(svg.statusCode).toBe(200);
+    expect(svg.headers['content-type']).toContain('image/svg+xml');
+    expect(svg.headers['cache-control']).toContain('max-age');
+    expect(svg.body).toContain('<svg');
+    const productId = await publishedProduct({ available: 2 });
+    const prefix = `LBLO-${randomUUID().slice(0, 6)}`.toUpperCase();
+    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    for (const [index, age] of ['2 days', '1 day'].entries())
+      await pool.query(
+        `INSERT INTO inventory_units(id,product_id,serial_code,created_at) VALUES($1,$2,$3,now()-$4::interval)`,
+        [randomUUID(), productId, `${prefix}-${index}`, age],
+      );
+    const list = async (sort: string) =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/admin/label-pieces?productId=${productId}&q=${prefix}&sort=${sort}`,
+          headers: manager.headers,
+        })
+      ).json().items as { serialCode: string; pricePaise: number; mrpPaise: number }[];
+    const oldest = await list('oldest');
+    expect(oldest.map((p) => p.serialCode)).toEqual([`${prefix}-0`, `${prefix}-1`]);
+    expect(typeof oldest[0].pricePaise).toBe('number');
+    expect(oldest[0].mrpPaise).toBeGreaterThanOrEqual(oldest[0].pricePaise);
+    expect((await list('newest')).map((p) => p.serialCode)).toEqual([`${prefix}-1`, `${prefix}-0`]);
+  });
+
+  it('records what was paid on a purchase and lets a super admin correct it', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const productId = await publishedProduct({ available: 0 });
+    const { sku } = (
+      await pool.query('SELECT sku FROM catalogue_products WHERE id=$1', [productId])
+    ).rows[0];
+    const post = (payload: object) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/admin/supplier-receipts',
+        headers: manager.headers,
+        payload: { recordOnly: true, items: [{ sku: sku.toUpperCase(), quantity: 2 }], ...payload },
+      });
+    expect((await post({ paymentMode: 'cheque' })).statusCode).toBe(400);
+    expect((await post({ paidPaise: -1 })).statusCode).toBe(400);
+    expect((await post({ paidPaise: 1.5 })).statusCode).toBe(400);
+    // Both are optional; null stays null rather than becoming 0.
+    const blank = await post({ paidPaise: null, paymentMode: null });
+    expect(blank.statusCode).toBe(201);
+    const paid = await post({ paidPaise: 15000, paymentMode: 'upi' });
+    expect(paid.statusCode).toBe(201);
+    const listed = (
+      await app.inject({
+        method: 'GET',
+        url: '/api/admin/supplier-receipts',
+        headers: manager.headers,
+      })
+    ).json().items as { id: string; paid_paise: number | null; payment_mode: string | null }[];
+    expect(listed.find((p) => p.id === blank.json().receiptId)).toMatchObject({
+      paid_paise: null,
+      payment_mode: null,
+    });
+    expect(listed.find((p) => p.id === paid.json().receiptId)).toMatchObject({
+      paid_paise: 15000,
+      payment_mode: 'upi',
+    });
+    const receiptId = paid.json().receiptId;
+    const bulk = (purchase: object) =>
+      app.inject({
+        method: 'PATCH',
+        url: '/api/admin/supplier-receipts',
+        headers: owner.headers,
+        payload: { purchases: [{ id: receiptId, ...purchase }] },
+      });
+    // A stale previous value is refused; a fresh one may clear the amount and switch to credit.
+    expect((await bulk({ paidPaise: 0, previous: { paidPaise: 99 } })).statusCode).toBe(409);
+    const corrected = await bulk({
+      paidPaise: null,
+      paymentMode: 'credit',
+      previous: { paidPaise: 15000, paymentMode: 'upi' },
+    });
+    expect(corrected.statusCode).toBe(200);
+    expect(corrected.json().purchases[0]).toMatchObject({
+      paid_paise: null,
+      payment_mode: 'credit',
+    });
+    expect((await bulk({ paymentMode: 'barter' })).statusCode).toBe(400);
+  });
+
+  it('saves one barcode label design per printer size for super admins, validated and audited', async () => {
+    const owner = await account('super_admin');
+    const manager = await account('admin');
+    const staff = await account('staff');
+    const put = (who: typeof owner, size: string, payload: object) =>
+      app.inject({
+        method: 'PUT',
+        url: `/api/admin/barcode-designs/${size}`,
+        headers: who.headers,
+        payload,
+      });
+    const get = (who: typeof owner) =>
+      app.inject({ method: 'GET', url: '/api/admin/barcode-designs', headers: who.headers });
+    const base = { size: 8, bold: false, align: 'center', rotate: 0 };
+    const barcode = { id: 'bc', type: 'barcode', x: 2, y: 4, w: 46, h: 12, ...base };
+    const logo = `data:image/png;base64,${Buffer.from('logo').toString('base64')}`;
+    const elements = [
+      barcode,
+      { id: 't1', type: 'text', x: 0, y: 0, w: 4, h: 20, ...base, rotate: 90, text: 'Side' },
+      { id: 'l1', type: 'logo', x: 40, y: 17, w: 8, h: 8, ...base, src: logo },
+      { id: 'r1', type: 'line', x: 5, y: 17, w: 30, h: 1, ...base, stroke: 0.4 },
+      { id: 'b1', type: 'box', x: 0, y: 0, w: 50, h: 25, ...base, stroke: 0.3 },
+      { id: 'i1', type: 'price', x: 5, y: 19, w: 30, h: 5, ...base, italic: true },
+    ];
+    expect((await get(staff)).statusCode).toBe(403);
+    expect((await put(manager, 't50x25', { elements })).statusCode).toBe(403);
+    expect((await put(owner, 'a5', { elements })).statusCode).toBe(400);
+    expect((await put(owner, 't50x25', { elements: elements.slice(1) })).statusCode).toBe(400);
+    expect((await put(owner, 't50x25', { elements: [...elements, barcode] })).statusCode).toBe(400);
+    expect(
+      (await put(owner, 't50x25', { elements: [{ ...barcode, x: 10, w: 45 }] })).statusCode,
+    ).toBe(400);
+    expect(
+      (await put(owner, 't50x25', { elements: [{ ...barcode, type: 'video' }] })).statusCode,
+    ).toBe(400);
+    expect(
+      (await put(owner, 't50x25', { elements: [{ ...barcode, rotate: 45 }] })).statusCode,
+    ).toBe(400);
+    const thick = { ...elements[3], stroke: 4 };
+    expect((await put(owner, 't50x25', { elements: [barcode, thick] })).statusCode).toBe(400);
+    const script = { ...elements[2], src: 'data:text/html;base64,PHNjcmlwdD4=' };
+    expect((await put(owner, 't50x25', { elements: [barcode, script] })).statusCode).toBe(400);
+    const big = { ...elements[2], src: `data:image/png;base64,${'A'.repeat(420000)}` };
+    expect((await put(owner, 't50x25', { elements: [barcode, big] })).statusCode).toBe(400);
+    const saved = await put(owner, 't50x25', { elements });
+    expect(saved.statusCode).toBe(200);
+    const designs = (await get(manager)).json().designs;
+    expect(designs.t50x25.elements).toEqual(elements);
+    expect(designs['a4-65']).toBeUndefined();
+    const audited = await pool.query(
+      `SELECT metadata FROM identity_audit_log WHERE action='label.design_saved' AND actor_id=$1`,
+      [owner.id],
+    );
+    expect(audited.rows[0].metadata).toMatchObject({ size: 't50x25', elements: 6 });
   });
 });

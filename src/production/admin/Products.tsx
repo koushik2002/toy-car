@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -19,6 +19,9 @@ import { Badge, Empty, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
 import { ProductSheet } from './ProductSheet';
+import { SHOW_STOCK } from './productFlags';
+import { BarcodeGrid } from './BarcodeGrid';
+import { EditableBarcode } from './EditableBarcode';
 import './products.css';
 import { SupplierReceipt } from './SupplierReceipt';
 
@@ -39,6 +42,7 @@ type ImportPreview = {
     action: 'create' | 'update' | 'invalid';
     name: string;
     sku: string;
+    barcodes?: string[];
     brand: string;
     series: string;
     pricePaise: number;
@@ -125,6 +129,8 @@ export function ProductsPage() {
   const [lowStock, setLowStock] = useState(false);
   const [offset, setOffset] = useState(0);
   const [editing, setEditing] = useState<AdminProduct | 'new' | null>(null);
+  // Models whose barcode panel is open; a barcode search opens the matching ones by itself.
+  const [open, setOpen] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
   const [receiving, setReceiving] = useState(false);
   useEffect(() => {
@@ -169,7 +175,7 @@ export function ProductsPage() {
             <Search size={17} />
             <input
               aria-label="Search products"
-              placeholder="Search name, code or brand"
+              placeholder="Search name, brand or barcode"
               value={q}
               onChange={(event) => setQ(event.target.value)}
             />
@@ -199,17 +205,19 @@ export function ProductsPage() {
             <option value="live">Live only</option>
             <option value="draft">Drafts only</option>
           </select>
-          <label className="ptools-check">
-            <input
-              type="checkbox"
-              checked={lowStock}
-              onChange={(event) => {
-                setLowStock(event.target.checked);
-                setOffset(0);
-              }}
-            />
-            Low stock only
-          </label>
+          {SHOW_STOCK && (
+            <label className="ptools-check">
+              <input
+                type="checkbox"
+                checked={lowStock}
+                onChange={(event) => {
+                  setLowStock(event.target.checked);
+                  setOffset(0);
+                }}
+              />
+              Low stock only
+            </label>
+          )}
         </div>
         <div className="ptools-main">
           {manager && (
@@ -252,9 +260,7 @@ export function ProductsPage() {
           </Link>
         </div>
         <p className="muted ptools-status" role="status">
-          {list.loading
-            ? 'Loading models…'
-            : `${total} ${total === 1 ? 'model' : 'models'} · A model goes live once all five photos are added and it is published.`}
+          {list.loading ? 'Loading models…' : `${total} ${total === 1 ? 'model' : 'models'}`}
         </p>
       </div>
       {sheet && <ProductSheet items={items} onSaved={list.reload} />}
@@ -268,17 +274,17 @@ export function ProductsPage() {
             </Empty>
           ) : (
             <div className="table-wrap">
-              <table>
+              <table className="products-table">
                 <thead>
                   <tr>
                     <th>Collectible</th>
-                    <th>Code</th>
+                    <th>Barcodes</th>
                     <th>Brand / series</th>
                     <th>Scale</th>
                     <th>Purchase</th>
                     <th>Sticker</th>
                     <th>Selling</th>
-                    <th>Stock</th>
+                    {SHOW_STOCK && <th>Stock</th>}
                     <th>Status</th>
                     <th>Actions</th>
                   </tr>
@@ -286,87 +292,138 @@ export function ProductsPage() {
                 <tbody>
                   {items.map((product) => {
                     const low = product.available <= product.lowStockThreshold;
+                    const codes = product.barcodes ?? [];
+                    const needle = search.toLowerCase();
+                    const matched = !!needle && codes.some((c) => c.toLowerCase().includes(needle));
+                    const expanded = open.has(product.id) || matched;
                     return (
-                      <tr key={product.id}>
-                        <td>
-                          <div className="table-product">
-                            <Photo url={product.images[0]?.url} alt="" />
-                            <span>
-                              <b>{product.name}</b>
-                              <small>
-                                {product.condition}
-                                {product.rare ? ' · ✦ Rare' : ''} · {product.images.length}/5 photos
-                              </small>
-                            </span>
-                          </div>
-                        </td>
-                        <td className="nowrap">{product.sku}</td>
-                        <td>
-                          {product.brand}
-                          <small>{product.series}</small>
-                        </td>
-                        <td>{product.scale || '—'}</td>
-                        <td>
-                          {product.purchasePricePaise == null
-                            ? '—'
-                            : money(product.purchasePricePaise)}
-                        </td>
-                        <td>{product.mrpPaise > 0 ? money(product.mrpPaise) : '—'}</td>
-                        <td>{product.pricePaise > 0 ? money(product.pricePaise) : '—'}</td>
-                        <td>
-                          <span className={low ? 'low' : ''}>
-                            {product.available}
-                            {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
-                          </span>
-                        </td>
-                        <td>
-                          <Badge
-                            status={product.published ? 'live' : 'draft'}
-                            label={
-                              product.requiresReview
-                                ? 'Needs name review'
-                                : product.published
-                                  ? 'Live'
-                                  : 'Draft'
-                            }
-                          />
-                        </td>
-                        <td>
-                          <div className="table-actions">
-                            <button
-                              className="icon-btn"
-                              aria-label={`Edit ${product.name}`}
-                              onClick={() => setEditing(product)}
-                            >
-                              <Pencil size={16} />
-                            </button>
-                            <Link
-                              className="icon-btn"
-                              aria-label={`Open unique serial labels for ${product.name}`}
-                              to="/admin/labels"
-                            >
-                              <Barcode size={16} />
-                            </Link>
-                            <button
-                              className="btn btn-small"
-                              disabled={
-                                !product.published &&
-                                (product.images.length < 5 || product.requiresReview)
+                      <Fragment key={product.id}>
+                        <tr>
+                          <td>
+                            <div className="table-product">
+                              <Photo url={product.images[0]?.url} alt="" />
+                              <span>
+                                <b>{product.name}</b>
+                                <small>
+                                  {product.condition}
+                                  {product.rare ? ' · ✦ Rare' : ''} · {product.images.length}/5
+                                  photos
+                                </small>
+                              </span>
+                            </div>
+                          </td>
+                          <td className="barcode-list">
+                            {codes.length ? (
+                              <>
+                                <span className="barcode-chips">
+                                  {codes.slice(0, 3).map((code) => (
+                                    <EditableBarcode
+                                      key={code}
+                                      serialCode={code}
+                                      onSaved={list.reload}
+                                    />
+                                  ))}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="barcode-toggle"
+                                  aria-expanded={expanded}
+                                  aria-label={`${expanded ? 'Hide' : 'Show'} all barcodes of ${product.name}`}
+                                  onClick={() =>
+                                    setOpen((old) => {
+                                      const next = new Set(old);
+                                      if (next.has(product.id)) next.delete(product.id);
+                                      else next.add(product.id);
+                                      return next;
+                                    })
+                                  }
+                                >
+                                  {expanded
+                                    ? 'Hide barcodes'
+                                    : codes.length > 3
+                                      ? `+${codes.length - 3} more`
+                                      : 'Details'}
+                                </button>
+                              </>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                          <td>
+                            {product.brand}
+                            <small>{product.series}</small>
+                          </td>
+                          <td>{product.scale || '—'}</td>
+                          <td>
+                            {product.purchasePricePaise == null
+                              ? '—'
+                              : money(product.purchasePricePaise)}
+                          </td>
+                          <td>{product.mrpPaise > 0 ? money(product.mrpPaise) : '—'}</td>
+                          <td>{product.pricePaise > 0 ? money(product.pricePaise) : '—'}</td>
+                          {SHOW_STOCK && (
+                            <td>
+                              <span className={low ? 'low' : ''}>
+                                {product.available}
+                                {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
+                              </span>
+                            </td>
+                          )}
+                          <td>
+                            <Badge
+                              status={product.published ? 'live' : 'draft'}
+                              label={
+                                product.requiresReview
+                                  ? 'Needs name review'
+                                  : product.published
+                                    ? 'Live'
+                                    : 'Draft'
                               }
-                              title={
-                                !product.published && product.requiresReview
-                                  ? 'Replace the temporary import identifier first'
-                                  : !product.published && product.images.length < 5
-                                    ? 'Add all five photos first'
-                                    : undefined
-                              }
-                              onClick={() => void quickToggle(product)}
-                            >
-                              {product.published ? 'Archive' : 'Publish'}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
+                            />
+                          </td>
+                          <td>
+                            <div className="table-actions">
+                              <button
+                                className="icon-btn"
+                                aria-label={`Edit ${product.name}`}
+                                onClick={() => setEditing(product)}
+                              >
+                                <Pencil size={16} />
+                              </button>
+                              <button
+                                className="btn btn-small"
+                                disabled={
+                                  !product.published &&
+                                  (product.images.length < 5 || product.requiresReview)
+                                }
+                                title={
+                                  !product.published && product.requiresReview
+                                    ? 'Replace the temporary import identifier first'
+                                    : !product.published && product.images.length < 5
+                                      ? 'Add all five photos first'
+                                      : product.published
+                                        ? 'Hides this model, with all its barcodes, from the shop'
+                                        : undefined
+                                }
+                                onClick={() => void quickToggle(product)}
+                              >
+                                {product.published ? 'Archive' : 'Publish'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {expanded && (
+                          <tr className="barcode-expand">
+                            <td colSpan={SHOW_STOCK ? 10 : 9}>
+                              <BarcodeGrid
+                                productId={product.id}
+                                highlight={search}
+                                onChanged={list.reload}
+                              />
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
                     );
                   })}
                 </tbody>
@@ -629,9 +686,7 @@ function ProductEditor({
               status={product.published ? 'live' : 'draft'}
               label={product.published ? 'Live' : 'Draft'}
             />
-            <span>
-              {product.sku} · {product.available} in stock
-            </span>
+            {SHOW_STOCK && <span>{product.available} in stock</span>}
             <Link className="text-link" to="/admin/labels">
               <Barcode size={15} /> Print unique serial labels
             </Link>
@@ -851,10 +906,7 @@ function ProductEditor({
       {product ? (
         <section className="cr-photos">
           <h3>FIVE PRODUCT VIEWS · {product.images.length}/5</h3>
-          <p className="muted">
-            JPEG, PNG, WebP, AVIF or HEIF. Photos are converted and optimised on upload. View names
-            are pending the client’s confirmation.
-          </p>
+          <p className="muted">JPEG, PNG, WebP, AVIF or HEIF.</p>
           <div className="cr-photo-grid">
             {viewNames.map((name, index) => {
               const slot = index + 1;

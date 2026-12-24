@@ -70,10 +70,6 @@ export function CodesSheet() {
       <h2 className="team-title">
         <ShieldCheck size={18} /> SERIES CODE PREFIXES
       </h2>
-      <p className="muted team-lede">
-        Every brand and series gets one permanent six-digit number. Product codes (…-P) and
-        numbered-car serials (…-U) start with it, so a prefix can never be edited or deleted.
-      </p>
       <div className="kit-bar">
         <div className="kit-filters">
           <div className="search-input">

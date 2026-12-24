@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearchParams, useParams } from 'react-router-dom';
 import { ArrowDownToLine, Barcode, PackageCheck, ShoppingBasket } from 'lucide-react';
 import { apiBase, money, mutate, request, send } from '../api';
@@ -256,23 +256,94 @@ function EventScanInput({
 }
 
 type ScannedUnit = Awaited<ReturnType<typeof findUnit>>;
-type StockMeta = { productId: string; serials: string[]; serialTracking: boolean };
-const stockMeta = (row: GridRow) => row.meta as StockMeta | undefined;
+type Car = {
+  key: string;
+  productId: string;
+  unitId: string | null;
+  barcode: string;
+  sku: string;
+  name: string;
+  brand: string;
+  scale: string;
+  pricePaise: number;
+  quantity: number;
+  sold: number;
+  status: 'at_event' | 'sold' | 'returned' | 'missing';
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  customFields: CustomFields;
+};
+type Found = {
+  productId: string;
+  sku: string;
+  name: string;
+  brand: string;
+  scale: string;
+  pricePaise: number;
+  serialTracking: boolean;
+  unitId?: string;
+  barcode?: string;
+  state?: string;
+  saleReference?: string | null;
+};
+type DraftMeta = { productId: string; serial?: string };
+const draftMeta = (row: GridRow) => row.meta as DraftMeta | undefined;
+const statusLabel: Record<Car['status'], [string, string]> = {
+  at_event: ['At event', 'is-open'],
+  sold: ['Sold', 'is-closed'],
+  returned: ['Returned', 'is-closed'],
+  missing: ['Missing', 'is-bad'],
+};
 
-/** The event's stock list: saved lines plus unsaved rows being packed, in one spreadsheet. */
+/** The event's cars from the server, refreshed every 15 s and on focus while `live`. */
+function useEventCars(eventId: string | undefined, live: boolean) {
+  const [cars, setCars] = useState<Car[] | null>(null);
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    if (!eventId) return;
+    try {
+      setCars((await request<{ items: Car[] }>(`/admin/events/${eventId}/units`)).items);
+      setError('');
+    } catch (reason) {
+      setError((reason as Error).message);
+    }
+  }, [eventId]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => {
+    if (!live) return;
+    const tick = () => {
+      if (document.visibilityState === 'visible') void load();
+    };
+    const timer = window.setInterval(tick, 15000);
+    window.addEventListener('focus', tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', tick);
+    };
+  }, [live, load]);
+  return { cars, error, load };
+}
+
+/** The event's cars, one row each: saved cars from the server plus unsaved rows being packed. */
 function EventStockSheet({
   eventId,
-  event,
-  stock,
+  open,
   taking,
   superAdmin,
+  cars,
+  loadError,
+  load,
   reload,
 }: {
   eventId: string;
-  event: EventRecord;
-  stock: StockLine[];
+  open: boolean;
   taking: boolean;
   superAdmin: boolean;
+  cars: Car[] | null;
+  loadError: string;
+  load: () => Promise<void>;
   reload: () => void;
 }) {
   const { csrfToken } = useRole();
@@ -281,58 +352,82 @@ function EventStockSheet({
   draftsRef.current = grid.drafts;
   const queue = useRef(Promise.resolve());
   const [message, setMessage] = useState('');
-  const open = !event.closed_at;
+  const carsRef = useRef<Car[]>([]);
+  carsRef.current = cars ?? [];
+
+  const detailValues = (found: Found) => ({
+    brand: found.brand,
+    scale: found.scale,
+    price: money(found.pricePaise),
+  });
 
   async function addByLookup(text: string, quantity?: number, fromKey?: string) {
     const code = text.trim();
     if (!code) return;
     const upper = code.toUpperCase();
-    const duplicate = draftsRef.current.some((row) => stockMeta(row)?.serials.includes(upper));
-    if (duplicate) throw new Error(`${upper} is already on this packing list.`);
-    const items = await findProducts(code);
-    const unit = items.find((item) => item.scannedSerialCode?.toUpperCase() === upper);
-    let product: Product | undefined;
-    let serial: string | undefined;
-    if (unit) {
-      if (unit.scannedUnitState !== 'available')
-        throw new Error(
-          `${unit.name} (${upper}) is ${unit.scannedUnitState || 'unavailable'} and cannot be taken.`,
-        );
-      product = unit;
-      serial = unit.scannedSerialCode;
-    } else {
-      product =
-        items.find((item) => item.sku.toUpperCase() === upper) ??
-        (items.length === 1 ? items[0] : undefined);
-      if (!product)
-        throw new Error(
-          items.length
-            ? `Several products match “${code}”. Type the full SKU.`
-            : `No product matches “${code}”.`,
-        );
-    }
-    const others = draftsRef.current.filter((row) => row.key !== fromKey);
-    const existing = others.find((row) => stockMeta(row)?.productId === product.id);
-    const target = existing ?? draftsRef.current.find((row) => row.key === fromKey);
-    const before = stockMeta(target ?? ({} as GridRow));
-    const meta: StockMeta = {
-      productId: product.id,
-      serials: [...(before?.serials ?? []), ...(serial ? [serial.toUpperCase()] : [])],
-      serialTracking: Boolean(product.serialTracking || serial),
+    if (draftsRef.current.some((row) => draftMeta(row)?.serial === upper))
+      throw new Error(`${upper} is already on this packing list.`);
+    if (carsRef.current.some((car) => car.unitId && car.barcode.toUpperCase() === upper))
+      throw new Error(`${upper} is already on this event.`);
+    const result = await request<{ unit?: Found; products: (Found & { available: number })[] }>(
+      `/admin/events/${eventId}/find?q=${encodeURIComponent(code)}`,
+    );
+    const target = fromKey ? draftsRef.current.find((row) => row.key === fromKey) : undefined;
+    const put = (values: Record<string, string>, meta: DraftMeta) => {
+      if (target) grid.patchDraft(target.key, values, meta);
+      else grid.addDraft(values, meta);
     };
-    const quantityText = meta.serialTracking
-      ? String(meta.serials.length)
-      : String((existing ? Number(existing.values.taken) || 0 : 0) + (quantity ?? 1));
-    const values = { find: product.sku, name: product.name, taken: quantityText };
-    if (target) {
-      grid.patchDraft(target.key, values, meta);
-      if (existing && fromKey) grid.removeRow({ key: fromKey, values: {}, draft: true });
-    } else grid.addDraft(values, meta);
-    setMessage(`${product.name} added to the packing list.`);
+    const unit = result.unit;
+    if (unit?.barcode) {
+      const serial = unit.barcode.toUpperCase();
+      if (unit.state === 'reserved' && unit.saleReference === eventId)
+        throw new Error(`${serial} is already on this event.`);
+      if (unit.state !== 'available')
+        throw new Error(`${unit.name} (${serial}) is ${unit.state || 'unavailable'}.`);
+      put(
+        { barcode: serial, name: unit.name, qty: '1', ...detailValues(unit) },
+        { productId: unit.productId, serial },
+      );
+      setMessage('');
+      return;
+    }
+    const items = result.products;
+    const product =
+      items.find((item) => item.sku.toUpperCase() === upper) ??
+      (items.length === 1 ? items[0] : undefined);
+    if (!product)
+      throw new Error(
+        items.length
+          ? `Several products match “${code}”. Type the full SKU.`
+          : `No car matches ${code}.`,
+      );
+    if (product.serialTracking)
+      throw new Error(`${product.name} has numbered cars. Scan each car’s own barcode.`);
+    const existing = draftsRef.current.find(
+      (row) =>
+        row.key !== fromKey &&
+        draftMeta(row)?.productId === product.productId &&
+        !draftMeta(row)?.serial,
+    );
+    if (existing) {
+      grid.patchDraft(existing.key, {
+        qty: String((Number(existing.values.qty) || 0) + (quantity ?? 1)),
+      });
+      if (target) grid.removeRow(target);
+    } else
+      put(
+        {
+          barcode: product.sku,
+          name: product.name,
+          qty: String(quantity ?? 1),
+          ...detailValues(product),
+        },
+        { productId: product.productId },
+      );
+    setMessage('');
   }
   function lookup(text: string, quantity?: number, fromKey?: string) {
     queue.current = queue.current.then(async () => {
-      setMessage('');
       try {
         await addByLookup(text, quantity, fromKey);
       } catch (reason) {
@@ -341,98 +436,167 @@ function EventStockSheet({
     });
   }
   const scanner = useEventScanner(async (code) => {
+    setMessage('');
     await addByLookup(code);
   });
 
-  const closedLabel = open ? 'Expected back' : 'Returned';
+  const list = cars ?? [];
+  const loose =
+    list.some((car) => !car.unitId) || grid.drafts.some((row) => !draftMeta(row)?.serial);
   const columns: GridColumn[] = [
     {
-      id: 'find',
-      label: taking ? 'SKU / scan' : 'SKU',
+      id: 'barcode',
+      label: 'Barcode',
       kind: 'text',
       pinned: true,
-      width: 170,
-      editable: (row) => Boolean(row.draft && !stockMeta(row)),
+      width: 160,
+      editable: (row) => Boolean(row.draft && !draftMeta(row)),
     },
-    { id: 'name', label: 'Product', kind: 'static', width: 200 },
+    { id: 'name', label: 'Product', kind: 'static', width: 220 },
+    { id: 'brand', label: 'Brand', kind: 'static', width: 120 },
+    { id: 'scale', label: 'Scale', kind: 'static', width: 80 },
+    { id: 'price', label: 'Price', kind: 'static', width: 100 },
+    ...(loose
+      ? [
+          {
+            id: 'qty',
+            label: 'Qty',
+            kind: 'number',
+            width: 70,
+            editable: (row: GridRow) =>
+              Boolean(row.draft && draftMeta(row) && !draftMeta(row)?.serial),
+          } satisfies GridColumn,
+        ]
+      : []),
     {
-      id: 'taken',
-      label: 'Packed',
-      kind: 'number',
-      width: 90,
-      editable: (row) => Boolean(row.draft && !stockMeta(row)?.serialTracking),
-    },
-    {
-      id: 'serials',
-      label: 'Scanned cars',
+      id: 'status',
+      label: 'Status',
       kind: 'static',
-      width: 180,
-      text: (row) => {
-        const meta = stockMeta(row);
-        if (!meta) return '';
-        return meta.serials.length ? meta.serials.join(', ') : 'Scan each car';
+      width: 190,
+      text: (row) => row.values.status,
+      render: (row) => {
+        const car = row.meta as Car | undefined;
+        if (row.draft) return <span className="esheet-pill is-info">Packed</span>;
+        if (!car) return <i>{dash}</i>;
+        const [label, tone] = statusLabel[car.status];
+        return (
+          <span className="event-car-status">
+            <span className={`esheet-pill ${tone}`}>{label}</span>
+            {car.invoiceId && (
+              <Link className="text-link" to={`/admin/billing/invoices/${car.invoiceId}`}>
+                {car.invoiceNumber}
+              </Link>
+            )}
+          </span>
+        );
       },
     },
-    { id: 'sold', label: 'Sold', kind: 'static', width: 80 },
-    { id: 'back', label: closedLabel, kind: 'static', width: 110 },
-    { id: 'missing', label: 'Missing', kind: 'static', width: 140 },
   ];
-  const rows: GridRow[] = stock.map((line) => {
-    const missing =
-      event.closing?.missingUnits?.filter((unit) => unit.product_id === line.product_id) ?? [];
-    const back = event.closing?.countedStock?.[line.product_id] ?? line.taken - line.sold;
-    return {
-      key: line.product_id,
-      keep: !(superAdmin && open && line.sold === 0),
-      values: {
-        find: line.sku,
-        name: line.name,
-        taken: String(line.taken),
-        sold: String(line.sold),
-        back: String(back),
-        missing: missing.length
-          ? `Missing ${missing.length} · ${missing.map((unit) => unit.serial_code).join(', ')}`
-          : '0',
-        ...line.custom_fields,
-      },
-    };
-  });
+  const statusText = (car: Car) => {
+    const label = statusLabel[car.status][0];
+    if (car.invoiceNumber) return `${label} · ${car.invoiceNumber}`;
+    if (!car.unitId && car.sold && car.sold < car.quantity) return `${label} · ${car.sold} sold`;
+    return label;
+  };
+  const rows: GridRow[] = list.map((car) => ({
+    key: car.key,
+    meta: car,
+    keep: !(superAdmin && open && car.status === 'at_event' && (car.unitId || !car.sold)),
+    values: {
+      barcode: car.barcode,
+      name: car.name,
+      brand: car.brand,
+      scale: car.scale,
+      price: money(car.pricePaise),
+      qty: String(car.quantity),
+      status: statusText(car),
+      ...car.customFields,
+    },
+  }));
+  const count = (status: Car['status']) =>
+    list.reduce(
+      (sum, car) =>
+        sum +
+        (car.unitId
+          ? Number(car.status === status)
+          : status === 'sold'
+            ? car.sold
+            : car.status === status
+              ? car.quantity - car.sold
+              : 0),
+      0,
+    );
+  const total = list.reduce((sum, car) => sum + car.quantity, 0);
+  const missing = count('missing');
+  const packed = grid.drafts.filter((row) => draftMeta(row)).length;
 
   async function save() {
     const post = (fields: Record<string, unknown>) =>
       mutate(`/admin/events/${eventId}/entries`, { ...fields, entryId: newKey() }, csrfToken);
+    const removing = list.filter((car) => grid.removed.has(car.key));
+    if (
+      removing.length &&
+      !window.confirm(
+        `Return ${removing.length} ${removing.length === 1 ? 'car' : 'cars'} to shop stock?`,
+      )
+    )
+      return;
     try {
-      for (const productId of grid.removed) await post({ kind: 'stock-remove', productId });
-      const fieldRows = Object.entries(grid.edits)
-        .map(([productId, cells]) => ({ productId, customFields: splitCells(cells).customFields }))
-        .filter((row) => Object.keys(row.customFields).length);
-      if (fieldRows.length)
-        await send('PUT', `/admin/events/${eventId}/stock-fields`, { rows: fieldRows }, csrfToken);
-      const items = grid.filledDrafts.map((row, index) => {
-        const meta = stockMeta(row);
+      for (const car of removing)
+        await post(
+          car.unitId
+            ? { kind: 'stock-release', serialCode: car.barcode }
+            : { kind: 'stock-remove', productId: car.productId },
+        );
+      const fields = new Map<string, Record<string, string>>();
+      for (const [key, cells] of Object.entries(grid.edits)) {
+        const car = list.find((item) => item.key === key);
+        const custom = splitCells(cells).customFields;
+        if (car && !grid.removed.has(key) && Object.keys(custom).length)
+          fields.set(car.productId, { ...fields.get(car.productId), ...custom });
+      }
+      if (fields.size)
+        await send(
+          'PUT',
+          `/admin/events/${eventId}/stock-fields`,
+          {
+            rows: [...fields].map(([productId, customFields]) => ({ productId, customFields })),
+          },
+          csrfToken,
+        );
+      const batch = new Map<string, { serialCodes: string[]; customFields: CustomFields }>();
+      const singles: { productId: string; quantity: number; customFields: CustomFields }[] = [];
+      for (const row of grid.filledDrafts) {
+        const meta = draftMeta(row);
         if (!meta)
-          throw new Error(
-            `Row ${stock.length + index + 1}: press Enter to look up the product first.`,
-          );
-        const quantity = meta.serialTracking ? meta.serials.length : Number(row.values.taken);
-        if (!Number.isInteger(quantity) || quantity < 1)
-          throw new Error(`${row.values.name}: enter how many to take.`);
-        if (meta.serialTracking && !meta.serials.length)
-          throw new Error(`${row.values.name}: scan each car to take.`);
-        return {
-          productId: meta.productId,
-          quantity,
-          ...(meta.serialTracking ? { serialCodes: meta.serials } : {}),
-          customFields: splitCells(row.values).customFields,
-        };
-      });
-      const serialItems = items.filter((item) => item.serialCodes);
-      if (serialItems.length) await post({ kind: 'stock-batch', items: serialItems });
-      for (const item of items.filter((entry) => !entry.serialCodes))
-        await post({ kind: 'stock', ...item });
+          throw new Error(`${row.values.barcode || 'A new row'}: press Enter to look it up.`);
+        const customFields = splitCells(row.values).customFields;
+        if (meta.serial) {
+          const entry = batch.get(meta.productId) ?? { serialCodes: [], customFields: {} };
+          entry.serialCodes.push(meta.serial);
+          Object.assign(entry.customFields, customFields);
+          batch.set(meta.productId, entry);
+        } else {
+          const quantity = Number(row.values.qty);
+          if (!Number.isInteger(quantity) || quantity < 1)
+            throw new Error(`${row.values.name}: enter how many to take.`);
+          singles.push({ productId: meta.productId, quantity, customFields });
+        }
+      }
+      if (batch.size)
+        await post({
+          kind: 'stock-batch',
+          items: [...batch].map(([productId, entry]) => ({
+            productId,
+            quantity: entry.serialCodes.length,
+            ...entry,
+          })),
+        });
+      for (const item of singles) await post({ kind: 'stock', ...item });
       grid.clear();
       setMessage('');
     } finally {
+      void load();
       reload();
     }
   }
@@ -441,13 +605,20 @@ function EventStockSheet({
     <>
       {taking && (
         <div className="panel billing-form">
-          <p>
-            Scan each car as you pack it, or add a row and type a SKU or name. Check the list, then
-            save to set those cars aside for this event.
-          </p>
           <EventScanInput scanner={scanner} label="Scan a car to take" />
         </div>
       )}
+      <p className="event-stock-summary" role="status">
+        {cars === null
+          ? 'Loading cars…'
+          : [
+              `${total} ${total === 1 ? 'car' : 'cars'}`,
+              `${count('at_event')} at event`,
+              `${count('sold')} sold`,
+              `${count('returned')} returned`,
+              ...(missing ? [`${missing} missing`] : []),
+            ].join(' · ')}
+      </p>
       <EventGrid
         label="Event stock"
         scope="stock"
@@ -456,30 +627,28 @@ function EventStockSheet({
         grid={grid}
         csvName="event-stock"
         canAdd={taking}
-        canDelete={open && superAdmin}
+        canDelete={open}
         addLabel="Add row"
         onAddRow={() => grid.addDraft()}
         onSave={save}
         onCellEnter={(row, column, text) => {
-          if (column.id === 'find') lookup(text, undefined, row.key);
+          if (column.id === 'barcode' && !draftMeta(row)) lookup(text, undefined, row.key);
         }}
         onPasteMatrix={(matrix, at, visible) => {
-          if (visible[at.col]?.id !== 'find') return false;
-          for (const [code, count] of matrix) {
-            const quantity = Number(count);
+          if (visible[at.col]?.id !== 'barcode') return false;
+          for (const [code, amount] of matrix) {
+            const quantity = Number(amount);
             if (code?.trim()) lookup(code, quantity > 0 ? quantity : undefined);
           }
           return true;
         }}
         note={[
-          message,
-          grid.drafts.length
-            ? `${grid.drafts.length} ${grid.drafts.length === 1 ? 'row' : 'rows'} to take`
-            : '',
+          message || loadError,
+          packed ? `${packed} ${packed === 1 ? 'car' : 'cars'} to take` : '',
         ]
           .filter(Boolean)
           .join(' · ')}
-        empty="No stock taken yet."
+        empty={cars === null ? 'Loading…' : 'No cars taken yet. Scan a car to add it.'}
       />
     </>
   );
@@ -537,8 +706,9 @@ function EventClose({
     const effective = row.serial_tracking ? codes.length : count === '' ? expected : number;
     const invalid = count !== '' && (!Number.isInteger(number) || number < 0 || number > expected);
     const short = !invalid && effective < expected;
+    // Numbered cars not scanned back are missing; a typed count must match the scans.
     const needsScans = row.serial_tracking
-      ? expected > 0 && (count === '' || number !== codes.length)
+      ? expected > 0 && count !== '' && number !== codes.length
       : invalid || short;
     const missing =
       short && !needsScans
@@ -584,9 +754,7 @@ function EventClose({
       scanned: String(entry.scanned),
       status: entry.row.serial_tracking
         ? entry.needsScans
-          ? entry.count === ''
-            ? 'Scan the cars that came back, or type 0 if none did'
-            : 'Scan the returned cars to match this count'
+          ? 'Scan the returned cars to match this count'
           : entry.short
             ? `${entry.missing.length} missing: ${entry.missing.map((unit) => unit.serial_code).join(', ')}`
             : 'All back'
@@ -1060,7 +1228,7 @@ function EventList({ seller, superAdmin }: { seller: boolean; superAdmin: boolea
   }
   return (
     <>
-      <PageHeading title="EVENTS" />
+      <PageHeading title="Events" />
       <EventGrid
         label="Event list"
         scope={seller ? undefined : 'events'}
@@ -1081,11 +1249,7 @@ function EventList({ seller, superAdmin }: { seller: boolean; superAdmin: boolea
               ? 'No event assigned. Ask your Super Admin to add you.'
               : 'No events yet. Use Add row to create one.'
         }
-        note={
-          seller
-            ? 'Your assigned events'
-            : 'Click a cell and type, or paste a block copied from Excel.'
-        }
+        note={seller ? 'Your assigned events' : undefined}
         tools={
           <>
             <input
@@ -1121,6 +1285,8 @@ export function EventsPage() {
     query.get('sell') === '1' ? 'sell' : 'take',
   );
   const detail = useResource<EventDetail>(id ? `/admin/events/${id}` : null);
+  const open = Boolean(detail.data && !detail.data.event.closed_at);
+  const live = useEventCars(seller ? undefined : id, open && task !== 'money');
   const billsGrid = useGridState();
   const summaryGrid = useGridState();
   if (!id) return <EventList seller={seller} superAdmin={superAdmin} />;
@@ -1130,7 +1296,7 @@ export function EventsPage() {
   const data = detail.data;
   const {
     event,
-    stock,
+    stock: loadedStock,
     sales,
     expenses,
     cashSales,
@@ -1140,11 +1306,30 @@ export function EventsPage() {
     upiExpenses,
     cashAdjustments,
     cashAdjustmentPaise,
-    expectedUnits,
+    expectedUnits: loadedUnits,
   } = data;
+  // While the event is open, sold and reserved cars follow the live car list.
+  const cars = event.closed_at ? null : live.cars;
+  const stock = cars
+    ? loadedStock.map((line) => {
+        const mine = cars.filter((car) => car.productId === line.product_id);
+        if (!line.serial_tracking) return mine[0] ? { ...line, sold: mine[0].sold } : line;
+        return {
+          ...line,
+          taken: mine.length,
+          sold: mine.filter((car) => car.status === 'sold').length,
+        };
+      })
+    : loadedStock;
+  const expectedUnits = cars
+    ? cars
+        .filter((car) => car.unitId && car.status === 'at_event')
+        .map((car) => ({ product_id: car.productId, serial_code: car.barcode }))
+    : loadedUnits;
   const title = event.name || 'Untitled event';
   const addEntry = async (fields: Record<string, unknown>, key: string) => {
     await mutate(`/admin/events/${id}/entries`, { ...fields, entryId: key }, csrfToken);
+    void live.load();
     detail.reload();
   };
   const sale = !event.closed_at ? (
@@ -1482,13 +1667,15 @@ export function EventsPage() {
             <p className="panel esheet-hint">Reconciliation note · {closing.note}</p>
           )}
         </section>
-        <section hidden={!event.closed_at && task !== 'take' && task !== 'return'}>
+        <section id="event-take" hidden={!event.closed_at && task !== 'take' && task !== 'return'}>
           <EventStockSheet
             eventId={event.id}
-            event={event}
-            stock={stock}
+            open={!event.closed_at}
             taking={!event.closed_at && task === 'take'}
             superAdmin={superAdmin}
+            cars={live.cars}
+            loadError={live.error}
+            load={live.load}
             reload={detail.reload}
           />
           {event.closing?.missingReason && (
@@ -1499,47 +1686,6 @@ export function EventsPage() {
         </section>
         {!event.closed_at && (
           <>
-            <section id="event-take" hidden={task !== 'take'}>
-              {superAdmin && (
-                <details className="event-manual">
-                  <summary>Correct event stock</summary>
-                  <EntryForm
-                    title="Return a car to shop stock"
-                    button="Remove car from event"
-                    save={(fields, key) =>
-                      addEntry(
-                        {
-                          kind: 'stock-release',
-                          serialCode: value(fields, 'serialCode'),
-                          reason: optional(value(fields, 'reason')),
-                        },
-                        key,
-                      )
-                    }
-                  >
-                    <p>
-                      Use this for an unsold car that was added to the event by mistake. You can
-                      also delete a whole line in the stock sheet above.
-                    </p>
-                    <label>
-                      Scan serial to remove from event
-                      <input
-                        name="serialCode"
-                        maxLength={80}
-                        required
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') e.preventDefault();
-                        }}
-                      />
-                    </label>
-                    <label>
-                      Reason for stock correction (optional)
-                      <input name="reason" maxLength={500} />
-                    </label>
-                  </EntryForm>
-                </details>
-              )}
-            </section>
             <section id="event-sell" hidden={task !== 'sell'}>
               {sale}
             </section>

@@ -91,7 +91,11 @@ type PurchaseFields = {
   supplier: string;
   invoiceReference: string;
 };
-type PurchaseEdit = Partial<PurchaseFields> & { previous?: Partial<PurchaseFields> };
+type PaymentMode = 'cash' | 'upi' | 'card' | 'bank' | 'credit';
+/** What was paid to the supplier and how; both optional, null clears them. */
+type PaymentFields = { paidPaise?: number | null; paymentMode?: PaymentMode | null };
+type PurchaseEdit = Partial<PurchaseFields> &
+  PaymentFields & { previous?: Partial<PurchaseFields> & PaymentFields };
 type LinePrices = {
   purchasePricePaise?: number | null;
   stickerPricePaise?: number | null;
@@ -120,11 +124,17 @@ const staleMessage = (what: string) =>
   `${what} was changed by someone else after you opened it. Reload the history and try again.`;
 
 const blankableDate = { type: 'string', anyOf: [{ maxLength: 0 }, { format: 'date' }] };
+// Null is listed first so Fastify does not coerce a null into 0 or ''.
+const paymentFields = {
+  paidPaise: { anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 2147483647 }] },
+  paymentMode: { anyOf: [{ type: 'null' }, { enum: ['cash', 'upi', 'card', 'bank', 'credit'] }] },
+};
 const purchaseFields = {
   name: optionalText(160),
   purchaseDate: blankableDate,
   supplier: optionalText(160),
   invoiceReference: optionalText(120),
+  ...paymentFields,
 };
 const purchaseEditSchema = {
   type: 'object',
@@ -328,16 +338,26 @@ export async function registerSupplierReceipts(
   async function editPurchase(client: PoolClient, id: string, edit: PurchaseEdit) {
     const {
       rows: [current],
-    } = await client.query<Record<keyof PurchaseFields, string>>(
+    } = await client.query<
+      Record<keyof PurchaseFields, string> & {
+        paidPaise: number | null;
+        paymentMode: PaymentMode | null;
+      }
+    >(
       `SELECT COALESCE(name,'') AS name,COALESCE(purchase_date,received_at::date)::text AS "purchaseDate",
          COALESCE(supplier_name,supplier_key,'') AS supplier,
-         COALESCE(invoice_reference,invoice_key,'') AS "invoiceReference"
+         COALESCE(invoice_reference,invoice_key,'') AS "invoiceReference",
+         paid_paise AS "paidPaise",payment_mode AS "paymentMode"
        FROM catalogue_supplier_receipts WHERE id=$1 FOR UPDATE`,
       [id],
     );
     if (!current) throw new EditError(404, 'That purchase was not found.');
     for (const [key, before] of Object.entries(edit.previous ?? {}))
-      if (current[key as keyof PurchaseFields] !== clean(before))
+      if (
+        key === 'paidPaise' || key === 'paymentMode'
+          ? current[key] !== before
+          : current[key as keyof PurchaseFields] !== clean(before as string)
+      )
         throw new EditError(409, staleMessage(current.name || 'a purchase'));
     const sets: string[] = [];
     const values: unknown[] = [id];
@@ -355,6 +375,8 @@ export async function registerSupplierReceipts(
       set('invoice_reference', clean(edit.invoiceReference) || null);
       set('invoice_key', clean(edit.invoiceReference).toLowerCase() || null);
     }
+    if (edit.paidPaise !== undefined) set('paid_paise', edit.paidPaise);
+    if (edit.paymentMode !== undefined) set('payment_mode', edit.paymentMode);
     if (sets.length)
       await client.query(
         `UPDATE catalogue_supplier_receipts SET ${sets.join(',')} WHERE id=$1`,
@@ -364,7 +386,8 @@ export async function registerSupplierReceipts(
       rows: [after],
     } = await client.query(
       `SELECT id,name,COALESCE(purchase_date,received_at::date)::text AS purchase_date,
-         supplier_name AS supplier,invoice_reference FROM catalogue_supplier_receipts WHERE id=$1`,
+         supplier_name AS supplier,invoice_reference,paid_paise,payment_mode
+       FROM catalogue_supplier_receipts WHERE id=$1`,
       [id],
     );
     return after;
@@ -524,6 +547,7 @@ export async function registerSupplierReceipts(
       await pool.query(`SELECT r.id,COALESCE(r.supplier_name,r.supplier_key) AS supplier,
        COALESCE(r.invoice_reference,r.invoice_key) AS invoice_reference,
        COALESCE(r.purchase_date,r.received_at::date)::text AS purchase_date,r.record_only,r.name,
+       r.paid_paise,r.payment_mode,
        COALESCE((SELECT json_agg(i ORDER BY i.id) FROM catalogue_supplier_receipt_items i WHERE i.receipt_id=r.id),'[]'::json) AS items
        FROM catalogue_supplier_receipts r ORDER BY COALESCE(r.purchase_date,r.received_at::date) DESC,r.received_at DESC LIMIT 500`);
     return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
@@ -537,7 +561,7 @@ export async function registerSupplierReceipts(
       items: Line[];
       purchaseDate?: string;
       recordOnly?: boolean;
-    };
+    } & PaymentFields;
   }>(
     '/api/admin/supplier-receipts',
     {
@@ -553,6 +577,7 @@ export async function registerSupplierReceipts(
             name: optionalText(160),
             supplier: optionalText(160),
             invoiceReference: optionalText(120),
+            ...paymentFields,
             items: {
               type: 'array',
               minItems: 1,
@@ -636,8 +661,8 @@ export async function registerSupplierReceipts(
         await client.query('BEGIN');
         const receiptId = randomUUID();
         const receipt = await client.query(
-          `INSERT INTO catalogue_supplier_receipts(id,file_sha256,received_by,supplier_key,invoice_key,supplier_name,invoice_reference,purchase_date,record_only,name)
-           VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8::date,CURRENT_DATE),$9,$10) ON CONFLICT DO NOTHING`,
+          `INSERT INTO catalogue_supplier_receipts(id,file_sha256,received_by,supplier_key,invoice_key,supplier_name,invoice_reference,purchase_date,record_only,name,paid_paise,payment_mode)
+           VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8::date,CURRENT_DATE),$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
           [
             receiptId,
             fileHash,
@@ -649,6 +674,8 @@ export async function registerSupplierReceipts(
             request.body.purchaseDate ?? null,
             recordOnly,
             name.slice(0, 160) || null,
+            request.body.paidPaise ?? null,
+            request.body.paymentMode ?? null,
           ],
         );
         if (!receipt.rowCount) {

@@ -19,30 +19,30 @@ export type PurchaseColumn = {
 const changed = 'tinykars-purchase-columns';
 export const maxColumns = 30;
 export const isCustom = (id: string) => id.startsWith('custom-');
-/** SKU and product name identify a line, so they are always shown. */
-export const lockedColumns = ['sku', 'name'];
+/** The invoice-style columns every purchase line has, so they are always shown. */
+export const lockedColumns = ['sku', 'name', 'quantity', 'cost', 'costTotal'];
+/** A heading without its currency suffix, for labels such as "Cost row 1". */
+export const plainLabel = (label: string) => label.replace(/\s*(\(Rs\.\)|₹)$/, '');
 
-const builtin = (id: string, label: string, type: PurchaseColumn['type'] = 'text') => ({
-  id,
-  label,
-  type,
-  visible: true,
-});
+const builtin = (
+  id: string,
+  label: string,
+  type: PurchaseColumn['type'] = 'text',
+  visible = true,
+) => ({ id, label, type, visible });
+// New-model details start hidden; the Columns panel shows them when wanted.
 export const defaultColumns: PurchaseColumn[] = [
-  builtin('date', 'Date', 'date'),
-  builtin('supplier', 'Vendor'),
-  builtin('invoice', 'Invoice no.'),
   builtin('sku', 'SKU'),
   builtin('name', 'Product name'),
-  builtin('brand', 'Brand'),
-  builtin('series', 'Series'),
   builtin('quantity', 'Qty', 'number'),
-  builtin('cost', 'Cost each ₹', 'number'),
-  builtin('sticker', 'Sticker ₹', 'number'),
-  builtin('price', 'Selling ₹', 'number'),
-  builtin('costTotal', 'Cost total', 'number'),
-  builtin('stockType', 'Stock type'),
-  builtin('stockSource', 'Source'),
+  builtin('cost', 'Cost (Rs.)', 'number'),
+  builtin('costTotal', 'Amount', 'number'),
+  builtin('brand', 'Brand', 'text', false),
+  builtin('series', 'Series', 'text', false),
+  builtin('sticker', 'Sticker (Rs.)', 'number', false),
+  builtin('price', 'Selling (Rs.)', 'number', false),
+  builtin('stockType', 'Stock type', 'text', false),
+  builtin('stockSource', 'Source', 'text', false),
 ];
 
 /**
@@ -273,7 +273,7 @@ export function ColumnsPanel({
       >
         <input
           aria-label="New column name"
-          placeholder="New column, e.g. Batch, Shelf, Payment mode"
+          placeholder="New column, e.g. Batch, Shelf"
           value={newColumn}
           maxLength={60}
           onChange={(e) => setNewColumn(e.target.value)}

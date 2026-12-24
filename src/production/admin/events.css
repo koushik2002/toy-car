@@ -282,3 +282,20 @@
   padding: 0 10px;
   font-size: 13px;
 }
+
+.esheet-pill.is-info {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+.event-car-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.event-stock-summary {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}

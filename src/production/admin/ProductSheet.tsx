@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, type ClipboardEvent, type KeyboardEvent } 
 import { Archive, Columns3, Plus, Trash2, X } from 'lucide-react';
 import { send, mutate, request } from '../api';
 import { useUI } from '../ui';
+import { SHOW_STOCK } from './productFlags';
 import { useRole } from './shared';
 import type { AdminProduct } from './Products';
 import './products.css';
@@ -25,7 +26,7 @@ const base = (id: string, label: string, type: Column['type'] = 'text'): Column 
   options: [],
 });
 const defaults = [
-  base('sku', 'SKU'),
+  base('sku', 'Barcodes'),
   base('name', 'Product'),
   base('brand', 'Brand'),
   base('series', 'Series'),
@@ -279,10 +280,7 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
   return (
     <section className="panel table-panel psheet" aria-label="Product spreadsheet">
       <div className="psheet-bar">
-        <p>
-          <b>Spreadsheet mode.</b> Click a cell and type, or paste a block copied from Excel. Enter
-          moves down.
-        </p>
+        <span />
         <div className="psheet-actions">
           <button
             type="button"
@@ -462,7 +460,7 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
               ))}
               {Object.entries(changes).map(([id, fields]) => (
                 <li key={id}>
-                  <b>{items.find((p) => p.id === id)?.sku}</b>{' '}
+                  <b>{items.find((p) => p.id === id)?.name}</b>{' '}
                   {Object.entries(fields)
                     .map(
                       ([k, v]) => `${columns.find((c) => c.id === k)?.label} → ${v || '(empty)'}`,
@@ -503,10 +501,10 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
                     ...(i < 2 ? { position: 'sticky', left: pinnedLeft(i) } : {}),
                   }}
                 >
-                  {c.label}
+                  {c.id === 'sku' ? 'Barcodes' : c.label}
                 </th>
               ))}
-              <th>Available</th>
+              {SHOW_STOCK && <th>Available</th>}
               <th className="psheet-rowact">
                 <span className="psheet-sr">Row actions</span>
               </th>
@@ -518,6 +516,25 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
                 {visible.map((c, i) => {
                   const current = changes[p.id]?.[c.id] ?? value(p, c.id);
                   const cell = `${r}:${i}`;
+                  if (c.id === 'sku')
+                    return (
+                      <td
+                        key={c.id}
+                        className="psheet-barcodes"
+                        style={{ minWidth: c.width, position: 'sticky', left: pinnedLeft(i) }}
+                      >
+                        {(p.barcodes ?? []).length ? (
+                          <span title={(p.barcodes ?? []).join(', ')}>
+                            {(p.barcodes ?? []).slice(0, 3).join(' · ')}
+                            {(p.barcodes?.length ?? 0) > 3 && (
+                              <small> +{(p.barcodes?.length ?? 0) - 3} more</small>
+                            )}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                    );
                   return (
                     <td
                       key={c.id}
@@ -556,7 +573,7 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
                     </td>
                   );
                 })}
-                <td className="num">{p.available}</td>
+                {SHOW_STOCK && <td className="num">{p.available}</td>}
                 <td className="psheet-rowact">
                   <button
                     type="button"
@@ -574,44 +591,56 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
               const r = items.length + n;
               return (
                 <tr key={row.key} className="psheet-newrow">
-                  {visible.map((c, i) => (
-                    <td
-                      key={c.id}
-                      className={row.cells[c.id]?.trim() ? 'sheet-changed' : ''}
-                      style={{
-                        minWidth: c.width,
-                        ...(i < 2 ? { position: 'sticky', left: pinnedLeft(i) } : {}),
-                      }}
-                    >
-                      {c.type === 'dropdown' ? (
-                        <select
-                          aria-label={`New row ${n + 1} ${c.label}`}
-                          data-sheet-cell={`${r}:${i}`}
-                          value={row.cells[c.id] ?? ''}
-                          onKeyDown={(e) => moveFocus(e, r, i)}
-                          onChange={(e) => setNewCell(row.key, c.id, e.target.value)}
-                        >
-                          <option value="">—</option>
-                          {c.options.map((o) => (
-                            <option key={o}>{o}</option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          aria-label={`New row ${n + 1} ${c.label}`}
-                          data-sheet-cell={`${r}:${i}`}
-                          type={c.type === 'date' ? 'date' : 'text'}
-                          inputMode={c.type === 'number' ? 'decimal' : undefined}
-                          className={c.type === 'number' ? 'num' : undefined}
-                          placeholder={c.id === 'sku' ? 'Auto' : c.id === 'name' ? 'New model' : ''}
-                          value={row.cells[c.id] ?? ''}
-                          onKeyDown={(e) => moveFocus(e, r, i)}
-                          onPaste={(e) => paste(e, r, i)}
-                          onChange={(e) => setNewCell(row.key, c.id, e.target.value)}
-                        />
-                      )}
-                    </td>
-                  ))}
+                  {visible.map((c, i) =>
+                    c.id === 'sku' ? (
+                      <td
+                        key={c.id}
+                        className="psheet-barcodes muted"
+                        style={{ minWidth: c.width, position: 'sticky', left: pinnedLeft(i) }}
+                      >
+                        After receiving
+                      </td>
+                    ) : (
+                      <td
+                        key={c.id}
+                        className={row.cells[c.id]?.trim() ? 'sheet-changed' : ''}
+                        style={{
+                          minWidth: c.width,
+                          ...(i < 2 ? { position: 'sticky', left: pinnedLeft(i) } : {}),
+                        }}
+                      >
+                        {c.type === 'dropdown' ? (
+                          <select
+                            aria-label={`New row ${n + 1} ${c.label}`}
+                            data-sheet-cell={`${r}:${i}`}
+                            value={row.cells[c.id] ?? ''}
+                            onKeyDown={(e) => moveFocus(e, r, i)}
+                            onChange={(e) => setNewCell(row.key, c.id, e.target.value)}
+                          >
+                            <option value="">—</option>
+                            {c.options.map((o) => (
+                              <option key={o}>{o}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            aria-label={`New row ${n + 1} ${c.label}`}
+                            data-sheet-cell={`${r}:${i}`}
+                            type={c.type === 'date' ? 'date' : 'text'}
+                            inputMode={c.type === 'number' ? 'decimal' : undefined}
+                            className={c.type === 'number' ? 'num' : undefined}
+                            placeholder={
+                              c.id === 'sku' ? 'Auto' : c.id === 'name' ? 'New model' : ''
+                            }
+                            value={row.cells[c.id] ?? ''}
+                            onKeyDown={(e) => moveFocus(e, r, i)}
+                            onPaste={(e) => paste(e, r, i)}
+                            onChange={(e) => setNewCell(row.key, c.id, e.target.value)}
+                          />
+                        )}
+                      </td>
+                    ),
+                  )}
                   <td className="num">—</td>
                   <td className="psheet-rowact">
                     <button
@@ -634,9 +663,6 @@ export function ProductSheet({ items, onSaved }: { items: AdminProduct[]; onSave
         <button type="button" className="btn btn-small" onClick={addRow}>
           <Plus size={15} /> Add row
         </button>
-        <span className="muted">
-          A new row becomes a draft model; only what you type is saved, the rest stays missing.
-        </span>
       </div>
       {!items.length && !newRows.length && (
         <p className="muted">No products match the filters above. Use Add row to create one.</p>

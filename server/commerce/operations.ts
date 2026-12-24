@@ -26,6 +26,8 @@ export async function registerOperationsRoutes(
       online_orders: number;
       offline_revenue_today: number;
       offline_bills_today: number;
+      event_revenue_today: number;
+      event_bills_today: number;
       low_stock: number;
       pending_shipments: number;
       failed_tally: number;
@@ -37,16 +39,35 @@ export async function registerOperationsRoutes(
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS today_orders,
       (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::bigint AS online_revenue,
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::integer AS online_orders,
-      (SELECT COALESCE(sum(total_paise),0) FROM billing_invoices WHERE channel='offline'
+      (SELECT COALESCE(sum(total_paise),0) FROM billing_invoices WHERE channel='offline' AND event_id IS NULL
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS offline_revenue_today,
-      (SELECT count(*) FROM billing_invoices WHERE channel='offline'
+      (SELECT count(*) FROM billing_invoices WHERE channel='offline' AND event_id IS NULL
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS offline_bills_today,
+      (SELECT COALESCE(sum(total_paise),0) FROM billing_invoices WHERE event_id IS NOT NULL
+        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS event_revenue_today,
+      (SELECT count(*) FROM billing_invoices WHERE event_id IS NOT NULL
+        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS event_bills_today,
       (SELECT count(*) FROM catalogue_products WHERE published_at IS NOT NULL AND available<=low_stock_threshold)::integer AS low_stock,
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ('paid','processing'))::integer AS pending_shipments,
       (SELECT count(*) FROM billing_tally_jobs WHERE status='failed')::integer AS failed_tally,
       (SELECT count(*) FROM commerce_notification_outbox WHERE status='failed')::integer AS failed_notifications,
       (SELECT count(*) FROM commerce_order_requests WHERE status='open')::integer AS open_requests,
       (SELECT count(*) FROM identity_users WHERE role='customer')::integer AS customers`);
+    const liveEvents = await pool.query<{
+      id: string;
+      name: string | null;
+      event_date: string | null;
+      taken: number;
+      sold: number;
+      sales: string;
+    }>(
+      `SELECT e.id, e.name, to_char(e.event_date,'YYYY-MM-DD') AS event_date,
+          COALESCE((SELECT sum(s.taken) FROM billing_event_stock s WHERE s.event_id=e.id),0)::integer AS taken,
+          COALESCE((SELECT sum(s.sold) FROM billing_event_stock s WHERE s.event_id=e.id),0)::integer AS sold,
+          COALESCE((SELECT sum(b.total_paise) FROM billing_invoices b WHERE b.event_id=e.id),0)::text AS sales
+         FROM billing_events e WHERE e.closed_at IS NULL
+        ORDER BY e.event_date DESC NULLS LAST, e.created_at DESC LIMIT 10`,
+    );
     const daily = await pool.query<{ day: string; orders: number; revenue: number }>(
       `SELECT to_char(d.day,'YYYY-MM-DD') AS day,
           count(o.id)::integer AS orders, COALESCE(sum(o.total_paise),0)::bigint AS revenue
@@ -112,6 +133,16 @@ export async function registerOperationsRoutes(
         : 0,
       offlineRevenueTodayPaise: Number(t.offline_revenue_today),
       offlineBillsToday: t.offline_bills_today,
+      eventRevenueTodayPaise: Number(t.event_revenue_today),
+      eventBillsToday: t.event_bills_today,
+      liveEvents: liveEvents.rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        eventDate: row.event_date,
+        carsTaken: row.taken,
+        carsSold: row.sold,
+        salesPaise: Number(row.sales),
+      })),
       lowStock: t.low_stock,
       pendingShipments: t.pending_shipments,
       failedTallyJobs: t.failed_tally,

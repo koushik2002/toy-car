@@ -113,7 +113,7 @@ export function TallyPage() {
 
   return (
     <>
-      <PageHeading title="THE TALLY CONNECTION." />
+      <PageHeading title="Tally sync" />
       <div className="panel tally-status">
         <div>
           <span className={`tally-plug${inTally ? ' on' : ''}`}>
@@ -212,10 +212,6 @@ export function TallyPage() {
             </button>
           </div>
         </div>
-        <p className="muted kit-lock">
-          Jobs are a queue the Tally connector works through, so they are not edited or deleted
-          here. A failed bill can be sent again.
-        </p>
         {panel && (
           <ColumnsToggle
             columns={columns}

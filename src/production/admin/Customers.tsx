@@ -294,12 +294,6 @@ export function CustomersPage() {
         {panel && superAdmin && (
           <SheetColumnsPanel columns={defs} onSave={saveColumns} onClose={() => setPanel(false)} />
         )}
-        {editing && (
-          <p className="muted csheet-hint">
-            Click a cell and type. Enter moves down. Name, phone and your own columns can be
-            changed; email is how a collector signs in, so it stays as it is.
-          </p>
-        )}
         {list.error ? (
           <ErrorPanel error={list.error} retry={list.reload} />
         ) : (

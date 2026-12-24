@@ -119,7 +119,13 @@ export function ProductPage() {
     ['Scale', product.scale],
     ['Condition', product.condition],
     ['Year of manufacture', product.manufactureYear ? String(product.manufactureYear) : ''],
-    ['Product code', product.sku],
+    [
+      'Barcode',
+      (product.barcodes ?? []).slice(0, 3).join(', ') +
+        ((product.barcodes?.length ?? 0) > 3
+          ? ` +${(product.barcodes?.length ?? 0) - 3} more`
+          : ''),
+    ],
   ] as const;
 
   return (
@@ -197,7 +203,6 @@ export function ProductPage() {
           <div className="detail-tags">
             {product.scale && <span>{product.scale} SCALE</span>}
             <span>{product.condition}</span>
-            <span>{product.sku}</span>
           </div>
           <p className="detail-copy">
             {product.description || 'Full product details are being prepared.'}
@@ -214,7 +219,7 @@ export function ProductPage() {
                     className={variant.id === product.id ? 'active' : ''}
                     aria-current={variant.id === product.id ? 'true' : undefined}
                   >
-                    <span>{variant.variantLabel || variant.sku}</span>
+                    <span>{variant.variantLabel || variant.name}</span>
                     <small>
                       {money(variant.pricePaise)} · {variant.available ? 'In stock' : 'Sold out'}
                     </small>

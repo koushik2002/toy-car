@@ -162,12 +162,9 @@ export async function registerInvoiceRevisions(
           `SELECT *, to_char(bill_date,'YYYY-MM-DD') AS bill_date_text, bill_date=${todayIstSql} AS same_day FROM billing_invoices WHERE id=$1 FOR UPDATE`,
           [id],
         );
-        if (
-          role === 'seller' &&
-          (bill.created_by !== session.user.id ||
-            !(await isEventCashier(client, event.id, session.user.id)))
-        )
-          conflict('You can edit only your own assigned event bills.');
+        // A seller may correct any bill of an event they are assigned to (today's only, below).
+        if (role === 'seller' && !(await isEventCashier(client, event.id, session.user.id)))
+          conflict('You can edit bills only for events you are assigned to.');
         // Admins and sellers may touch only a bill dated today (India), on a event held today.
         if (
           role !== 'super_admin' &&

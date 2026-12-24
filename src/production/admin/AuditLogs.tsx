@@ -200,7 +200,7 @@ export function AuditLogsPage() {
 
   return (
     <>
-      <PageHeading title="EVERY ADMIN ACTION, ACCOUNTED FOR." />
+      <PageHeading title="Audit logs" />
       <section className="panel table-panel psheet" aria-label="Audit log sheet">
         <div className="kit-bar">
           <div className="kit-filters">

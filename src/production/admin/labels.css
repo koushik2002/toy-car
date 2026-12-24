@@ -1,222 +1,500 @@
-/* Barcode labels and the label designer. The label artwork itself stays black on white, because
-   it stands for the printed label; everything around it follows the admin theme. */
-.lbl-tools {
-  align-items: flex-start;
+/* Barcode labels. The screen follows the admin theme; the label artwork stays black on white,
+   because it is what gets printed. */
+.bc-screen {
+  max-width: 1000px;
 }
-.admin-workspace .lbl-tools .lbl-date {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-  white-space: nowrap;
+.admin-workspace .bc-panel {
+  padding: 18px;
+  margin-bottom: 14px;
+  background: var(--surface);
+  border-color: var(--line);
 }
-.admin-workspace .lbl-tools .lbl-date input {
-  width: 148px;
-  height: 40px;
-  box-sizing: border-box;
+.admin-workspace .bc-panel h2 {
+  font-size: 16px;
+  margin-bottom: 12px;
+}
+.admin-workspace .bc-panel > p {
+  margin: 0 0 10px;
   font-size: 13px;
 }
-.admin-workspace .lbl-tools select {
-  max-width: 220px;
-}
-.lbl-bar > p {
-  flex: 1 1 260px;
+.admin-workspace .bc-field {
   margin: 0;
-}
-.admin-workspace .lbl-sheet-table {
-  max-height: 56vh;
-}
-.admin-workspace .psheet .product-sheet th.lbl-check,
-.admin-workspace .psheet .product-sheet td.lbl-check {
-  width: 38px;
-  min-width: 38px;
-  text-align: center;
-}
-.admin-workspace .psheet .product-sheet tr.lbl-picked td {
-  background: var(--ws-selected-bg);
-}
-.admin-workspace .psheet .product-sheet tr.lbl-picked td input {
-  color: var(--ws-selected-text);
-}
-.admin-workspace .psheet .lbl-sheet-table td input.num {
-  width: 72px;
-}
-.admin-workspace .psheet .lbl-sheet-table td:has(> input.num) {
-  text-align: right;
-}
-.lbl-queue {
-  display: grid;
-  gap: 8px;
-  margin-block: 16px;
-}
-.lbl-queue-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.lbl-queue h2,
-.lbl-queue p {
-  margin: 0;
-}
-.admin-workspace .lbl-printer {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--muted);
-}
-.admin-workspace .lbl-printer select {
-  width: auto;
-  min-width: 220px;
-  height: 36px;
-}
-.lbl-paper {
-  display: inline-block;
-  max-width: 100%;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #fff;
-}
-.lbl-paper img {
-  display: block;
-  width: min(100%, 340px);
-}
-.lbl-sample {
-  display: grid;
-  justify-items: start;
-  gap: 10px;
-}
-.lbl-sample h2,
-.lbl-sample p {
-  margin: 0;
-}
-/* The preview sheet is paper: keep it white in both themes, with a visible edge. */
-.admin-workspace .label-sheet {
-  border: 1px solid var(--line);
-}
-
-/* Label designer */
-.lbl-designer {
-  gap: 12px;
-  margin: 4px 0;
-}
-.lbl-designer-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 10px 16px;
-}
-.lbl-designer h3,
-.lbl-designer p {
-  margin: 0;
-}
-.lbl-designer-tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.admin-workspace .lbl-designer-tools .btn {
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
 }
-.lbl-stage-wrap {
-  display: grid;
-  gap: 8px;
-  padding: 14px;
+.admin-workspace .bc-field select,
+.admin-workspace .bc-line input {
+  height: 40px;
+  padding: 0 10px;
+  font-size: 13px;
+  width: 100%;
+  max-width: 340px;
+  box-sizing: border-box;
+  border-color: var(--line);
+}
+.bc-table {
+  overflow-x: auto;
+  margin-bottom: 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface-raised);
+  border-radius: 6px;
 }
-.admin-workspace .label-design-stage {
-  border-color: var(--ws-selected-border);
-  box-shadow: var(--ws-shadow);
+.admin-workspace .bc-table table {
+  width: 100%;
+  border-collapse: collapse;
 }
-.admin-workspace .label-design-stage button.selected,
-.admin-workspace .label-design-stage button:hover {
-  border-color: var(--red);
-}
-.lbl-stage-wrap .form-error {
-  margin: 0;
-}
-.lbl-elements {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-}
-.admin-workspace .lbl-elements .product-sheet {
-  max-height: 360px;
-}
-.admin-workspace .psheet .lbl-elements td input:not([type='checkbox']),
-.admin-workspace .psheet .lbl-elements td select {
-  min-width: 0;
-}
-.admin-workspace .psheet .lbl-elements td input.num {
-  width: 66px;
-}
-.admin-workspace .psheet .lbl-elements td > b {
-  display: block;
-  padding: 0 8px;
+.admin-workspace .bc-table th {
+  text-align: left;
   white-space: nowrap;
 }
-.admin-workspace .psheet .lbl-elements td:has(b) {
-  padding: 2px;
+.admin-workspace .bc-table td {
+  border-top: 1px solid var(--line);
+  vertical-align: middle;
 }
-.admin-workspace .psheet .lbl-elements tr.lbl-picked td {
-  background: var(--ws-selected-bg);
+.admin-workspace .bc-table td small {
+  display: block;
+  color: var(--muted);
 }
-.admin-workspace .psheet .lbl-elements tr.lbl-picked td input,
-.admin-workspace .psheet .lbl-elements tr.lbl-picked td select,
-.admin-workspace .psheet .lbl-elements tr.lbl-picked td b {
-  color: var(--ws-selected-text);
+.admin-workspace .bc-table .num {
+  text-align: right;
 }
-.admin-workspace .psheet .lbl-elements td.lbl-check,
-.admin-workspace .psheet .lbl-elements th.lbl-check {
+.admin-workspace .bc-table input {
+  width: 76px;
+  height: 34px;
+  padding: 0 8px;
+  text-align: right;
+  font-size: 13px;
+  box-sizing: border-box;
+  border-color: var(--line);
+}
+.bc-table th:last-child,
+.bc-table td:last-child {
+  width: 40px;
   text-align: center;
 }
-@media (max-width: 720px) {
-  .admin-workspace .lbl-tools .lbl-date {
-    flex: 1 1 140px;
+.bc-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+}
+.bc-remove:hover {
+  background: var(--ws-hover);
+  color: var(--text);
+}
+.bc-add {
+  max-width: 420px;
+}
+.admin-workspace .bc-add .search-input {
+  max-width: none;
+  padding-right: 4px;
+  background: var(--ws-input-bg);
+  border-color: var(--line);
+}
+.admin-workspace .bc-add .search-input input {
+  font-size: 13px;
+}
+.bc-results {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: var(--ws-shadow);
+}
+.bc-results li.muted {
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.bc-results button {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+}
+.bc-results button:hover,
+.bc-results button:focus-visible {
+  background: var(--ws-hover);
+}
+.bc-results small {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.bc-lines {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.bc-line {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+.bc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--text);
+  font-size: 13px;
+}
+.bc-actions > span {
+  margin-right: auto;
+}
+.modal.bc-modal {
+  width: min(900px, 100%);
+}
+.bc-preview-wrap {
+  overflow: auto;
+  max-height: 64dvh;
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+
+/* The label artwork: always black on white. */
+.bc-label {
+  box-sizing: border-box;
+  width: var(--bc-w);
+  height: var(--bc-h);
+  padding: 1mm 1.5mm;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #fff;
+  color: #000;
+  font:
+    var(--bc-font) / 1.15 Arial,
+    Helvetica,
+    sans-serif;
+  text-align: center;
+}
+.bc-label img {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 92%;
+  object-fit: fill;
+}
+.bc-label .bc-text,
+.bc-label .bc-code {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  flex: none;
+}
+.bc-label .bc-code {
+  letter-spacing: 0.4px;
+}
+.bc-preview.bc-thermal {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  zoom: 1.6;
+}
+.bc-preview.bc-thermal .bc-label {
+  outline: 1px dashed #999;
+}
+.bc-preview.bc-a4 {
+  display: grid;
+  gap: 12px;
+  justify-content: center;
+  zoom: 0.75;
+}
+.bc-page {
+  box-sizing: border-box;
+  display: grid;
+  align-content: start;
+  width: 210mm;
+  height: 297mm;
+  overflow: hidden;
+  background: #fff;
+}
+.bc-preview .bc-page .bc-label {
+  outline: 1px dashed #bbb;
+}
+.bc-print {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .bc-lines {
+    grid-template-columns: 1fr;
   }
-  .admin-workspace .lbl-tools .lbl-date input {
-    flex: 1;
-    width: auto;
-    min-width: 0;
+  .admin-workspace .bc-panel {
+    padding: 14px;
   }
-  .admin-workspace .lbl-tools select {
-    flex: 1 1 140px;
-    max-width: none;
+  .bc-preview.bc-thermal {
+    zoom: 1.2;
   }
-  .admin-workspace .lbl-printer {
-    width: 100%;
-    flex-wrap: wrap;
-  }
-  .admin-workspace .lbl-printer select {
-    flex: 1;
-    min-width: 0;
+  .bc-preview.bc-a4 {
+    zoom: 0.4;
   }
 }
-@media (min-width: 761px) {
-  .lbl-tools {
-    margin-top: 56px;
+
+/* Label design: Simple form or a custom drag-and-place canvas. */
+.bc-design-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.admin-workspace .bc-design-head h2 {
+  margin: 0;
+}
+.bc-modes {
+  display: flex;
+  gap: 6px;
+}
+.admin-workspace .bc-panel .bc-modes .btn.btn-small[aria-pressed='true'] {
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+  border-color: var(--ws-selected-border);
+}
+.bc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 6px;
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+.bc-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.bc-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: none;
+  color: var(--ws-btn-text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.bc-tool svg {
+  flex: none;
+}
+.bc-tool:hover:not(:disabled) {
+  background: var(--ws-hover);
+}
+.bc-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.bc-tool[aria-pressed='true'] {
+  background: var(--ws-selected-bg);
+  color: var(--ws-selected-text);
+  border-color: var(--ws-selected-border);
+}
+.admin-workspace .bc-toolbar input {
+  height: 30px;
+  padding: 0 6px;
+  font-size: 12.5px;
+  border-color: var(--line);
+  box-sizing: border-box;
+}
+.admin-workspace .bc-toolbar input.bc-num {
+  width: 54px;
+  text-align: center;
+}
+.admin-workspace .bc-toolbar input.bc-text-input {
+  width: 180px;
+}
+.bc-stroke {
+  min-width: 48px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bc-designer > .form-error {
+  margin: 0 0 6px;
+}
+.bc-canvas-wrap {
+  max-width: 700px;
+  padding: 14px;
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+.bc-canvas {
+  user-select: none;
+  width: fit-content;
+  margin: 0 auto;
+  touch-action: none;
+  box-shadow: var(--ws-shadow);
+}
+.bc-canvas .bc-design {
+  background-color: #fff;
+  background-image:
+    linear-gradient(#ececec 1px, transparent 1px),
+    linear-gradient(90deg, #ececec 1px, transparent 1px);
+  background-size: var(--mm) var(--mm);
+}
+.bc-design-save {
+  margin-top: 12px;
+}
+
+/* A designed label: elements placed in millimetres (--mm), black on white. */
+.bc-design {
+  position: relative;
+  overflow: hidden;
+  background: #fff;
+  color: #000;
+  font-family: Arial, Helvetica, sans-serif;
+}
+.bc-el {
+  position: absolute;
+  box-sizing: border-box;
+}
+.bc-el-inner {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--inner-w);
+  height: var(--inner-h);
+  display: flex;
+  align-items: center;
+  justify-content: inherit;
+  transform: translate(-50%, -50%) rotate(var(--rot));
+  overflow: hidden;
+  font-size: var(--fs);
+  line-height: 1.1;
+  text-align: inherit;
+}
+/* Text is centred with its line height (not flexbox), so printed PDFs place it exactly. */
+.bc-el-txt {
+  display: block;
+  line-height: var(--inner-h);
+  white-space: nowrap;
+}
+.bc-el-inner span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+}
+.bc-el-pic img {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+}
+.bc-el-shape .bc-rule {
+  display: block;
+  width: var(--rule-w);
+  height: var(--rule-h);
+  background: #000;
+}
+.bc-el-shape {
+  align-items: center;
+  justify-content: center;
+}
+.bc-el-shape .bc-frame {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border: var(--stroke) solid #000;
+}
+.bc-el-pic img[alt='Logo'] {
+  object-fit: contain;
+}
+.bc-el-edit {
+  cursor: move;
+  outline: 1px dashed var(--ws-selected-border);
+  outline-offset: -1px;
+}
+.bc-el-edit:focus-visible,
+.bc-el-selected {
+  outline: 2px solid var(--ws-focus);
+  outline-offset: 0;
+}
+.bc-handle {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  background: var(--ws-focus);
+  cursor: nwse-resize;
+}
+.bc-cell {
+  width: var(--bc-w);
+  height: var(--bc-h);
+  overflow: hidden;
+}
+.bc-preview .bc-cell {
+  outline: 1px dashed #999;
+}
+
+/* Printing shows only the labels, at their real size. */
+@media print {
+  body:has(> .bc-print) > :not(.bc-print) {
+    display: none !important;
   }
-}
-.admin-workspace .lbl-tools .search-input {
-  flex: 1 1 200px;
-  max-width: 250px;
-}
-.admin-workspace .lbl-tools select {
-  min-width: 0;
-  width: 150px;
-}
-.admin-workspace .lbl-tools .lbl-date input {
-  width: 136px;
+  body:has(> .bc-print) {
+    background: #fff;
+  }
+  .bc-print {
+    display: block;
+  }
+  .bc-print,
+  .bc-print * {
+    visibility: visible !important;
+  }
+  .bc-sheet.bc-thermal > * {
+    break-after: page;
+    break-inside: avoid;
+    /* Each label is laid out on its own, so nothing on it can spill onto the next page. */
+    contain: strict;
+    height: var(--bc-h);
+  }
+  .bc-sheet.bc-thermal > :last-child {
+    break-after: auto;
+  }
+  .bc-sheet .bc-page {
+    break-after: page;
+    contain: strict;
+  }
+  .bc-sheet .bc-page:last-child {
+    break-after: auto;
+  }
+  .bc-label,
+  .bc-page {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
 }

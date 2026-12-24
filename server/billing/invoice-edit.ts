@@ -415,7 +415,7 @@ async function applyEdit(
   );
   if (!bill) return stop(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
   if (!isSuper && !bill.is_today) return stop(403, 'INVOICE_DATE_LOCKED', SUPER_ONLY_DATE_MESSAGE);
-  if (role === 'seller' && (bill.channel !== 'offline' || bill.created_by !== userId))
+  if (role === 'seller' && bill.channel !== 'offline')
     return stop(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
 
   let event: EventRow | null = null;
