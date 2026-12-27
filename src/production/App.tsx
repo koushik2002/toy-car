@@ -18,6 +18,7 @@ import { UIProvider, Empty, ErrorPanel, PageLoading } from './ui';
 import { CartProvider } from './cart';
 import { WishlistProvider } from './wishlistStore';
 import { Layout } from './Layout';
+import { StaffShell } from './StaffShell';
 import { HomePage } from './Home';
 import { ShopPage } from './Shop';
 import { ProductPage } from './ProductPage';
@@ -33,9 +34,6 @@ const AdminLayout = lazy(() =>
 );
 const DashboardPage = lazy(() =>
   import('./admin/Dashboard').then((m) => ({ default: m.DashboardPage })),
-);
-const PurchasesPage = lazy(() =>
-  import('./admin/Purchases').then((m) => ({ default: m.PurchasesPage })),
 );
 const ProductsPage = lazy(() =>
   import('./admin/Products').then((m) => ({ default: m.ProductsPage })),
@@ -53,16 +51,22 @@ const CustomersPage = lazy(() =>
 const OffersPage = lazy(() => import('./admin/Offers').then((m) => ({ default: m.OffersPage })));
 const FinancePage = lazy(() => import('./admin/Finance').then((m) => ({ default: m.FinancePage })));
 const BillingPage = lazy(() => import('./admin/Billing').then((m) => ({ default: m.BillingPage })));
-const EventsPage = lazy(() => import('./admin/Events').then((m) => ({ default: m.EventsPage })));
 const InvoicePage = lazy(() => import('./admin/Billing').then((m) => ({ default: m.InvoicePage })));
 const TallyPage = lazy(() => import('./admin/Tally').then((m) => ({ default: m.TallyPage })));
 const LabelsPage = lazy(() => import('./admin/Labels').then((m) => ({ default: m.LabelsPage })));
 const TeamPage = lazy(() => import('./admin/Team').then((m) => ({ default: m.TeamPage })));
+const EventsPage = lazy(() => import('./admin/Events').then((m) => ({ default: m.EventsPage })));
+const EventDetailPage = lazy(() =>
+  import('./admin/Events').then((m) => ({ default: m.EventDetailPage })),
+);
+const PurchasesPage = lazy(() =>
+  import('./admin/Purchases').then((m) => ({ default: m.PurchasesPage })),
+);
+const PurchaseEditorPage = lazy(() =>
+  import('./admin/Purchases').then((m) => ({ default: m.PurchaseEditorPage })),
+);
 const AuditLogsPage = lazy(() =>
   import('./admin/AuditLogs').then((m) => ({ default: m.AuditLogsPage })),
-);
-const SettingsPage = lazy(() =>
-  import('./admin/Settings').then((m) => ({ default: m.SettingsPage })),
 );
 
 function loginPath(location: { pathname: string; search: string }) {
@@ -115,8 +119,12 @@ function NotFound() {
 }
 
 function AppRoutes() {
+  const location = useLocation();
+  // Staff screens get their own slim frame; the shop chrome is only for customers.
+  const Frame =
+    location.pathname === '/admin' || location.pathname.startsWith('/admin/') ? StaffShell : Layout;
   return (
-    <Layout>
+    <Frame>
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route
@@ -191,7 +199,6 @@ function AppRoutes() {
         >
           <Route index element={<DashboardPage />} />
           <Route path="products" element={<ProductsPage />} />
-          <Route path="purchases" element={<PurchasesPage />} />
           <Route path="inventory" element={<InventoryPage />} />
           <Route path="orders" element={<OrdersPage />} />
           <Route path="orders/:id" element={<OrderDeskDetail />} />
@@ -199,20 +206,21 @@ function AppRoutes() {
           <Route path="offers" element={<OffersPage />} />
           <Route path="finance" element={<FinancePage />} />
           <Route path="billing" element={<BillingPage />} />
-          <Route path="events" element={<EventsPage />} />
-          <Route path="events/:id" element={<EventsPage />} />
           <Route path="billing/invoices/:id" element={<InvoicePage />} />
           <Route path="tally" element={<TallyPage />} />
           <Route path="labels" element={<LabelsPage />} />
           <Route path="team" element={<TeamPage />} />
           <Route path="audit" element={<AuditLogsPage />} />
-          <Route path="settings" element={<SettingsPage />} />
+          <Route path="events" element={<EventsPage />} />
+          <Route path="events/:id" element={<EventDetailPage />} />
+          <Route path="purchases" element={<PurchasesPage />} />
+          <Route path="purchases/:id" element={<PurchaseEditorPage />} />
         </Route>
         <Route path="/billing" element={<Navigate replace to="/admin/billing" />} />
         <Route path="/billing/invoices/:id" element={<LegacyInvoice />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
-    </Layout>
+    </Frame>
   );
 }
 

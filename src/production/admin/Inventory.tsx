@@ -1,16 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, ClipboardCheck, Search, SlidersHorizontal } from 'lucide-react';
-import { dateTime, mutate, request, send } from '../api';
+import { ArrowLeft, ArrowRight, Barcode, Search, SlidersHorizontal } from 'lucide-react';
+import { apiBase, dateTime, mutate, request, send } from '../api';
 import { Badge, Empty, Modal, useUI } from '../ui';
 import { useResource } from '../useResource';
 import type { AdminProduct } from './Products';
-import { CountStock } from './CountStock';
-import { InventoryPieces } from './InventoryPieces';
 import { newKey, PageHeading, useRole } from './shared';
-import { BarcodesDialog } from './BarcodesDialog';
-import './products.css';
-import './inventory.css';
+import { StockSheet } from './StockSheet';
 
 type Movement = {
   id: string;
@@ -23,29 +19,22 @@ type Movement = {
   actor: string;
   at: string;
 };
+type Unit = { id: string; serialCode: string; state: string };
 const pageSize = 50;
 const reasons = ['Received', 'Damaged', 'Sold offline', 'Correction'];
 
 export function InventoryPage() {
   const [params, setParams] = useSearchParams();
-  const { superAdmin } = useRole();
-  const [counting, setCounting] = useState<AdminProduct | null>(null);
-  const [tab, setTab] = useState<'stock' | 'log' | 'pieces'>('stock');
+  // Low-stock links and the product editor's "Adjust stock" open the by-model view.
+  const [tab, setTab] = useState<'sheet' | 'stock' | 'log'>(
+    params.get('low') === '1' || params.get('product') ? 'stock' : 'sheet',
+  );
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [low, setLow] = useState(params.get('low') === '1');
   const [offset, setOffset] = useState(0);
   const [adjusting, setAdjusting] = useState<AdminProduct | null>(null);
   const [serials, setSerials] = useState<AdminProduct | null>(null);
-  // Unsaved spreadsheet edits on the pieces tab; switching tabs would unmount and lose them.
-  const [dirty, setDirty] = useState(0);
-  const onDirtyChange = useCallback((changes: number) => setDirty(changes), []);
-  function switchTab(next: typeof tab) {
-    if (next === tab) return;
-    if (dirty && !window.confirm(`Discard ${dirty} unsaved inventory changes?`)) return;
-    setDirty(0);
-    setTab(next);
-  }
   const deepLinkProduct = params.get('product');
   useEffect(() => {
     const id = setTimeout(() => {
@@ -81,172 +70,153 @@ export function InventoryPage() {
   const total = products.data?.total || 0;
   return (
     <>
-      <PageHeading title="Inventory" />
+      <PageHeading title="STOCK SHEET." />
       <div className="collection-tabs" role="tablist" aria-label="Inventory views">
+        <button
+          role="tab"
+          aria-selected={tab === 'sheet'}
+          className={tab === 'sheet' ? 'active' : ''}
+          onClick={() => setTab('sheet')}
+        >
+          Every piece (SKU)
+        </button>
         <button
           role="tab"
           aria-selected={tab === 'stock'}
           className={tab === 'stock' ? 'active' : ''}
-          onClick={() => switchTab('stock')}
+          onClick={() => setTab('stock')}
         >
           Stock by model {products.data && <span>{total}</span>}
         </button>
         <button
           role="tab"
-          aria-selected={tab === 'pieces'}
-          className={tab === 'pieces' ? 'active' : ''}
-          onClick={() => switchTab('pieces')}
-        >
-          Individual pieces
-        </button>
-        <button
-          role="tab"
           aria-selected={tab === 'log'}
           className={tab === 'log' ? 'active' : ''}
-          onClick={() => switchTab('log')}
+          onClick={() => setTab('log')}
         >
           Movement log
         </button>
       </div>
-      {tab === 'pieces' ? (
-        <InventoryPieces
-          search={search}
-          searchBox={searchBox('Scan a barcode or search a model', q, setQ)}
-          onDirtyChange={onDirtyChange}
-        />
+      {tab === 'sheet' ? (
+        <StockSheet />
       ) : (
-        <div className="admin-toolbar inv-toolbar">
-          {searchBox(
-            tab === 'stock' ? 'Search code or model' : 'Search code, model or reason',
-            q,
-            setQ,
-          )}
-          <span className="inv-toolbar-meta muted">
-            {tab === 'stock' && products.data
-              ? `${total} model${total === 1 ? '' : 's'}`
-              : tab === 'log' && movements.data
-                ? `${movements.data.items.length} movements`
-                : ''}
-          </span>
-          {tab === 'stock' && (
-            <label className="check-row">
+        <>
+          <div className="admin-toolbar">
+            <div className="search-input">
+              <Search size={17} />
               <input
-                type="checkbox"
-                checked={low}
-                onChange={(event) => {
-                  setLow(event.target.checked);
-                  setOffset(0);
-                }}
+                aria-label="Search inventory"
+                placeholder={
+                  tab === 'stock' ? 'Search code or model' : 'Search code, model or reason'
+                }
+                value={q}
+                onChange={(event) => setQ(event.target.value)}
               />
-              Low stock only
-            </label>
-          )}
-        </div>
-      )}
-      {tab !== 'pieces' && (
-        <div className="panel table-panel inv-panel">
-          <div className="table-wrap inv-table-wrap">
-            {tab === 'stock' ? (
-              <table className="inv-table">
-                <thead>
-                  <tr>
-                    <th>Model</th>
-                    <th>Website stock</th>
-                    <th>Alert at</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {products.data?.items.map((product) => (
-                    <StockRow
-                      key={product.id}
-                      product={product}
-                      onAdjust={() => setAdjusting(product)}
-                      onSerials={() => setSerials(product)}
-                      onSaved={products.reload}
-                      onCount={superAdmin ? () => setCounting(product) : undefined}
-                    />
-                  ))}
-                </tbody>
-              </table>
-            ) : (
-              <table className="inv-table">
-                <thead>
-                  <tr>
-                    <th>When (IST)</th>
-                    <th>Model</th>
-                    <th>Before → After</th>
-                    <th>Reason</th>
-                    <th>Who</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {movements.data?.items.map((movement) => (
-                    <tr key={movement.id}>
-                      <td className="inv-nowrap">{dateTime(movement.at)}</td>
-                      <td className="inv-product">
-                        <span className="inv-ellipsis">{movement.name}</span>
-                      </td>
-                      <td>
-                        <b>{movement.before}</b> →{' '}
-                        <b className={movement.after < movement.before ? 'red' : 'saving'}>
-                          {movement.after}
-                        </b>
-                      </td>
-                      <td className="inv-wrap">{movement.reason}</td>
-                      <td>{movement.actor}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            </div>
+            {tab === 'stock' && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={low}
+                  onChange={(event) => {
+                    setLow(event.target.checked);
+                    setOffset(0);
+                  }}
+                />
+                Low stock only
+              </label>
             )}
           </div>
-          {(tab === 'stock' ? products : movements).loading && <p className="muted">Loading…</p>}
-          {(tab === 'stock' ? products.error : movements.error) && (
-            <Empty
-              title="This list could not be loaded"
-              detail={(tab === 'stock' ? products.error : movements.error)!.message}
-            />
+          <div className="panel table-panel">
+            <div className="table-wrap">
+              {tab === 'stock' ? (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Model</th>
+                      <th>Website stock</th>
+                      <th>Alert threshold</th>
+                      <th>Adjust</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {products.data?.items.map((product) => (
+                      <StockRow
+                        key={product.id}
+                        product={product}
+                        onAdjust={() => setAdjusting(product)}
+                        onSerials={() => setSerials(product)}
+                        onSaved={products.reload}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>When (IST)</th>
+                      <th>Model</th>
+                      <th>Before → After</th>
+                      <th>Reason</th>
+                      <th>Who</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {movements.data?.items.map((movement) => (
+                      <tr key={movement.id}>
+                        <td>{dateTime(movement.at)}</td>
+                        <td>{movement.name}</td>
+                        <td>
+                          <b>{movement.before}</b> →{' '}
+                          <b className={movement.after < movement.before ? 'red' : 'saving'}>
+                            {movement.after}
+                          </b>
+                        </td>
+                        <td>{movement.reason}</td>
+                        <td>{movement.actor}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            {(tab === 'stock' ? products : movements).loading && <p className="muted">Loading…</p>}
+            {(tab === 'stock' ? products.error : movements.error) && (
+              <Empty
+                title="This list could not be loaded"
+                detail={(tab === 'stock' ? products.error : movements.error)!.message}
+              />
+            )}
+            {tab === 'stock' && products.data && !products.data.items.length && (
+              <Empty title="Nothing matches this search" />
+            )}
+            {tab === 'log' && movements.data && !movements.data.items.length && (
+              <Empty title="No stock movements yet" />
+            )}
+          </div>
+          {tab === 'stock' && total > pageSize && (
+            <div className="cr-pager">
+              <button
+                className="btn btn-small"
+                disabled={offset === 0}
+                onClick={() => setOffset(Math.max(0, offset - pageSize))}
+              >
+                <ArrowLeft size={15} /> Previous
+              </button>
+              <span>
+                {offset + 1}–{Math.min(offset + pageSize, total)} of {total}
+              </span>
+              <button
+                className="btn btn-small"
+                disabled={offset + pageSize >= total}
+                onClick={() => setOffset(offset + pageSize)}
+              >
+                Next <ArrowRight size={15} />
+              </button>
+            </div>
           )}
-          {tab === 'stock' && products.data && !products.data.items.length && (
-            <Empty title="Nothing matches this search" />
-          )}
-          {tab === 'log' && movements.data && !movements.data.items.length && (
-            <Empty title="No stock movements yet" />
-          )}
-        </div>
-      )}
-      {tab === 'stock' && total > pageSize && (
-        <div className="cr-pager">
-          <button
-            className="btn btn-small"
-            disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - pageSize))}
-          >
-            <ArrowLeft size={15} /> Previous
-          </button>
-          <span>
-            {offset + 1}–{Math.min(offset + pageSize, total)} of {total}
-          </span>
-          <button
-            className="btn btn-small"
-            disabled={offset + pageSize >= total}
-            onClick={() => setOffset(offset + pageSize)}
-          >
-            Next <ArrowRight size={15} />
-          </button>
-        </div>
-      )}
-      {counting && (
-        <CountStock
-          product={counting}
-          onClose={() => setCounting(null)}
-          onSaved={() => {
-            setCounting(null);
-            products.reload();
-            movements.reload();
-          }}
-        />
+        </>
       )}
       {adjusting && (
         <AdjustDialog
@@ -259,13 +229,7 @@ export function InventoryPage() {
           }}
         />
       )}
-      {serials && (
-        <BarcodesDialog
-          productId={serials.id}
-          name={serials.name}
-          onClose={() => setSerials(null)}
-        />
-      )}
+      {serials && <SerialsDialog product={serials} onClose={() => setSerials(null)} />}
     </>
   );
 }
@@ -275,38 +239,29 @@ function StockRow({
   onAdjust,
   onSerials,
   onSaved,
-  onCount,
 }: {
   product: AdminProduct;
   onAdjust: () => void;
   onSerials: () => void;
   onSaved: () => void;
-  onCount?: () => void;
 }) {
   const ui = useUI();
   const { csrfToken } = useRole();
   const low = product.available <= product.lowStockThreshold;
   return (
     <tr>
-      <td className="inv-product">
-        <button
-          type="button"
-          className="inv-ellipsis link-button"
-          title="Show all barcodes"
-          onClick={onSerials}
-        >
-          {product.name}
-        </button>
-        <small className="inv-ellipsis">
+      <td>
+        <b>{product.name}</b>
+        <small>
           {product.brand} · {product.scale || '—'}
           {product.serialTracking ? ' · numbered units' : ''}
         </small>
       </td>
       <td>
-        <Badge
-          status={low ? 'failed' : 'success'}
-          label={`${product.available}${product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}`}
-        />
+        <span className={low ? 'badge status-failed' : 'badge status-success'}>
+          {product.available}
+          {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
+        </span>
       </td>
       <td>
         <input
@@ -333,7 +288,7 @@ function StockRow({
                     { lowStockThreshold: value },
                     csrfToken,
                   ),
-                `Alert for ${product.name} set to ${value}.`,
+                `Alert for ${product.sku} set to ${value}.`,
               )
               .then((ok) =>
                 ok ? onSaved() : (event.target.value = String(product.lowStockThreshold)),
@@ -350,9 +305,9 @@ function StockRow({
           >
             <SlidersHorizontal size={15} /> Adjust
           </button>
-          {onCount && (
-            <button className="btn btn-small" type="button" onClick={onCount}>
-              <ClipboardCheck size={15} /> Count stock
+          {product.serialTracking && (
+            <button className="btn btn-small" onClick={onSerials}>
+              <Barcode size={15} /> Serials
             </button>
           )}
         </div>
@@ -375,7 +330,6 @@ function AdjustDialog({
   const [delta, setDelta] = useState(1);
   const [reason, setReason] = useState('Received');
   const [note, setNote] = useState('');
-  const [serialCodes, setSerialCodes] = useState('');
   const [busy, setBusy] = useState(false);
   // One key per dialog so a double-click or retry never applies the change twice.
   const [key] = useState(newKey);
@@ -384,15 +338,6 @@ function AdjustDialog({
     event.preventDefault();
     if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 100) {
       ui.toast('Enter a change between −100 and 100, not zero.', true);
-      return;
-    }
-    const selected = serialCodes.split(/[,\n\s]+/).filter(Boolean);
-    if (
-      product.serialTracking &&
-      delta < 0 &&
-      (selected.length !== -delta || new Set(selected).size !== selected.length)
-    ) {
-      ui.toast('Scan each exact piece to remove.', true);
       return;
     }
     if (after < 0) {
@@ -409,7 +354,6 @@ function AdjustDialog({
               delta,
               reason: `${reason}${note.trim() ? `: ${note.trim()}` : ''}`,
               idempotencyKey: key,
-              ...(delta < 0 && product.serialTracking ? { serialCodes: selected } : {}),
             },
             csrfToken,
           ),
@@ -452,17 +396,6 @@ function AdjustDialog({
           Additional note
           <input maxLength={400} value={note} onChange={(event) => setNote(event.target.value)} />
         </label>
-        {product.serialTracking && delta < 0 && (
-          <label>
-            Scan exact barcodes to remove
-            <textarea
-              value={serialCodes}
-              required
-              onChange={(e) => setSerialCodes(e.target.value)}
-              placeholder="One barcode per line"
-            />
-          </label>
-        )}
         {product.serialTracking && (
           <p className="muted">
             {delta > 0
@@ -481,16 +414,67 @@ function AdjustDialog({
   );
 }
 
-function searchBox(placeholder: string, value: string, onChange: (value: string) => void) {
+function SerialsDialog({ product, onClose }: { product: AdminProduct; onClose: () => void }) {
+  const [units, setUnits] = useState<Unit[] | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    void request<{ units: Unit[] }>(`/admin/products/${product.id}/units`).then(
+      (result) => setUnits(result.units),
+      (reason: Error) => setError(reason.message),
+    );
+  }, [product.id]);
   return (
-    <div className="search-input">
-      <Search size={17} />
-      <input
-        aria-label="Search inventory"
-        placeholder={placeholder}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </div>
+    <Modal title={`Serials · ${product.name}`} onClose={onClose} className="wide-modal">
+      <p className="muted">
+        Each physical car has its own printable label. Showing up to 500 units.
+      </p>
+      {error && <p className="form-error">{error}</p>}
+      {!units && !error && <p className="muted">Loading…</p>}
+      {units && !units.length && (
+        <Empty title="No numbered units yet" detail="Add stock to create them." />
+      )}
+      {units && units.length > 0 && (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Serial</th>
+                <th>State</th>
+                <th>Label</th>
+              </tr>
+            </thead>
+            <tbody>
+              {units.map((unit) => (
+                <tr key={unit.id}>
+                  <td>{unit.serialCode}</td>
+                  <td>
+                    <Badge
+                      status={
+                        unit.state === 'available'
+                          ? 'live'
+                          : unit.state === 'sold'
+                            ? 'delivered'
+                            : 'pending'
+                      }
+                      label={unit.state}
+                    />
+                  </td>
+                  <td>
+                    <a
+                      className="text-link"
+                      href={`${apiBase}/admin/units/${unit.id}/label.svg`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Print label
+                    </a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Modal>
   );
 }

@@ -427,7 +427,7 @@ export function AccountPage() {
           {link('/account/security', 'Security', <ShieldCheck size={17} />, current === 'security')}
           {!customer && (
             <Link to={teamHome(user)}>
-              <LayoutDashboard size={17} /> Admin panel
+              <LayoutDashboard size={17} /> Control room
             </Link>
           )}
           <button onClick={signOut} disabled={busy}>
@@ -657,11 +657,6 @@ export function AddressFields({
           value={value.postalCode}
           onChange={(event) => set('postalCode', event.target.value.replace(/\D/g, ''))}
         />
-      </label>
-      <label>
-        Country
-        <input value="India" readOnly aria-readonly="true" />
-        <small>Only Indian delivery addresses are supported.</small>
       </label>
     </div>
   );

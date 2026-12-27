@@ -1,16 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { ServerConfig } from '../config.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
-import { RazorpayClient } from './razorpay.js';
-import {
-  customFieldsSchema,
-  registerSheetColumns,
-  splitCustomFields,
-  writeAudit,
-} from './finance-sheets.js';
+import { RazorpayClient, type RazorpayRefund } from './razorpay.js';
 
 type LoyaltyPolicy = {
   id: string;
@@ -21,8 +15,6 @@ type LoyaltyPolicy = {
   active: boolean;
   created_at: Date;
   activated_at: Date | null;
-  name?: string | null;
-  custom_fields?: Record<string, string>;
 };
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
@@ -39,8 +31,6 @@ function exposePolicy(row: LoyaltyPolicy) {
     active: row.active,
     createdAt: row.created_at,
     activatedAt: row.activated_at,
-    name: row.name ?? null,
-    customFields: row.custom_fields ?? {},
   };
 }
 
@@ -49,6 +39,116 @@ const idParams = {
   required: ['id'],
   properties: { id: { type: 'string', format: 'uuid' } },
 } as const;
+
+type RefundSettlement = {
+  orderId: string;
+  customerId: string;
+  refundId: string;
+  actorId: string;
+  note: string;
+};
+
+/** How long a source refund may stay unconfirmed before Refresh treats it as never sent. */
+export const unconfirmedRefundGraceMs = 10 * 60 * 1000;
+
+/** Razorpay receipt derived from the request's idempotency key, identical on every retry. */
+export function refundReceipt(idempotencyKey: string) {
+  return `tk_${idempotencyKey.replaceAll('-', '')}`;
+}
+
+/**
+ * Once confirmed refunds cover the whole order: mark it refunded and reverse its loyalty and
+ * wallet effects. Every write is keyed by source_key, so repeating it is harmless.
+ */
+async function settleFullRefund(client: PoolClient, s: RefundSettlement) {
+  const totals = await client.query<{ refunded: number; total_paise: number }>(
+    `SELECT COALESCE(SUM(r.amount_paise) FILTER (WHERE r.status='succeeded'),0)::integer AS refunded,
+      o.total_paise FROM commerce_orders o LEFT JOIN commerce_refunds r ON r.order_id=o.id
+     WHERE o.id=$1 GROUP BY o.total_paise`,
+    [s.orderId],
+  );
+  if (!totals.rowCount || totals.rows[0].refunded !== totals.rows[0].total_paise) return;
+  await client.query("UPDATE commerce_orders SET status='refunded',updated_at=now() WHERE id=$1", [
+    s.orderId,
+  ]);
+  await client.query(
+    `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
+     VALUES($1,$2,'refunded',$3,$4,$5)
+     ON CONFLICT (source_key) DO NOTHING`,
+    [randomUUID(), s.orderId, s.note, s.actorId, `refund:${s.refundId}`],
+  );
+  const reversals: [kind: string, having: string, reason: string, suffix: string][] = [
+    ['earn', 'SUM(points)>0', 'Reversed after full refund', 'loyalty'],
+    ['redeem', 'SUM(points)<0', 'Restored after full refund', 'redeem'],
+  ];
+  for (const [kind, having, reason, suffix] of reversals)
+    await client.query(
+      `INSERT INTO commerce_loyalty_entries
+        (id,customer_id,order_id,points,kind,reason,source_key,created_by)
+       SELECT $2,$3,$1,-SUM(points)::integer,'reversal',$6,$4,$5
+         FROM commerce_loyalty_entries
+        WHERE order_id=$1 AND kind=$7 HAVING ${having}
+       ON CONFLICT (source_key) DO NOTHING`,
+      [
+        s.orderId,
+        randomUUID(),
+        s.customerId,
+        `refund:${s.refundId}:${suffix}`,
+        s.actorId,
+        reason,
+        kind,
+      ],
+    );
+  await client.query(
+    `INSERT INTO commerce_wallet_entries
+      (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
+     SELECT $2,$3,$1,-SUM(amount_paise)::integer,'reversal','Restored after full refund',$4,$5
+       FROM commerce_wallet_entries
+      WHERE order_id=$1 AND kind='checkout' HAVING SUM(amount_paise)<0
+     ON CONFLICT (source_key) DO NOTHING`,
+    [s.orderId, randomUUID(), s.customerId, `refund:${s.refundId}:wallet`, s.actorId],
+  );
+}
+
+/** Stores Razorpay's answer for a processing refund and settles the order once it succeeded. */
+async function recordProviderRefund(
+  pool: Pool,
+  refundId: string,
+  provider: RazorpayRefund,
+  s: Omit<RefundSettlement, 'refundId'>,
+) {
+  const next =
+    provider.status === 'processed'
+      ? 'succeeded'
+      : provider.status === 'failed'
+        ? 'failed'
+        : 'processing';
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query<{ status: 'processing' | 'succeeded' | 'failed' }>(
+      'SELECT status FROM commerce_refunds WHERE id=$1 FOR UPDATE',
+      [refundId],
+    );
+    let final = locked.rows[0].status;
+    if (final === 'processing') {
+      await client.query(
+        `UPDATE commerce_refunds SET status=$2,provider_refund_id=COALESCE(provider_refund_id,$3),
+          completed_at=CASE WHEN $2 IN ('succeeded','failed') THEN now() END WHERE id=$1`,
+        [refundId, next, provider.id],
+      );
+      final = next;
+    }
+    if (final === 'succeeded') await settleFullRefund(client, { ...s, refundId });
+    await client.query('COMMIT');
+    return final;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 
 export async function registerFinanceRoutes(
   app: FastifyInstance,
@@ -116,55 +216,31 @@ export async function registerFinanceRoutes(
         amountPaise: row.amount_paise,
         method: row.method,
         status: row.status,
-        reason: row.reason ?? '',
+        reason: row.reason,
         createdAt: row.created_at,
         completedAt: row.completed_at,
       })),
     });
   });
 
-  registerSheetColumns(app, pool, auth, {
-    sheet: 'loyalty',
-    path: '/api/admin/loyalty-columns',
-    builtin: ['earn', 'value', 'minimum', 'maximum', 'status', 'created'],
-    table: 'commerce_loyalty_policies',
-    label: 'loyalty',
-  });
-  registerSheetColumns(app, pool, auth, {
-    sheet: 'refunds',
-    path: '/api/admin/refund-columns',
-    builtin: ['order', 'collector', 'amount', 'method', 'status', 'reason', 'created'],
-    table: 'commerce_refunds',
-    label: 'refunds',
-  });
-
   app.get(
     '/api/admin/loyalty-policies',
     { schema: { tags: ['Admin loyalty'] } },
     async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
-        return reply;
+      if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
       const result = await pool.query<LoyaltyPolicy>(
-        'SELECT * FROM commerce_loyalty_policies ORDER BY created_at DESC,id DESC LIMIT 200',
+        'SELECT * FROM commerce_loyalty_policies ORDER BY created_at DESC,id DESC LIMIT 100',
       );
-      return reply
-        .header('Cache-Control', 'no-store')
-        .send({ items: result.rows.map(exposePolicy) });
+      return { items: result.rows.map(exposePolicy) };
     },
   );
 
-  const nullableName = { anyOf: [{ type: 'null' }, { type: 'string', maxLength: 100 }] } as const;
-  const nullableMax = {
-    anyOf: [{ type: 'null' }, { type: 'integer', minimum: 1, maximum: 2147483647 }],
-  } as const;
   app.post<{
     Body: {
-      name?: string | null;
-      earnPointsPer100Rupees?: number | null;
+      earnPointsPer100Rupees: number;
       redeemPaisePerPoint: number;
-      minimumRedeemPoints?: number | null;
+      minimumRedeemPoints?: number;
       maximumRedeemPoints?: number | null;
-      customFields?: Record<string, string>;
     };
   }>(
     '/api/admin/loyalty-policies',
@@ -174,18 +250,14 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['redeemPaisePerPoint'],
+          required: ['earnPointsPer100Rupees', 'redeemPaisePerPoint'],
           properties: {
-            name: nullableName,
-            earnPointsPer100Rupees: {
-              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 100000 }],
-            },
+            earnPointsPer100Rupees: { type: 'integer', minimum: 0, maximum: 100000 },
             redeemPaisePerPoint: { type: 'integer', minimum: 1, maximum: 100000 },
-            minimumRedeemPoints: {
-              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 2147483647 }],
+            minimumRedeemPoints: { type: 'integer', minimum: 0, maximum: 2147483647 },
+            maximumRedeemPoints: {
+              anyOf: [{ type: 'integer', minimum: 1, maximum: 2147483647 }, { type: 'null' }],
             },
-            maximumRedeemPoints: nullableMax,
-            customFields: customFieldsSchema,
           },
         },
       },
@@ -200,202 +272,21 @@ export async function registerFinanceRoutes(
         b.maximumRedeemPoints < (b.minimumRedeemPoints || 0)
       )
         return fail(reply, 400, 'INVALID_POLICY', 'Maximum points must meet the minimum.');
-      let custom: Record<string, string>;
-      try {
-        custom = (await splitCustomFields(pool, 'loyalty', b.customFields)).set;
-      } catch (error) {
-        return fail(reply, 400, 'UNKNOWN_COLUMN', (error as Error).message);
-      }
-      const id = randomUUID();
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const result = await client.query<LoyaltyPolicy>(
-          `INSERT INTO commerce_loyalty_policies
+      const result = await pool.query<LoyaltyPolicy>(
+        `INSERT INTO commerce_loyalty_policies
           (id,earn_points_per_100_rupees,redeem_paise_per_point,minimum_redeem_points,
-           maximum_redeem_points,created_by,name,custom_fields)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-          [
-            id,
-            b.earnPointsPer100Rupees ?? 0,
-            b.redeemPaisePerPoint,
-            b.minimumRedeemPoints || 0,
-            b.maximumRedeemPoints ?? null,
-            session.user.id,
-            b.name?.trim() || null,
-            JSON.stringify(custom),
-          ],
-        );
-        await writeAudit(client, session.user.id, 'loyalty_policy.created', id, request.id, {
-          earnPointsPer100Rupees: b.earnPointsPer100Rupees ?? 0,
-          redeemPaisePerPoint: b.redeemPaisePerPoint,
-        });
-        await client.query('COMMIT');
-        return reply.code(201).send({ policy: exposePolicy(result.rows[0]) });
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
-    },
-  );
-
-  // Edits a loyalty rule in place (even the active one); old and new values are audit-logged.
-  app.patch<{
-    Params: { id: string };
-    Body: {
-      name?: string | null;
-      earnPointsPer100Rupees?: number;
-      redeemPaisePerPoint?: number;
-      minimumRedeemPoints?: number | null;
-      maximumRedeemPoints?: number | null;
-      customFields?: Record<string, string>;
-    };
-  }>(
-    '/api/admin/loyalty-policies/:id',
-    {
-      schema: {
-        tags: ['Admin loyalty'],
-        params: idParams,
-        body: {
-          type: 'object',
-          additionalProperties: false,
-          minProperties: 1,
-          properties: {
-            name: nullableName,
-            earnPointsPer100Rupees: { type: 'integer', minimum: 0, maximum: 100000 },
-            redeemPaisePerPoint: { type: 'integer', minimum: 1, maximum: 100000 },
-            minimumRedeemPoints: {
-              anyOf: [{ type: 'null' }, { type: 'integer', minimum: 0, maximum: 2147483647 }],
-            },
-            maximumRedeemPoints: nullableMax,
-            customFields: customFieldsSchema,
-          },
-        },
-      },
-    },
-    async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
-      if (!session) return reply;
-      const b = request.body;
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const found = await client.query<LoyaltyPolicy>(
-          'SELECT * FROM commerce_loyalty_policies WHERE id=$1 FOR UPDATE',
-          [request.params.id],
-        );
-        if (!found.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'POLICY_NOT_FOUND', 'Loyalty policy not found.');
-        }
-        const c = found.rows[0];
-        const next = {
-          earn: b.earnPointsPer100Rupees ?? c.earn_points_per_100_rupees,
-          value: b.redeemPaisePerPoint ?? c.redeem_paise_per_point,
-          minimum:
-            b.minimumRedeemPoints === undefined
-              ? c.minimum_redeem_points
-              : (b.minimumRedeemPoints ?? 0),
-          maximum:
-            b.maximumRedeemPoints === undefined ? c.maximum_redeem_points : b.maximumRedeemPoints,
-        };
-        if (next.maximum !== null && next.maximum < next.minimum) {
-          await client.query('ROLLBACK');
-          return fail(reply, 400, 'INVALID_POLICY', 'Maximum points must meet the minimum.');
-        }
-        const { set, clear } = await splitCustomFields(client, 'loyalty', b.customFields);
-        const result = await client.query<LoyaltyPolicy>(
-          `UPDATE commerce_loyalty_policies SET earn_points_per_100_rupees=$2,
-             redeem_paise_per_point=$3,minimum_redeem_points=$4,maximum_redeem_points=$5,name=$6,
-             custom_fields=(custom_fields - $7::text[]) || $8::jsonb
-           WHERE id=$1 RETURNING *`,
-          [
-            request.params.id,
-            next.earn,
-            next.value,
-            next.minimum,
-            next.maximum,
-            b.name === undefined ? (c.name ?? null) : b.name?.trim() || null,
-            clear,
-            JSON.stringify(set),
-          ],
-        );
-        await writeAudit(client, session.user.id, 'loyalty_policy.updated', c.id, request.id, {
-          active: c.active,
-          before: {
-            earn: c.earn_points_per_100_rupees,
-            value: c.redeem_paise_per_point,
-            minimum: c.minimum_redeem_points,
-            maximum: c.maximum_redeem_points,
-          },
-          after: next,
-          set,
-          clear,
-        });
-        await client.query('COMMIT');
-        return { policy: exposePolicy(result.rows[0]) };
-      } catch (error) {
-        await client.query('ROLLBACK');
-        const known = error as Error & { httpStatus?: number };
-        if (known.httpStatus) return fail(reply, known.httpStatus, 'UNKNOWN_COLUMN', known.message);
-        throw error;
-      } finally {
-        client.release();
-      }
-    },
-  );
-
-  // An inactive loyalty rule can be deleted (customers' balances are ledger entries, not rules).
-  app.delete<{ Params: { id: string } }>(
-    '/api/admin/loyalty-policies/:id',
-    { schema: { tags: ['Admin loyalty'], params: idParams } },
-    async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
-      if (!session) return reply;
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const found = await client.query<LoyaltyPolicy>(
-          'SELECT * FROM commerce_loyalty_policies WHERE id=$1 FOR UPDATE',
-          [request.params.id],
-        );
-        if (!found.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'POLICY_NOT_FOUND', 'Loyalty policy not found.');
-        }
-        if (found.rows[0].active) {
-          await client.query('ROLLBACK');
-          return fail(
-            reply,
-            409,
-            'POLICY_IN_USE',
-            'This rule is live. Activate another rule first, then delete this one.',
-          );
-        }
-        await client.query('DELETE FROM commerce_loyalty_policies WHERE id=$1', [
-          request.params.id,
-        ]);
-        await writeAudit(
-          client,
+           maximum_redeem_points,created_by)
+         VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [
+          randomUUID(),
+          b.earnPointsPer100Rupees,
+          b.redeemPaisePerPoint,
+          b.minimumRedeemPoints || 0,
+          b.maximumRedeemPoints ?? null,
           session.user.id,
-          'loyalty_policy.deleted',
-          request.params.id,
-          request.id,
-          {
-            earn: found.rows[0].earn_points_per_100_rupees,
-            value: found.rows[0].redeem_paise_per_point,
-          },
-        );
-        await client.query('COMMIT');
-        return { deleted: true };
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
+        ],
+      );
+      return reply.code(201).send({ policy: exposePolicy(result.rows[0]) });
     },
   );
 
@@ -422,14 +313,6 @@ export async function registerFinanceRoutes(
           'UPDATE commerce_loyalty_policies SET active=true,activated_at=now() WHERE id=$1 RETURNING *',
           [request.params.id],
         );
-        await writeAudit(
-          client,
-          session.user.id,
-          'loyalty_policy.activated',
-          request.params.id,
-          request.id,
-          {},
-        );
         await client.query('COMMIT');
         return { policy: exposePolicy(result.rows[0]) };
       } catch (error) {
@@ -445,7 +328,7 @@ export async function registerFinanceRoutes(
     Body: {
       customerId: string;
       points: number;
-      reason?: string;
+      reason: string;
       idempotencyKey: string;
     };
   }>(
@@ -456,7 +339,7 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['customerId', 'points', 'idempotencyKey'],
+          required: ['customerId', 'points', 'reason', 'idempotencyKey'],
           properties: {
             customerId: { type: 'string', format: 'uuid' },
             points: {
@@ -465,7 +348,7 @@ export async function registerFinanceRoutes(
               maximum: 2147483647,
               not: { const: 0 },
             },
-            reason: { type: 'string', maxLength: 500 },
+            reason: { type: 'string', minLength: 3, maxLength: 500 },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -475,10 +358,8 @@ export async function registerFinanceRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
       const b = request.body;
-      const client = await pool.connect();
       try {
-        await client.query('BEGIN');
-        const result = await client.query(
+        const result = await pool.query(
           `INSERT INTO commerce_loyalty_entries
             (id,customer_id,points,kind,reason,source_key,created_by)
            VALUES($1,$2,$3,'adjustment',$4,$5,$6) RETURNING id,created_at`,
@@ -486,27 +367,16 @@ export async function registerFinanceRoutes(
             randomUUID(),
             b.customerId,
             b.points,
-            b.reason?.trim() || null,
+            b.reason.trim(),
             `adjustment:${b.idempotencyKey}`,
             session.user.id,
           ],
         );
-        await writeAudit(client, session.user.id, 'loyalty.adjusted', b.customerId, request.id, {
-          points: b.points,
-          reason: b.reason?.trim() || null,
-          entryId: result.rows[0].id,
-        });
-        await client.query('COMMIT');
         return reply.code(201).send({ entry: result.rows[0] });
       } catch (error) {
-        await client.query('ROLLBACK');
-        const code = (error as { code?: string }).code;
-        if (code === '23505')
+        if ((error as { code?: string }).code === '23505')
           return fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This adjustment was already submitted.');
-        if (code === '23503') return fail(reply, 404, 'CUSTOMER_NOT_FOUND', 'Customer not found.');
         throw error;
-      } finally {
-        client.release();
       }
     },
   );
@@ -515,7 +385,7 @@ export async function registerFinanceRoutes(
     Body: {
       customerId: string;
       amountPaise: number;
-      reason?: string;
+      reason: string;
       idempotencyKey: string;
     };
   }>(
@@ -526,7 +396,7 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['customerId', 'amountPaise', 'idempotencyKey'],
+          required: ['customerId', 'amountPaise', 'reason', 'idempotencyKey'],
           properties: {
             customerId: { type: 'string', format: 'uuid' },
             amountPaise: {
@@ -535,7 +405,7 @@ export async function registerFinanceRoutes(
               maximum: 2147483647,
               not: { const: 0 },
             },
-            reason: { type: 'string', maxLength: 500 },
+            reason: { type: 'string', minLength: 3, maxLength: 500 },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -553,10 +423,8 @@ export async function registerFinanceRoutes(
         if (balance.rows[0].balance + b.amountPaise < 0)
           return fail(reply, 409, 'INSUFFICIENT_CREDIT', 'The wallet cannot become negative.');
       }
-      const client = await pool.connect();
       try {
-        await client.query('BEGIN');
-        const result = await client.query(
+        const result = await pool.query(
           `INSERT INTO commerce_wallet_entries
             (id,customer_id,amount_paise,kind,reason,source_key,created_by)
            VALUES($1,$2,$3,'adjustment',$4,$5,$6) RETURNING id,created_at`,
@@ -564,27 +432,16 @@ export async function registerFinanceRoutes(
             randomUUID(),
             b.customerId,
             b.amountPaise,
-            b.reason?.trim() || null,
+            b.reason.trim(),
             `adjustment:${b.idempotencyKey}`,
             session.user.id,
           ],
         );
-        await writeAudit(client, session.user.id, 'wallet.adjusted', b.customerId, request.id, {
-          amountPaise: b.amountPaise,
-          reason: b.reason?.trim() || null,
-          entryId: result.rows[0].id,
-        });
-        await client.query('COMMIT');
         return reply.code(201).send({ entry: result.rows[0] });
       } catch (error) {
-        await client.query('ROLLBACK');
-        const code = (error as { code?: string }).code;
-        if (code === '23505')
+        if ((error as { code?: string }).code === '23505')
           return fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This adjustment was already submitted.');
-        if (code === '23503') return fail(reply, 404, 'CUSTOMER_NOT_FOUND', 'Customer not found.');
         throw error;
-      } finally {
-        client.release();
       }
     },
   );
@@ -593,140 +450,18 @@ export async function registerFinanceRoutes(
     if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
       return reply;
     const result = await pool.query(
-      `SELECT r.*,u.email,u.name AS customer_name,o.order_number
-         FROM commerce_refunds r JOIN identity_users u ON u.id=r.customer_id
-         JOIN commerce_orders o ON o.id=r.order_id
-       ORDER BY r.created_at DESC,r.id DESC LIMIT 500`,
+      `SELECT r.*,u.email FROM commerce_refunds r JOIN identity_users u ON u.id=r.customer_id
+       ORDER BY r.created_at DESC,r.id DESC LIMIT 200`,
     );
-    return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
+    return { items: result.rows };
   });
-
-  // The owner's own columns on a refund row. Amounts, methods and statuses never change here.
-  app.patch<{ Params: { id: string }; Body: { customFields: Record<string, string> } }>(
-    '/api/admin/refunds/:id',
-    {
-      schema: {
-        tags: ['Admin refunds'],
-        params: idParams,
-        body: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['customFields'],
-          properties: { customFields: customFieldsSchema },
-        },
-      },
-    },
-    async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
-      if (!session) return reply;
-      let parts;
-      try {
-        parts = await splitCustomFields(pool, 'refunds', request.body.customFields);
-      } catch (error) {
-        return fail(reply, 400, 'UNKNOWN_COLUMN', (error as Error).message);
-      }
-      const result = await pool.query<{ custom_fields: Record<string, string> }>(
-        `UPDATE commerce_refunds SET custom_fields=(custom_fields - $2::text[]) || $3::jsonb
-         WHERE id=$1 RETURNING custom_fields`,
-        [request.params.id, parts.clear, JSON.stringify(parts.set)],
-      );
-      if (!result.rowCount) return fail(reply, 404, 'REFUND_NOT_FOUND', 'Refund not found.');
-      await writeAudit(
-        pool,
-        session.user.id,
-        'refund.notes_updated',
-        request.params.id,
-        request.id,
-        parts,
-      );
-      return { saved: true, customFields: result.rows[0].custom_fields };
-    },
-  );
-
-  // One row per collector with the points and store credit they hold now (view for admins).
-  app.get<{ Querystring: { q?: string } }>(
-    '/api/admin/finance-balances',
-    {
-      schema: {
-        tags: ['Admin finance'],
-        querystring: {
-          type: 'object',
-          additionalProperties: false,
-          properties: { q: { type: 'string', maxLength: 200 } },
-        },
-      },
-    },
-    async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
-        return reply;
-      const query = request.query.q?.trim() || '';
-      const result = await pool.query(
-        `SELECT u.id,u.name,u.email,
-           COALESCE((SELECT SUM(points) FROM commerce_loyalty_entries WHERE customer_id=u.id),0)::integer AS points,
-           COALESCE((SELECT SUM(amount_paise) FROM commerce_wallet_entries WHERE customer_id=u.id),0)::integer AS wallet_paise
-         FROM identity_users u
-         WHERE u.role='customer' AND u.disabled_at IS NULL
-           AND ($1='' OR u.name ILIKE '%' || $1 || '%' OR u.email ILIKE '%' || $1 || '%')
-         ORDER BY u.name,u.email LIMIT 300`,
-        [query],
-      );
-      return reply.header('Cache-Control', 'no-store').send({
-        items: result.rows.map((row) => ({
-          id: row.id,
-          name: row.name,
-          email: row.email,
-          points: row.points,
-          walletPaise: row.wallet_paise,
-        })),
-      });
-    },
-  );
-
-  // Every points and store-credit ledger entry, newest first. The ledger is append-only.
-  app.get(
-    '/api/admin/finance-ledger',
-    { schema: { tags: ['Admin finance'] } },
-    async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, ['admin', 'super_admin'])))
-        return reply;
-      const result = await pool.query(
-        `SELECT * FROM (
-           SELECT l.id,'points' AS ledger,l.points AS amount,l.kind,l.reason,l.created_at,
-                  u.name,u.email,o.order_number,a.email AS by_email
-             FROM commerce_loyalty_entries l JOIN identity_users u ON u.id=l.customer_id
-             LEFT JOIN commerce_orders o ON o.id=l.order_id
-             LEFT JOIN identity_users a ON a.id=l.created_by
-           UNION ALL
-           SELECT w.id,'credit',w.amount_paise,w.kind,w.reason,w.created_at,
-                  u.name,u.email,o.order_number,a.email
-             FROM commerce_wallet_entries w JOIN identity_users u ON u.id=w.customer_id
-             LEFT JOIN commerce_orders o ON o.id=w.order_id
-             LEFT JOIN identity_users a ON a.id=w.created_by
-         ) entries ORDER BY created_at DESC,id DESC LIMIT 500`,
-      );
-      return reply.header('Cache-Control', 'no-store').send({
-        items: result.rows.map((row) => ({
-          id: row.id,
-          ledger: row.ledger,
-          amount: row.amount,
-          kind: row.kind,
-          reason: row.reason,
-          createdAt: row.created_at,
-          name: row.name,
-          email: row.email,
-          orderNumber: row.order_number,
-          byEmail: row.by_email,
-        })),
-      });
-    },
-  );
 
   app.post<{
     Body: {
       orderId: string;
       amountPaise: number;
       method: 'store_credit' | 'source';
-      reason?: string;
+      reason: string;
       idempotencyKey: string;
     };
   }>(
@@ -737,12 +472,12 @@ export async function registerFinanceRoutes(
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['orderId', 'amountPaise', 'method', 'idempotencyKey'],
+          required: ['orderId', 'amountPaise', 'method', 'reason', 'idempotencyKey'],
           properties: {
             orderId: { type: 'string', format: 'uuid' },
             amountPaise: { type: 'integer', minimum: 1, maximum: 2147483647 },
             method: { type: 'string', enum: ['store_credit', 'source'] },
-            reason: { type: 'string', maxLength: 500 },
+            reason: { type: 'string', minLength: 3, maxLength: 500 },
             idempotencyKey: { type: 'string', format: 'uuid' },
           },
         },
@@ -755,8 +490,16 @@ export async function registerFinanceRoutes(
       ]);
       if (!session) return reply;
       const b = request.body;
-      const reason = b.reason?.trim() || null;
+      const conflict = () =>
+        fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This refund was already submitted.');
       const client = await pool.connect();
+      let pending: {
+        refundId: string;
+        paymentId: string;
+        keyId: string;
+        keySecret: string;
+        customerId: string;
+      };
       try {
         await client.query('BEGIN');
         const order = await client.query<{
@@ -774,6 +517,16 @@ export async function registerFinanceRoutes(
             httpStatus: 404,
             publicCode: 'ORDER_NOT_FOUND',
           });
+        // A retry waits on the order lock above, so it always sees the first attempt's row here
+        // and never reaches the payment provider a second time.
+        const replay = await client.query(
+          'SELECT 1 FROM commerce_refunds WHERE idempotency_key=$1',
+          [b.idempotencyKey],
+        );
+        if (replay.rowCount) {
+          await client.query('ROLLBACK');
+          return conflict();
+        }
         if (
           !['paid', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'refunded'].includes(
             order.rows[0].status,
@@ -793,40 +546,23 @@ export async function registerFinanceRoutes(
             httpStatus: 409,
             publicCode: 'REFUND_TOO_LARGE',
           });
+        if (
+          b.method === 'source' &&
+          (!order.rows[0].gateway_payment_id || !config.razorpayKeyId || !config.razorpayKeySecret)
+        )
+          throw Object.assign(new Error('Source refunds are not configured.'), {
+            httpStatus: 503,
+            publicCode: 'REFUNDS_NOT_CONFIGURED',
+          });
         const refundId = randomUUID();
-        let providerRefundId: string | null = null;
-        let status: 'processing' | 'succeeded' | 'failed' = 'succeeded';
-        if (b.method === 'source') {
-          if (
-            !order.rows[0].gateway_payment_id ||
-            !config.razorpayKeyId ||
-            !config.razorpayKeySecret
-          )
-            throw Object.assign(new Error('Source refunds are not configured.'), {
-              httpStatus: 503,
-              publicCode: 'REFUNDS_NOT_CONFIGURED',
-            });
-          const provider = await new RazorpayClient(
-            { keyId: config.razorpayKeyId, keySecret: config.razorpayKeySecret },
-            transport,
-          ).createRefund(
-            order.rows[0].gateway_payment_id,
-            b.amountPaise,
-            `tk_${refundId.replaceAll('-', '')}`,
-          );
-          providerRefundId = provider.id;
-          status =
-            provider.status === 'processed'
-              ? 'succeeded'
-              : provider.status === 'failed'
-                ? 'failed'
-                : 'processing';
-        }
+        // Source refunds are recorded as "processing" and committed BEFORE the provider is called,
+        // so a lost response or a failed commit can never leave an unrecorded provider refund.
+        const status = b.method === 'store_credit' ? 'succeeded' : 'processing';
         await client.query(
           `INSERT INTO commerce_refunds
             (id,order_id,customer_id,amount_paise,method,status,reason,provider_refund_id,
              idempotency_key,created_by,completed_at)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CASE WHEN $6='succeeded' THEN now() END)`,
+           VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,CASE WHEN $6='succeeded' THEN now() END)`,
           [
             refundId,
             b.orderId,
@@ -834,20 +570,12 @@ export async function registerFinanceRoutes(
             b.amountPaise,
             b.method,
             status,
-            reason,
-            providerRefundId,
+            b.reason.trim(),
             b.idempotencyKey,
             session.user.id,
           ],
         );
-        await writeAudit(client, session.user.id, 'refund.created', refundId, request.id, {
-          orderId: b.orderId,
-          amountPaise: b.amountPaise,
-          method: b.method,
-          status,
-          reason,
-        });
-        if (b.method === 'store_credit')
+        if (b.method === 'store_credit') {
           await client.query(
             `INSERT INTO commerce_wallet_entries
               (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
@@ -857,78 +585,34 @@ export async function registerFinanceRoutes(
               order.rows[0].customer_id,
               b.orderId,
               b.amountPaise,
-              reason,
+              b.reason.trim(),
               `refund:${refundId}`,
               session.user.id,
             ],
           );
-        if (
-          status === 'succeeded' &&
-          prior.rows[0].total + b.amountPaise === order.rows[0].total_paise
-        ) {
-          await client.query(
-            "UPDATE commerce_orders SET status='refunded',updated_at=now() WHERE id=$1",
-            [b.orderId],
-          );
-          await client.query(
-            `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
-             VALUES($1,$2,'refunded',$3,$4,$5)`,
-            [randomUUID(), b.orderId, reason ?? '', session.user.id, `refund:${refundId}`],
-          );
-          await client.query(
-            `INSERT INTO commerce_loyalty_entries
-              (id,customer_id,order_id,points,kind,reason,source_key,created_by)
-             SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Reversed after full refund',$4,$5
-               FROM commerce_loyalty_entries
-              WHERE order_id=$1 AND kind='earn' HAVING SUM(points)>0
-             ON CONFLICT (source_key) DO NOTHING`,
-            [
-              b.orderId,
-              randomUUID(),
-              order.rows[0].customer_id,
-              `refund:${refundId}:loyalty`,
-              session.user.id,
-            ],
-          );
-          await client.query(
-            `INSERT INTO commerce_loyalty_entries
-              (id,customer_id,order_id,points,kind,reason,source_key,created_by)
-             SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Restored after full refund',$4,$5
-               FROM commerce_loyalty_entries
-              WHERE order_id=$1 AND kind='redeem' HAVING SUM(points)<0
-             ON CONFLICT (source_key) DO NOTHING`,
-            [
-              b.orderId,
-              randomUUID(),
-              order.rows[0].customer_id,
-              `refund:${refundId}:redeem`,
-              session.user.id,
-            ],
-          );
-          await client.query(
-            `INSERT INTO commerce_wallet_entries
-              (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
-             SELECT $2,$3,$1,-SUM(amount_paise)::integer,'reversal','Restored after full refund',$4,$5
-               FROM commerce_wallet_entries
-              WHERE order_id=$1 AND kind='checkout' HAVING SUM(amount_paise)<0
-             ON CONFLICT (source_key) DO NOTHING`,
-            [
-              b.orderId,
-              randomUUID(),
-              order.rows[0].customer_id,
-              `refund:${refundId}:wallet`,
-              session.user.id,
-            ],
-          );
+          await settleFullRefund(client, {
+            orderId: b.orderId,
+            customerId: order.rows[0].customer_id,
+            refundId,
+            actorId: session.user.id,
+            note: b.reason.trim(),
+          });
+          await client.query('COMMIT');
+          return reply.code(201).send({
+            refund: { id: refundId, status, method: b.method, providerRefundId: null },
+          });
         }
         await client.query('COMMIT');
-        return reply
-          .code(201)
-          .send({ refund: { id: refundId, status, method: b.method, providerRefundId } });
+        pending = {
+          refundId,
+          paymentId: order.rows[0].gateway_payment_id!,
+          keyId: config.razorpayKeyId!,
+          keySecret: config.razorpayKeySecret!,
+          customerId: order.rows[0].customer_id,
+        };
       } catch (error) {
         await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505')
-          return fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This refund was already submitted.');
+        if ((error as { code?: string }).code === '23505') return conflict();
         const known = error as Error & { httpStatus?: number; publicCode?: string };
         if (known.httpStatus)
           return fail(reply, known.httpStatus, known.publicCode || 'REFUND_FAILED', known.message);
@@ -942,6 +626,52 @@ export async function registerFinanceRoutes(
       } finally {
         client.release();
       }
+
+      let provider;
+      try {
+        provider = await new RazorpayClient(
+          { keyId: pending.keyId, keySecret: pending.keySecret },
+          transport,
+        ).createRefund(pending.paymentId, b.amountPaise, refundReceipt(b.idempotencyKey));
+      } catch (error) {
+        const providerStatus = (error as { providerStatus?: number }).providerStatus;
+        if (providerStatus && providerStatus >= 400 && providerStatus < 500) {
+          // Razorpay definitely refused it: nothing was refunded, so release the amount.
+          await pool.query(
+            `UPDATE commerce_refunds SET status='failed',completed_at=now()
+              WHERE id=$1 AND status='processing'`,
+            [pending.refundId],
+          );
+          return fail(reply, 502, 'REFUND_REJECTED', 'Razorpay rejected this refund.');
+        }
+        // No answer: the refund may or may not exist at Razorpay. Keep it "processing" so the
+        // amount stays reserved, and let Refresh reconcile it by receipt.
+        request.log.error({ err: error }, 'Refund outcome unknown');
+        return reply.code(202).send({
+          refund: {
+            id: pending.refundId,
+            status: 'processing',
+            method: b.method,
+            providerRefundId: null,
+          },
+          warning:
+            'Razorpay did not confirm this refund. Use Refresh to check it; do not submit a new refund.',
+        });
+      }
+      const outcome = await recordProviderRefund(pool, pending.refundId, provider, {
+        customerId: pending.customerId,
+        orderId: b.orderId,
+        actorId: session.user.id,
+        note: b.reason.trim(),
+      });
+      return reply.code(201).send({
+        refund: {
+          id: pending.refundId,
+          status: outcome,
+          method: b.method,
+          providerRefundId: provider.id,
+        },
+      });
     },
   );
 
@@ -965,23 +695,35 @@ export async function registerFinanceRoutes(
         status: string;
         provider_refund_id: string | null;
         gateway_payment_id: string | null;
+        idempotency_key: string;
+        created_at: Date;
       }>(
         `SELECT r.id,r.order_id,r.customer_id,r.amount_paise,r.method,r.status,
-          r.provider_refund_id,o.gateway_payment_id
+          r.provider_refund_id,o.gateway_payment_id,r.idempotency_key,r.created_at
          FROM commerce_refunds r JOIN commerce_orders o ON o.id=r.order_id WHERE r.id=$1`,
         [request.params.id],
       );
       if (!current.rowCount) return fail(reply, 404, 'REFUND_NOT_FOUND', 'Refund not found.');
       const row = current.rows[0];
-      if (row.method !== 'source' || !row.provider_refund_id || !row.gateway_payment_id)
+      if (row.method !== 'source' || !row.gateway_payment_id)
         return fail(reply, 409, 'REFUND_NOT_REFRESHABLE', 'This is not a source refund.');
-      if (row.status === 'succeeded' || row.status === 'failed') return { refund: row };
-      let provider;
+      if (row.status === 'succeeded' || row.status === 'failed')
+        return {
+          refund: { id: row.id, status: row.status, providerRefundId: row.provider_refund_id },
+        };
+      let provider: RazorpayRefund | null;
       try {
-        provider = await new RazorpayClient(
+        const razorpay = new RazorpayClient(
           { keyId: config.razorpayKeyId, keySecret: config.razorpayKeySecret },
           transport,
-        ).fetchRefund(row.provider_refund_id);
+        );
+        // A refund whose provider answer was lost is found again by its deterministic receipt.
+        provider = row.provider_refund_id
+          ? await razorpay.fetchRefund(row.provider_refund_id)
+          : await razorpay.findRefundByReceipt(
+              row.gateway_payment_id,
+              refundReceipt(row.idempotency_key),
+            );
       } catch (error) {
         request.log.error({ err: error }, 'Refund reconciliation failed');
         return fail(
@@ -991,6 +733,23 @@ export async function registerFinanceRoutes(
           'Refund status is temporarily unavailable.',
         );
       }
+      if (!provider) {
+        // Razorpay answers a refund request within seconds; after this long it never arrived.
+        if (Date.now() - row.created_at.getTime() > unconfirmedRefundGraceMs) {
+          await pool.query(
+            `UPDATE commerce_refunds SET status='failed',completed_at=now()
+              WHERE id=$1 AND status='processing'`,
+            [row.id],
+          );
+          return { refund: { id: row.id, status: 'failed', providerRefundId: null } };
+        }
+        return fail(
+          reply,
+          409,
+          'REFUND_PENDING',
+          'Razorpay has no record of this refund yet. Try Refresh again in a few minutes.',
+        );
+      }
       if (provider.payment_id !== row.gateway_payment_id || provider.amount !== row.amount_paise)
         return fail(
           reply,
@@ -998,102 +757,13 @@ export async function registerFinanceRoutes(
           'REFUND_MISMATCH',
           'Provider refund details require manual review.',
         );
-      const next =
-        provider.status === 'processed'
-          ? 'succeeded'
-          : provider.status === 'failed'
-            ? 'failed'
-            : 'processing';
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const locked = await client.query<{ status: string }>(
-          'SELECT status FROM commerce_refunds WHERE id=$1 FOR UPDATE',
-          [row.id],
-        );
-        if (locked.rows[0].status === 'processing')
-          await client.query(
-            `UPDATE commerce_refunds SET status=$2,
-              completed_at=CASE WHEN $2 IN ('succeeded','failed') THEN now() END WHERE id=$1`,
-            [row.id, next],
-          );
-        await writeAudit(client, session.user.id, 'refund.refreshed', row.id, request.id, {
-          from: locked.rows[0].status,
-          to: next,
-        });
-        if (next === 'succeeded') {
-          const totals = await client.query<{ refunded: number; total_paise: number }>(
-            `SELECT COALESCE(SUM(r.amount_paise) FILTER (WHERE r.status='succeeded'),0)::integer AS refunded,
-              o.total_paise FROM commerce_orders o LEFT JOIN commerce_refunds r ON r.order_id=o.id
-             WHERE o.id=$1 GROUP BY o.total_paise`,
-            [row.order_id],
-          );
-          if (totals.rows[0].refunded === totals.rows[0].total_paise) {
-            await client.query(
-              "UPDATE commerce_orders SET status='refunded',updated_at=now() WHERE id=$1",
-              [row.order_id],
-            );
-            await client.query(
-              `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
-               VALUES($1,$2,'refunded','Source refund confirmed',$3,$4)
-               ON CONFLICT (source_key) DO NOTHING`,
-              [randomUUID(), row.order_id, session.user.id, `refund:${row.id}`],
-            );
-            await client.query(
-              `INSERT INTO commerce_loyalty_entries
-                (id,customer_id,order_id,points,kind,reason,source_key,created_by)
-               SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Reversed after full refund',$4,$5
-                 FROM commerce_loyalty_entries
-                WHERE order_id=$1 AND kind='earn' HAVING SUM(points)>0
-               ON CONFLICT (source_key) DO NOTHING`,
-              [
-                row.order_id,
-                randomUUID(),
-                row.customer_id,
-                `refund:${row.id}:loyalty`,
-                session.user.id,
-              ],
-            );
-            await client.query(
-              `INSERT INTO commerce_loyalty_entries
-                (id,customer_id,order_id,points,kind,reason,source_key,created_by)
-               SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Restored after full refund',$4,$5
-                 FROM commerce_loyalty_entries
-                WHERE order_id=$1 AND kind='redeem' HAVING SUM(points)<0
-               ON CONFLICT (source_key) DO NOTHING`,
-              [
-                row.order_id,
-                randomUUID(),
-                row.customer_id,
-                `refund:${row.id}:redeem`,
-                session.user.id,
-              ],
-            );
-            await client.query(
-              `INSERT INTO commerce_wallet_entries
-                (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
-               SELECT $2,$3,$1,-SUM(amount_paise)::integer,'reversal','Restored after full refund',$4,$5
-                 FROM commerce_wallet_entries
-                WHERE order_id=$1 AND kind='checkout' HAVING SUM(amount_paise)<0
-               ON CONFLICT (source_key) DO NOTHING`,
-              [
-                row.order_id,
-                randomUUID(),
-                row.customer_id,
-                `refund:${row.id}:wallet`,
-                session.user.id,
-              ],
-            );
-          }
-        }
-        await client.query('COMMIT');
-        return { refund: { id: row.id, status: next, providerRefundId: row.provider_refund_id } };
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
+      const status = await recordProviderRefund(pool, row.id, provider, {
+        orderId: row.order_id,
+        customerId: row.customer_id,
+        actorId: session.user.id,
+        note: 'Source refund confirmed',
+      });
+      return { refund: { id: row.id, status, providerRefundId: provider.id } };
     },
   );
 }

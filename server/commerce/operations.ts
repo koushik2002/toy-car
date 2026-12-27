@@ -26,48 +26,36 @@ export async function registerOperationsRoutes(
       online_orders: number;
       offline_revenue_today: number;
       offline_bills_today: number;
-      event_revenue_today: number;
-      event_bills_today: number;
       low_stock: number;
       pending_shipments: number;
       failed_tally: number;
       failed_notifications: number;
       open_requests: number;
+      payment_reviews: number;
       customers: number;
     }>(`SELECT
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning}
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS today_orders,
       (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::bigint AS online_revenue,
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::integer AS online_orders,
-      (SELECT COALESCE(sum(total_paise),0) FROM billing_invoices WHERE channel='offline' AND event_id IS NULL
-        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS offline_revenue_today,
-      (SELECT count(*) FROM billing_invoices WHERE channel='offline' AND event_id IS NULL
+      -- Today's counter takings: voided bills count as nothing and credit notes reduce the bill.
+      (SELECT COALESCE(sum(GREATEST(i.total_paise - COALESCE((SELECT sum(c.amount_paise)
+          FROM billing_invoice_corrections c WHERE c.invoice_id=i.id AND c.kind='credit_note'),0),0)),0)
+        FROM billing_invoices i WHERE i.channel='offline'
+        AND NOT EXISTS (SELECT 1 FROM billing_invoice_corrections v
+          WHERE v.invoice_id=i.id AND v.kind='void_notice')
+        AND (i.created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS offline_revenue_today,
+      (SELECT count(*) FROM billing_invoices WHERE channel='offline'
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS offline_bills_today,
-      (SELECT COALESCE(sum(total_paise),0) FROM billing_invoices WHERE event_id IS NOT NULL
-        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS event_revenue_today,
-      (SELECT count(*) FROM billing_invoices WHERE event_id IS NOT NULL
-        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS event_bills_today,
       (SELECT count(*) FROM catalogue_products WHERE published_at IS NOT NULL AND available<=low_stock_threshold)::integer AS low_stock,
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ('paid','processing'))::integer AS pending_shipments,
       (SELECT count(*) FROM billing_tally_jobs WHERE status='failed')::integer AS failed_tally,
       (SELECT count(*) FROM commerce_notification_outbox WHERE status='failed')::integer AS failed_notifications,
       (SELECT count(*) FROM commerce_order_requests WHERE status='open')::integer AS open_requests,
+      (SELECT count(*) FROM commerce_payment_events e WHERE e.outcome='requires_review'
+        AND NOT EXISTS (SELECT 1 FROM commerce_payment_review_resolutions r
+          WHERE r.event_key=e.body_sha256))::integer AS payment_reviews,
       (SELECT count(*) FROM identity_users WHERE role='customer')::integer AS customers`);
-    const liveEvents = await pool.query<{
-      id: string;
-      name: string | null;
-      event_date: string | null;
-      taken: number;
-      sold: number;
-      sales: string;
-    }>(
-      `SELECT e.id, e.name, to_char(e.event_date,'YYYY-MM-DD') AS event_date,
-          COALESCE((SELECT sum(s.taken) FROM billing_event_stock s WHERE s.event_id=e.id),0)::integer AS taken,
-          COALESCE((SELECT sum(s.sold) FROM billing_event_stock s WHERE s.event_id=e.id),0)::integer AS sold,
-          COALESCE((SELECT sum(b.total_paise) FROM billing_invoices b WHERE b.event_id=e.id),0)::text AS sales
-         FROM billing_events e WHERE e.closed_at IS NULL
-        ORDER BY e.event_date DESC NULLS LAST, e.created_at DESC LIMIT 10`,
-    );
     const daily = await pool.query<{ day: string; orders: number; revenue: number }>(
       `SELECT to_char(d.day,'YYYY-MM-DD') AS day,
           count(o.id)::integer AS orders, COALESCE(sum(o.total_paise),0)::bigint AS revenue
@@ -90,64 +78,21 @@ export async function registerOperationsRoutes(
         WHERE o.channel='online' AND o.status<>'pending_payment'
         ORDER BY o.created_at DESC,o.id DESC LIMIT 6`,
     );
-    const {
-      rows: [shop],
-    } = await pool.query<{
-      sales: string;
-      knownSales: string;
-      knownCost: string;
-      unknownBills: number;
-      purchaseTotal: string;
-      missing: number;
-    }>(`
-      WITH invoice_cost AS (
-        SELECT b.id,b.subtotal_paise-b.discount_paise AS sale,
-          (SELECT SUM(u.purchase_price_paise)::bigint FROM billing_invoice_items i JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id) AS costs,
-          (SELECT SUM(i.quantity) FROM billing_invoice_items i WHERE i.invoice_id=b.id) AS pieces,
-          (SELECT COUNT(u.purchase_price_paise) FROM billing_invoice_items i JOIN billing_invoice_item_units u ON u.invoice_item_id=i.id WHERE i.invoice_id=b.id) AS known
-        FROM billing_invoices b
-        WHERE (b.created_at AT TIME ZONE 'Asia/Kolkata')::date >= (now() AT TIME ZONE 'Asia/Kolkata')::date-29
-        AND NOT EXISTS(SELECT 1 FROM billing_invoice_corrections c WHERE c.invoice_id=b.id AND c.kind IN ('credit_note','void_notice'))
-        AND (b.order_id IS NULL OR EXISTS(SELECT 1 FROM commerce_orders o WHERE o.id=b.order_id AND o.status IN ('paid','processing','shipped','out_for_delivery','delivered')))
-      )
-      SELECT COALESCE(sum(sale),0)::text AS sales,
-        COALESCE(sum(CASE WHEN pieces=known THEN sale ELSE 0 END),0)::text AS "knownSales",
-        COALESCE(sum(CASE WHEN pieces=known THEN costs ELSE 0 END),0)::text AS "knownCost",
-        count(*) FILTER (WHERE pieces IS NULL OR pieces<>known)::int AS "unknownBills",
-        (SELECT COALESCE(sum(i.quantity::bigint*i.purchase_price_paise),0)::text FROM catalogue_supplier_receipt_items i JOIN catalogue_supplier_receipts r ON r.id=i.receipt_id WHERE COALESCE(r.purchase_date,r.received_at::date)>=(now() AT TIME ZONE 'Asia/Kolkata')::date-29) AS "purchaseTotal",
-        (SELECT count(*)::int FROM inventory_units WHERE state='missing') AS missing
-      FROM invoice_cost
-    `);
     const t = totals.rows[0];
     return reply.header('Cache-Control', 'no-store').send({
       todayOrders: t.today_orders,
-      merchandiseSales30Paise: Number(shop.sales),
-      knownCost30Paise: Number(shop.knownCost),
-      knownGrossProfit30Paise: Number(shop.knownSales) - Number(shop.knownCost),
-      unknownCostBills: shop.unknownBills,
-      recordedPurchaseCost30Paise: Number(shop.purchaseTotal),
-      missingPieces: shop.missing,
       onlineRevenuePaise: Number(t.online_revenue),
       averageOrderPaise: t.online_orders
         ? Math.round(Number(t.online_revenue) / t.online_orders)
         : 0,
       offlineRevenueTodayPaise: Number(t.offline_revenue_today),
       offlineBillsToday: t.offline_bills_today,
-      eventRevenueTodayPaise: Number(t.event_revenue_today),
-      eventBillsToday: t.event_bills_today,
-      liveEvents: liveEvents.rows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        eventDate: row.event_date,
-        carsTaken: row.taken,
-        carsSold: row.sold,
-        salesPaise: Number(row.sales),
-      })),
       lowStock: t.low_stock,
       pendingShipments: t.pending_shipments,
       failedTallyJobs: t.failed_tally,
       failedNotifications: t.failed_notifications,
       openRequests: t.open_requests,
+      paymentReviews: t.payment_reviews,
       customers: t.customers,
       daily: daily.rows.map((row) => ({
         day: row.day,
@@ -194,7 +139,7 @@ export async function registerOperationsRoutes(
       }
       values.push(request.query.offset ?? 0);
       const rows = await pool.query<Record<string, unknown>>(
-        `SELECT u.id,u.name,u.email,u.phone,u.custom_fields,u.created_at,u.email_verified_at,
+        `SELECT u.id,u.name,u.email,u.phone,u.created_at,u.email_verified_at,
             (SELECT count(*) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning})::integer AS orders,
             (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning})::bigint AS lifetime,
             (SELECT a.city FROM customer_addresses a WHERE a.customer_id=u.id ORDER BY a.is_default DESC,a.created_at LIMIT 1) AS city
@@ -213,7 +158,6 @@ export async function registerOperationsRoutes(
           joinedAt: row.created_at,
           orders: row.orders,
           lifetimePaise: Number(row.lifetime),
-          customFields: row.custom_fields,
         })),
       });
     },

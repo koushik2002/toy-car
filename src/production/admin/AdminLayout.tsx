@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useState } from 'react';
-import { Link, Navigate, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Link, Navigate, NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
+  ArrowUpRight,
   Barcode,
   Boxes,
   CalendarDays,
@@ -12,8 +13,8 @@ import {
   ShieldCheck,
   ScrollText,
   ShoppingBag,
-  Settings,
   Tags,
+  Truck,
   Users,
   Wallet,
   type LucideIcon,
@@ -24,23 +25,47 @@ import { useRole } from './shared';
 
 type Role = 'seller' | 'staff' | 'admin' | 'super_admin';
 const managers: Role[] = ['admin', 'super_admin'];
-const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][] = [
-  ['', 'Dashboard', LayoutDashboard, managers],
-  ['products', 'Products', Package, managers],
-  ['inventory', 'Inventory', Boxes, managers],
-  ['purchases', 'Purchases', Package, managers],
-  ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
-  ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
-  ['events', 'Events', CalendarDays, ['seller', ...managers]],
-  ['customers', 'Customers', Users, managers],
-  ['offers', 'Offers & shipping', Tags, managers],
-  ['finance', 'Loyalty & refunds', Wallet, managers],
-  ['tally', 'Tally sync', RefreshCw, managers],
-  ['labels', 'Barcode labels', Barcode, managers],
-  ['audit', 'Audit logs', ScrollText, managers],
-  ['team', 'Team & codes', ShieldCheck, ['super_admin']],
-  ['settings', 'Settings', Settings, ['super_admin']],
+/** The menu, grouped by the job at hand (client review, 27 Dec 2026). */
+const groups: [
+  group: string,
+  items: [path: string, label: string, Icon: LucideIcon, roles: Role[]][],
+][] = [
+  ['', [['', 'Dashboard', LayoutDashboard, managers]]],
+  [
+    'Sell',
+    [
+      ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
+      ['events', 'Events', CalendarDays, ['seller', 'staff', ...managers]],
+    ],
+  ],
+  [
+    'Stock',
+    [
+      ['purchases', 'Stock in', Truck, managers],
+      ['inventory', 'Stock sheet', Boxes, managers],
+      ['labels', 'Labels', Barcode, managers],
+    ],
+  ],
+  [
+    'Website',
+    [
+      ['products', 'Products', Package, managers],
+      ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
+      ['offers', 'Offers & shipping', Tags, managers],
+      ['customers', 'Collectors', Users, managers],
+    ],
+  ],
+  [
+    'Admin',
+    [
+      ['finance', 'Loyalty & refunds', Wallet, managers],
+      ['tally', 'Tally sync', RefreshCw, managers],
+      ['audit', 'Audit logs', ScrollText, managers],
+      ['team', 'Team & codes', ShieldCheck, ['super_admin']],
+    ],
+  ],
 ];
+const sections = groups.flatMap(([, items]) => items);
 const homeFor: Record<Role, string> = {
   seller: '/admin/billing',
   staff: '/admin/orders',
@@ -57,7 +82,6 @@ const roleNames: Record<Role, string> = {
 export function AdminLayout() {
   const { user, role, manager } = useRole();
   const location = useLocation();
-  const navigate = useNavigate();
   const [counts, setCounts] = useState<{ failedTallyJobs: number; openRequests: number }>();
   useEffect(() => {
     if (!manager) return;
@@ -84,59 +108,64 @@ export function AdminLayout() {
   const section = location.pathname.split('/')[2] || '';
   const current = sections.find(([path]) => path === section);
   if (current && !current[3].includes(teamRole)) return <Navigate replace to={homeFor[teamRole]} />;
-  const visible = sections.filter(([, , , roles]) => roles.includes(teamRole));
-  const sellerCounter = teamRole === 'seller' && location.pathname === '/admin/billing';
 
   return (
-    <div className={`container admin-layout${sellerCounter ? ' seller-counter-layout' : ''}`}>
-      <aside className="admin-sidebar" hidden={sellerCounter}>
+    <div className="container admin-layout">
+      <aside className="admin-sidebar">
         <div className="admin-sidebar-title">
           <CircleDot size={23} />
           <div>
-            <b>ADMIN PANEL</b>
+            <b>THE CONTROL ROOM</b>
             <small>
               {user.name} · {roleNames[teamRole]}
             </small>
           </div>
         </div>
-        <label className="admin-mobile-menu">
-          Go to
-          <select
-            aria-label="Admin section"
-            value={section}
-            onChange={(e) => navigate(`/admin${e.target.value ? '/' + e.target.value : ''}`)}
-          >
-            {visible.map(([path, label]) => (
-              <option key={path} value={path}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
         <nav aria-label="Control room navigation">
-          {visible.map(([path, label, Icon]) => {
-            const count =
-              path === 'tally'
-                ? counts?.failedTallyJobs
-                : path === 'orders'
-                  ? counts?.openRequests
-                  : 0;
+          {groups.map(([group, items]) => {
+            const mine = items.filter(([, , , roles]) => roles.includes(teamRole));
+            if (!mine.length) return null;
             return (
-              <NavLink end={!path} key={path} to={`/admin${path ? `/${path}` : ''}`}>
-                <Icon size={18} />
-                {label}
-                {!!count && (
-                  <span
-                    className="admin-nav-count"
-                    aria-label={path === 'tally' ? `${count} failed` : `${count} open requests`}
-                  >
-                    {count}
-                  </span>
-                )}
-              </NavLink>
+              <div className="admin-nav-group" key={group || 'home'}>
+                {group && <p className="admin-nav-heading">{group}</p>}
+                {mine.map(([path, label, Icon]) => {
+                  const count =
+                    path === 'tally'
+                      ? counts?.failedTallyJobs
+                      : path === 'orders'
+                        ? counts?.openRequests
+                        : 0;
+                  return (
+                    <NavLink end={!path} key={path} to={`/admin${path ? `/${path}` : ''}`}>
+                      <Icon size={18} />
+                      {label}
+                      {!!count && (
+                        <span
+                          className="admin-nav-count"
+                          aria-label={
+                            path === 'tally' ? `${count} failed` : `${count} open requests`
+                          }
+                        >
+                          {count}
+                        </span>
+                      )}
+                    </NavLink>
+                  );
+                })}
+              </div>
             );
           })}
         </nav>
+        {manager && (
+          <div className="admin-sidebar-note">
+            <span className="live-dot offline" />
+            Tally: not connected yet
+            <small>Needs the client’s TallyPrime details</small>
+          </div>
+        )}
+        <Link className="text-link" to="/shop">
+          ← Customer view <ArrowUpRight size={15} />
+        </Link>
       </aside>
       <section className="admin-content">
         <Suspense

@@ -45,6 +45,7 @@ export function product(row: Row) {
   return {
     id: row.id,
     sku: row.sku,
+    code: row.code,
     name: row.name,
     brand: row.brand,
     series: row.series,
@@ -61,30 +62,19 @@ export function product(row: Row) {
     variantGroup: row.variant_group,
     variantLabel: row.variant_label,
     requiresReview: row.requires_review ?? false,
-    weightGrams: row.weight_grams ?? null,
-    lengthMm: row.length_mm ?? null,
-    widthMm: row.width_mm ?? null,
-    heightMm: row.height_mm ?? null,
     images: row.images || [],
-    // Barcodes of the pieces in stock, oldest first: the only code shown on screen.
-    barcodes: (row.barcodes as string[] | null) || [],
+    // Shown to shoppers as "At event" while the website has none left.
+    atEvent: row.at_event ?? null,
     createdAt: row.created_at,
   };
 }
 
 export const productColumns = `p.*, COALESCE((SELECT jsonb_agg(jsonb_build_object('slot',i.slot,'url',i.url,'alt',i.alt) ORDER BY i.slot)
   FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images,
-  COALESCE((SELECT jsonb_agg(u.serial_code ORDER BY u.created_at,u.serial_code) FROM inventory_units u
-    WHERE u.product_id=p.id AND u.state='available'), '[]'::jsonb) AS barcodes`;
+  (SELECT e.name FROM event_stock es JOIN events e ON e.id=es.event_id
+    WHERE es.product_id=p.id AND es.quantity>0 AND e.status<>'closed' ORDER BY e.starts_on LIMIT 1) AS at_event`;
 
 export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) {
-  app.get('/api/homepage/featured', async (_request, reply) => {
-    const result = await pool.query(`SELECT p.id,p.name,p.brand,p.price_paise AS "pricePaise",
-      (SELECT i.url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY i.slot LIMIT 1) AS photo
-      FROM catalogue_homepage_features f JOIN catalogue_products p ON p.id=f.product_id
-      WHERE p.published_at IS NOT NULL AND p.available>0 ORDER BY f.position LIMIT 8`);
-    return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
-  });
   app.get<{ Querystring: Filters }>(
     '/api/products',
     { schema: { tags: ['Catalogue'], querystring: querySchema } },

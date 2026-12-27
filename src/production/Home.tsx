@@ -8,15 +8,16 @@ import {
   PackageCheck,
   ShieldCheck,
   Sparkles,
-  ShoppingCart,
+  Star,
   Truck,
 } from 'lucide-react';
 import { money, request, type CatalogueProduct, type CatalogueResult } from './api';
-import { useResource } from './useResource';
 import { useSession } from './session';
 import { useCart } from './cart';
 import { ProductCard } from './ProductCard';
-import { useBrowsable, useOffers, useOverview } from './Layout';
+import { useBrowsable, useEventAnnouncement, useOffers, useOverview } from './Layout';
+import { Modal } from './ui';
+import { EventMessage } from './EventMessage';
 
 const tabs = [
   { label: 'Fresh drops', query: 'sort=newest' },
@@ -29,12 +30,8 @@ const scaleWords: Record<string, string> = {
   '1:32': 'A closer look',
   '1:24': 'Statement pieces',
   '1:18': 'Centre of attention',
-  '1:12': 'The showpiece',
-  '1:100': 'Tiny treasures',
 };
 const budgets = [499, 799, 999, 1499];
-/** "1:64" -> 64, so scales can be ordered; unknown formats sort last. */
-const scaleSize = (scale: string) => Number(scale.split(':')[1]) || 0;
 
 function useProducts(query: string | null) {
   const [items, setItems] = useState<CatalogueProduct[] | null>(null);
@@ -80,8 +77,8 @@ function SignInPrompt() {
       <span className="eyebrow red">MEMBERS-ONLY GARAGE</span>
       <h3>Sign in to see the full collection.</h3>
       <p>
-        Sign in to browse all cars, check stock and shop the latest drops. Creating an account takes
-        a minute.
+        Prices, stock and the latest drops are shown to signed-in collectors. Creating an account
+        takes a minute.
       </p>
       <div className="home-signin-actions">
         <Link className="btn btn-primary" to="/account/login">
@@ -96,103 +93,113 @@ function SignInPrompt() {
 }
 
 export function HomePage() {
-  const flagship = useResource<{
-    items: { id: string; name: string; brand: string; pricePaise: number; photo: string | null }[];
-  }>('/homepage/featured');
   const browsable = useBrowsable();
   const { user } = useSession();
   const overview = useOverview();
   const freeAbove = useCart().freeShippingAbovePaise;
   const [tab, setTab] = useState(0);
   const [offset, setOffset] = useState(0);
-  const featuredPool = useProducts(browsable ? `${tabs[tab].query}&limit=10` : null);
+  const featured = useProducts(browsable ? `${tabs[tab].query}&limit=4` : null);
   const rare = useProducts(browsable ? 'rare=true&limit=12' : null);
+  const spotlightList = useProducts(browsable ? 'sort=popular&limit=1' : null);
   const offerName = useOffers()[0] || '';
+  const spotlight = spotlightList?.[0];
   const shop = (path: string) => (browsable ? path : '/account/login');
 
-  // The garage photo has six pedestals; flagship cars with a photo take them in admin order.
-  const podiumCars = (flagship.data?.items ?? []).filter((car) => car.photo).slice(0, 6);
-  // Fresh drops / best sellers skip cars already standing on the pedestals.
-  const podiumIds = new Set(podiumCars.map((car) => car.id));
-  const featured = featuredPool
-    ? [
-        ...featuredPool.filter((product) => !podiumIds.has(product.id)),
-        ...featuredPool.filter((product) => podiumIds.has(product.id)),
-      ].slice(0, 4)
-    : null;
-  // Scale tiles follow the scales actually in stock, smallest models first.
-  const scaleTiles = overview?.scales.length
-    ? overview.scales
-        .filter((scale) => scale.total > 0)
-        .sort((a, b) => scaleSize(b.name) - scaleSize(a.name))
-    : Object.keys(scaleWords).map((name) => ({ name, total: 0 }));
   const rareItems = rare ?? [];
   const visibleRare = rareItems.slice(offset, offset + 3);
 
   return (
     <>
-      <section className="garage-hero" aria-labelledby="garage-hero-title">
-        <h1 id="garage-hero-title" className="garage-hero-title">
-          Welcome to Tiny Kars
-        </h1>
-        <div className="garage-hero-art">
-          <div className="garage-stage">
-            <img
-              src={`${import.meta.env.BASE_URL}assets/tiny-kars-garage.webp`}
-              alt="Sprint D, the Tiny Kars crew captain, in the collector's garage"
-              width="1600"
-              height="900"
-              fetchPriority="high"
-            />
-            <span className="garage-stage-mask" aria-hidden="true" />
-            <span className="garage-logo" aria-hidden="true">
-              <img src={`${import.meta.env.BASE_URL}assets/brand/logo.jpg`} alt="" />
-            </span>
-            {podiumCars.map((car, i) => (
-              <span
-                key={`plate-${car.id}`}
-                className={`garage-plate garage-plate-${i + 1}`}
-                aria-hidden="true"
-              >
-                {car.brand}
+      <EventPopup />
+      <section className="hero">
+        <img
+          className="hero-image"
+          src={`${import.meta.env.BASE_URL}assets/hero.webp`}
+          srcSet={`${import.meta.env.BASE_URL}assets/hero-mobile.webp 1100w, ${import.meta.env.BASE_URL}assets/hero.webp 1600w`}
+          sizes="(max-width: 640px) 145vw, 100vw"
+          alt="Cherry-red miniature muscle car with black racing stripes under studio lights"
+          fetchPriority="high"
+          width="1774"
+          height="887"
+        />
+        <div className="hero-shade" />
+        <img
+          className="hero-mascot"
+          src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
+          alt=""
+          aria-hidden="true"
+          width="720"
+          height="1080"
+          fetchPriority="high"
+        />
+        <div className="container hero-inner">
+          <div className="hero-copy">
+            <div className="eyebrow">
+              <span className="live-dot" /> FOR THE LOVE OF THE LITTLE THINGS
+            </div>
+            <h1>
+              SMALL CARS.
+              <br />
+              <em>BIG OBSESSION.</em>
+            </h1>
+            <p>
+              Some see a toy. You see the details.
+              <br />
+              Discover diecast icons, rare finds, and the next
+              <br className="desktop-break" /> story for your collection.
+            </p>
+            <div className="hero-cta">
+              <Link className="btn btn-primary" to={shop('/shop')}>
+                {browsable ? 'Find your next collectible' : 'Sign in to your garage'}{' '}
+                <ArrowUpRight size={20} />
+              </Link>
+              {browsable ? (
+                <Link className="hero-secondary" to="/shop?rare=true">
+                  Explore rare finds <ArrowRight size={17} />
+                </Link>
+              ) : (
+                <Link className="hero-secondary" to="/account/register">
+                  New collector? Create an account <ArrowRight size={17} />
+                </Link>
+              )}
+            </div>
+            <div className="collector-proof">
+              <div className="avatar-stack" aria-hidden="true">
+                <span>AM</span>
+                <span>PS</span>
+                <span>KR</span>
+                <span>+</span>
+              </div>
+              <div>
+                <div className="stars" aria-hidden="true">
+                  {[1, 2, 3, 4, 5].map((i) => (
+                    <Star key={i} size={12} fill="currentColor" />
+                  ))}
+                </div>
+                <small>For collectors. By collectors.</small>
+              </div>
+            </div>
+          </div>
+          {spotlight && (
+            <Link className="hero-model" to={`/product/${spotlight.id}`}>
+              <span className="model-label">IN THE SPOTLIGHT</span>
+              <strong>{spotlight.name}</strong>
+              <span>
+                {spotlight.scale} scale · {spotlight.brand} <ArrowUpRight size={17} />
               </span>
-            ))}
-            {podiumCars.map((car, i) => (
-              <Link
-                key={car.id}
-                to={`/product/${car.id}`}
-                className={`garage-podium garage-podium-${i + 1}`}
-                aria-label={`${car.name} by ${car.brand}, ${money(car.pricePaise)}`}
-              >
-                <img src={car.photo!} alt="" loading="eager" />
-                <span className="garage-podium-price">{money(car.pricePaise)}</span>
-                <span className="garage-podium-name">{car.name}</span>
-              </Link>
-            ))}
-            <Link className="garage-shop-link garage-stage-shop" to="/shop">
-              <ShoppingCart aria-hidden="true" /> Shop Now <ArrowRight aria-hidden="true" />
             </Link>
+          )}
+          <div className="hero-bottom">
+            <span>
+              01 <i /> THE COLLECTOR EDIT
+            </span>
+            <div>
+              <span>METAL BODIES</span>
+              <span>ICONIC DETAILS</span>
+              <span>ENDLESS STORIES</span>
+            </div>
           </div>
-        </div>
-        {podiumCars.length > 0 && (
-          <div className="garage-mobile-cars" aria-label="Flagship cars">
-            {podiumCars.map((car) => (
-              <Link key={car.id} to={`/product/${car.id}`}>
-                <img src={car.photo!} alt="" loading="lazy" />
-                <span>
-                  <small>{car.brand}</small>
-                  <strong>{car.name}</strong>
-                  <b>{money(car.pricePaise)}</b>
-                </span>
-              </Link>
-            ))}
-          </div>
-        )}
-        <div className="garage-hero-actions">
-          <Link className="garage-shop-link" to="/shop">
-            <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
-            <ArrowRight size={18} aria-hidden="true" />
-          </Link>
         </div>
       </section>
       <div className="promise-strip">
@@ -313,14 +320,12 @@ export function HomePage() {
           <span className="muted">The scale is small. The passion isn't.</span>
         </div>
         <div className="scale-grid">
-          {scaleTiles.map((scale, i) => (
-            <Link key={scale.name} to={shop(`/shop?scale=${encodeURIComponent(scale.name)}`)}>
-              <span className="scale-no">{String(i + 1).padStart(2, '0')}</span>
-              <strong>{scale.name}</strong>
+          {Object.keys(scaleWords).map((scale, i) => (
+            <Link key={scale} to={shop(`/shop?scale=${encodeURIComponent(scale)}`)}>
+              <span className="scale-no">0{i + 1}</span>
+              <strong>{scale}</strong>
               <span>
-                {scale.total
-                  ? `${scaleWords[scale.name] ? `${scaleWords[scale.name]} · ` : ''}${scale.total} ${scale.total === 1 ? 'model' : 'models'}`
-                  : scaleWords[scale.name]}
+                {scaleWords[scale]}
                 <ArrowUpRight size={17} />
               </span>
             </Link>
@@ -400,7 +405,7 @@ export function HomePage() {
           <br />
           Whatever drives you, there's a little something here for it.
         </p>
-        <Link className="garage-shop-link" to={user ? shop('/shop') : '/account/register'}>
+        <Link className="btn btn-primary" to={user ? shop('/shop') : '/account/register'}>
           {user ? 'Make some shelf space' : 'Join the collectors'} <ArrowUpRight size={18} />
         </Link>
         <div className="closing-trust">
@@ -417,5 +422,26 @@ export function HomePage() {
         </div>
       </section>
     </>
+  );
+}
+
+/** Once a day per visitor, the event message pops up on the home page during the event. */
+function EventPopup() {
+  const announcement = useEventAnnouncement();
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const key = announcement ? `tinykars-event-popup-${announcement.id}-${today}` : '';
+  const [dismissed, setDismissed] = useState(false);
+  if (!announcement || dismissed || localStorage.getItem(key)) return null;
+  const close = () => {
+    localStorage.setItem(key, '1');
+    setDismissed(true);
+  };
+  return (
+    <Modal title={`Tiny Kars at ${announcement.name}`} onClose={close} className="event-popup">
+      <EventMessage event={announcement} />
+      <button type="button" className="btn btn-primary" onClick={close}>
+        Got it
+      </button>
+    </Modal>
   );
 }

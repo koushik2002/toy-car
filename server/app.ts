@@ -6,10 +6,6 @@ import swagger from '@fastify/swagger';
 import type { Pool } from 'pg';
 import { registerCatalogueRoutes } from './catalogue/routes.js';
 import { registerAdminCatalogueRoutes } from './catalogue/admin.js';
-import { registerSupplierReceipts } from './catalogue/receipts.js';
-import { registerInventoryColumns } from './catalogue/inventory-columns.js';
-import { registerLabelSheet } from './catalogue/label-sheet.js';
-import { registerImportRoutes } from './catalogue/import.js';
 import { registerMediaRoutes } from './catalogue/media.js';
 import { registerOrderRoutes } from './commerce/orders.js';
 import { registerShippingRoutes } from './commerce/shipping.js';
@@ -17,17 +13,21 @@ import { registerVoucherRoutes } from './commerce/vouchers.js';
 import { registerRazorpayWebhook } from './commerce/webhook.js';
 import { registerCheckoutRoutes } from './commerce/checkout.js';
 import { registerFinanceRoutes } from './commerce/finance.js';
+import { registerPaymentReviewRoutes } from './commerce/payment-reviews.js';
+import { registerCodeRoutes } from './catalogue/codes.js';
+import { registerCatalogueGridRoutes } from './catalogue/grid.js';
+import { registerEventRoutes } from './events/routes.js';
+import { registerPurchaseRoutes } from './purchases/routes.js';
+import { registerStockSheetRoutes } from './catalogue/stock-sheet.js';
+import { registerLabelRoutes } from './catalogue/labels.js';
 import { registerBillingRoutes } from './billing/routes.js';
 import { registerStorefrontRoutes } from './commerce/storefront.js';
 import { registerOperationsRoutes } from './commerce/operations.js';
-import { registerCustomerSheet } from './commerce/customer-sheet.js';
-import { registerEventRoutes } from './billing/events.js';
 import { registerCartRoutes } from './commerce/carts.js';
 import { registerTestPaymentRoutes } from './commerce/test-payments.js';
 import { registerIdentityRoutes, requireIdentityRole } from './identity/routes.js';
 import { registerPrivilegedIdentityRoutes } from './identity/privileged.js';
 import { registerAuditRoutes } from './identity/audit.js';
-import { registerTeamRoutes } from './identity/team.js';
 import type { ServerConfig } from './config.js';
 
 export async function createApp(
@@ -50,7 +50,8 @@ export async function createApp(
               'req.body.token',
             ],
           },
-    trustProxy: (_address: string, hop: number) => hop === 0,
+    // Trust exactly the configured proxy hops; X-Forwarded-For beyond them is visitor-controlled.
+    trustProxy: (_address: string, hop: number) => hop < (config.trustProxyHops ?? 0),
     bodyLimit: 16384,
     ajv: { customOptions: { removeAdditional: false } },
   });
@@ -135,13 +136,6 @@ export async function createApp(
     publicWebUrl: config.publicWebUrl,
     outboxEncryptionKey: config.outboxEncryptionKey,
   });
-  await registerImportRoutes(app, pool, {
-    emailPasswordEnabled: true,
-    production: config.production,
-    allowedOrigins: config.allowedOrigins,
-    publicWebUrl: config.publicWebUrl,
-    outboxEncryptionKey: config.outboxEncryptionKey,
-  });
   await registerMediaRoutes(app, pool, config);
   await registerOrderRoutes(app, pool, {
     emailPasswordEnabled: true,
@@ -210,16 +204,17 @@ export async function createApp(
     outboxEncryptionKey: config.outboxEncryptionKey,
   };
   await registerStorefrontRoutes(app, pool, identity);
-  await registerSupplierReceipts(app, pool, identity);
-  await registerInventoryColumns(app, pool, identity);
-  await registerLabelSheet(app, pool, identity);
   await registerCartRoutes(app, pool, identity);
   await registerTestPaymentRoutes(app, pool, identity, config);
   await registerOperationsRoutes(app, pool, identity);
-  await registerCustomerSheet(app, pool, identity);
-  await registerEventRoutes(app, pool, identity);
   await registerAuditRoutes(app, pool, identity);
-  await registerTeamRoutes(app, pool, identity);
+  await registerPaymentReviewRoutes(app, pool, identity);
+  await registerCodeRoutes(app, pool, identity);
+  await registerCatalogueGridRoutes(app, pool, identity);
+  await registerEventRoutes(app, pool, identity);
+  await registerPurchaseRoutes(app, pool, identity);
+  await registerStockSheetRoutes(app, pool, identity);
+  await registerLabelRoutes(app, pool, identity);
   await registerRazorpayWebhook(app, pool, config, dependencies.razorpayTransport);
   return app;
 }

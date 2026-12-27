@@ -7,7 +7,6 @@ const paymentWords: Record<string, string> = {
   bank_transfer: 'Bank transfer',
   online: 'Paid online',
   test: 'Local test payment',
-  split: 'Split payment',
 };
 
 /** Printable invoice in the demo's bill layout. Used by billing and the customer's order page. */
@@ -20,7 +19,6 @@ export function InvoiceDocument({
 }) {
   const settings = invoice.settings_snapshot;
   const taxRate = settings.defaultTaxBps / 100;
-  const rowDiscount = invoice.items.reduce((sum, item) => sum + (item.line_discount_paise ?? 0), 0);
   const showHsn = invoice.items.some((item) => item.hsn);
   return (
     <article
@@ -36,22 +34,13 @@ export function InvoiceDocument({
         />
         <div>
           <h2>{settings.legalName}</h2>
-          <p>{settings.gstin ? `GSTIN: ${settings.gstin}` : 'GST not registered'}</p>
+          {settings.gstin && <p>GSTIN: {settings.gstin}</p>}
         </div>
         <div>
           <h3>{settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h3>
-          <b>
-            {invoice.invoice_number}
-            {invoice.revision ? ` · Revised ${invoice.revision}` : ''}
-          </b>
+          <b>{invoice.invoice_number}</b>
           <p>{dateTime(invoice.created_at)} IST</p>
-          <p>
-            {invoice.channel === 'online'
-              ? 'Online order'
-              : invoice.event_id
-                ? 'Event sale'
-                : 'Counter sale'}
-          </p>
+          <p>{invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p>
         </div>
       </header>
       <section className="bill-customer">
@@ -66,26 +55,27 @@ export function InvoiceDocument({
         <table>
           <thead>
             <tr>
-              <th>Item / code</th>
+              <th>Sl no</th>
+              <th>SKU</th>
+              <th>Product name</th>
               {showHsn && <th>HSN</th>}
               <th>Qty</th>
-              <th>Unit price</th>
-              {rowDiscount > 0 && <th>Discount</th>}
-              <th>Amount</th>
+              <th>Price</th>
+              <th>Disc (₹)</th>
+              <th>Net price</th>
             </tr>
           </thead>
           <tbody>
             {invoice.items.map((item, index) => (
               <tr key={index}>
-                <td>
-                  {item.name}
-                  {item.sku && item.sku !== 'CUSTOM' && <small>{item.sku}</small>}
-                </td>
+                <td>{index + 1}</td>
+                <td>{item.sku && item.sku !== 'CUSTOM' ? item.sku : '—'}</td>
+                <td>{item.name}</td>
                 {showHsn && <td>{item.hsn || '—'}</td>}
                 <td>{item.quantity}</td>
                 <td>{money(item.unit_price_paise)}</td>
-                {rowDiscount > 0 && <td>{money(item.line_discount_paise ?? 0)}</td>}
-                <td>{money(item.line_total_paise - (item.line_discount_paise ?? 0))}</td>
+                <td>{item.discount_paise ? `−${money(item.discount_paise)}` : '—'}</td>
+                <td>{money(item.line_total_paise - (item.discount_paise ?? 0))}</td>
               </tr>
             ))}
           </tbody>
@@ -93,13 +83,16 @@ export function InvoiceDocument({
       </div>
       <div className="bill-totals">
         <p>
-          <span>{rowDiscount ? 'Items after row discounts' : 'Subtotal'}</span>
-          <b>{money(invoice.subtotal_paise - rowDiscount)}</b>
+          <span>Subtotal</span>
+          <b>{money(invoice.subtotal_paise)}</b>
         </p>
-        {invoice.discount_paise > rowDiscount && (
+        {invoice.discount_paise > 0 && (
           <p>
-            <span>Discount</span>
-            <b>−{money(invoice.discount_paise - rowDiscount)}</b>
+            <span>
+              Discount
+              {invoice.coupon_code ? ` (incl. coupon ${invoice.coupon_code})` : ''}
+            </span>
+            <b>−{money(invoice.discount_paise)}</b>
           </p>
         )}
         <p>
@@ -114,28 +107,27 @@ export function InvoiceDocument({
           <span>Total</span>
           <strong>{money(invoice.total_paise)}</strong>
         </p>
-        {invoice.payment_breakdown &&
-          Object.entries(invoice.payment_breakdown)
-            .filter(([, amount]) => amount > 0)
-            .map(([method, amount]) => (
-              <p key={method}>
-                <span>{paymentWords[method]}</span>
-                <b>{money(amount)}</b>
+        {(invoice.payments?.length ?? 0) > 1
+          ? invoice.payments!.map((tender, index) => (
+              <p key={index}>
+                <span>
+                  Paid by {paymentWords[tender.method] || tender.method}
+                  {tender.reference ? ` · ${tender.reference}` : ''}
+                </span>
+                <b>{money(tender.amount_paise)}</b>
               </p>
-            ))}
-        {invoice.payment_method && !invoice.payment_breakdown && (
-          <p>
-            <span>Payment</span>
-            <b>{paymentWords[invoice.payment_method] || invoice.payment_method}</b>
-          </p>
-        )}
+            ))
+          : invoice.payment_method && (
+              <p>
+                <span>Payment</span>
+                <b>{paymentWords[invoice.payment_method] || invoice.payment_method}</b>
+              </p>
+            )}
       </div>
       {invoice.note && <p className="bill-note">{invoice.note}</p>}
       <footer>
         <p>Thank you for collecting with Tiny Kars.</p>
-        <small>
-          {invoice.revision ? 'Revised invoice · Previous versions retained' : 'Issued invoice'}
-        </small>
+        <small>Issued invoices cannot be changed.</small>
       </footer>
     </article>
   );

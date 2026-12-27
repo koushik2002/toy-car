@@ -7,7 +7,10 @@ export interface StoreConfig {
 export interface CatalogueProduct {
   id: string;
   sku: string;
-  barcodes?: string[];
+  /** 7-digit scan code. */
+  code?: string;
+  /** Name of the open event holding stock of this model, shown when the website has none left. */
+  atEvent?: string | null;
   name: string;
   brand: string;
   series: string;
@@ -24,10 +27,6 @@ export interface CatalogueProduct {
   variantGroup: string;
   variantLabel: string;
   requiresReview?: boolean;
-  weightGrams: number | null;
-  lengthMm: number | null;
-  widthMm: number | null;
-  heightMm: number | null;
   images: { slot: number; url: string; alt: string }[];
   createdAt: string;
 }
@@ -129,7 +128,6 @@ export interface OrderRequest {
 }
 
 export interface OrderDetail extends OrderSummary {
-  packingSerials?: string[];
   address: Partial<{
     recipientName: string;
     phone: string;
@@ -173,16 +171,14 @@ export interface Invoice {
   customer_phone: string;
   customer_address: string;
   payment_method: string;
-  payment_breakdown?: { cash: number; upi: number; card: number } | null;
+  /** Set when this bill replaced an edited one, and the reason given. */
+  replaces?: { id: string; number: string } | null;
+  replaced_by?: { id: string; number: string } | null;
+  cancelled?: boolean;
+  edit_reason?: string;
   event_id?: string | null;
-  revision?: number;
-  revisions?: {
-    revision: number;
-    reason: string;
-    settled_delta_paise: number;
-    accounting_review: boolean;
-    created_at: string;
-  }[];
+  /** Each tender for counter bills; two or more when the bill was split. */
+  payments?: { method: string; amount_paise: number; reference: string }[];
   note: string;
   subtotal_paise: number;
   shipping_paise: number;
@@ -205,15 +201,21 @@ export interface Invoice {
     created_by: string;
     created_at: string;
   }[];
+  coupon_code?: string;
+  coupon_discount_paise?: number;
   items: {
     product_id: string | null;
     sku: string;
     name: string;
     hsn: string;
     quantity: number;
+    /** A discount in rupees on this row (counter and event bills). */
+    discount_paise?: number;
+    /** For single cars sold out of a set: how many cars this row sold. */
+    set_pieces?: number | null;
     unit_price_paise: number;
     line_total_paise: number;
-    line_discount_paise?: number;
+    /** Serial labels of the numbered units sold on this line. */
     serial_codes?: string[];
   }[];
 }
