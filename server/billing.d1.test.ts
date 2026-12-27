@@ -1,19 +1,14 @@
 // Billing desk, counter bills, split payments and bill edits (D1)
 // Ported from server/integration.test.ts (PostgreSQL) to run against a local D1 database in
 // Miniflare. Each file gets a fresh database with every migration applied.
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.js';
-import { decryptPayload, hashToken } from './identity/security.js';
 import { hashPassword } from './identity/passwords.js';
-import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import type { ServerConfig } from './config.js';
 import type { Db } from './db/d1.js';
 import { r2BindingStore, type R2BucketLike } from './platform/files.js';
 import { createTestDatabase } from './test-support/d1.js';
-import { registerRazorpayWebhook } from './commerce/webhook.js';
-import { sendOrderConfirmations } from './commerce/notification-worker.js';
-import { expirePendingCheckouts } from './commerce/checkout.js';
 
 // D1 serialises writes but requests still interleave, so these run truly at the same time.
 const simultaneously = <T>(tasks: (() => Promise<T>)[]): Promise<T[]> =>
@@ -32,12 +27,13 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
   let pool: Db;
   let app: Awaited<ReturnType<typeof createApp>>;
   const origin = { origin: config.allowedOrigins[0] };
-  const email = `buyer-${randomUUID()}@example.com`;
 
   beforeAll(async () => {
     harness = await createTestDatabase();
     pool = harness.db;
-    app = await createApp(pool, config, { files: r2BindingStore(harness.env.FILES as R2BucketLike) });
+    app = await createApp(pool, config, {
+      files: r2BindingStore((harness.env as unknown as { FILES: R2BucketLike }).FILES),
+    });
   }, 60000);
   afterAll(async () => {
     await app?.close();
@@ -47,7 +43,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
 
   it('lets a seller issue an offline invoice and safely hands it to a Tally connector', async () => {
     const password = 'billing workflow password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ownerId = randomUUID();
     const sellerId = randomUUID();
     const customerId = randomUUID();
@@ -56,13 +52,13 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     const customerEmail = `billing-customer-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Billing Owner',$2,$5,'super_admin',now()),
-         ($3,'Billing Seller',$4,$5,'seller',now())`,
+       VALUES($1,'Billing Owner',$2,$5,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+         ($3,'Billing Seller',$4,$5,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ownerId, ownerEmail, sellerId, sellerEmail, hash],
     );
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Billing Customer',$2,$3,'customer',now())`,
+       VALUES($1,'Billing Customer',$2,$3,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [customerId, customerEmail, hash],
     );
     const ownerLogin = await app.inject({
@@ -137,7 +133,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     await pool.query(
       `INSERT INTO catalogue_products
         (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
-       VALUES($1,$2,'Invoice Car','Acme','Billing',10000,10000,3,now())`,
+       VALUES($1,$2,'Invoice Car','Acme','Billing',10000,10000,3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [productId, productSku],
     );
     const barcodeLookup = await app.inject({
@@ -212,7 +208,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
       `INSERT INTO commerce_orders
         (id,customer_id,channel,status,subtotal_paise,shipping_paise,tax_paise,discount_paise,
          total_paise,address_snapshot,paid_at,gateway_payment_id)
-       VALUES($1,$2,'online','paid',10000,600,0,0,10600,$3,now(),'test_pay_invoice')`,
+       VALUES($1,$2,'online','paid',10000,600,0,0,10600,$3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'test_pay_invoice')`,
       [
         onlineOrderId,
         customerId,
@@ -397,19 +393,19 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
 
   it('keeps counter bills to on-sale stock and corrections within the bill', async () => {
     const password = 'billing rules password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const sellerId = randomUUID();
     const adminId = randomUUID();
     const sellerEmail = `rules-seller-${randomUUID()}@example.com`;
     const adminEmail = `rules-admin-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Rules Seller',$2,$5,'seller',now()),($3,'Rules Admin',$4,$5,'admin',now())`,
+       VALUES($1,'Rules Seller',$2,$5,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Rules Admin',$4,$5,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [sellerId, sellerEmail, adminId, adminEmail, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), adminId],
     );
@@ -418,7 +414,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     await pool.query(
       `INSERT INTO catalogue_products
         (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
-       VALUES($1,$2,'On Sale Car','Acme','Rules',10000,10000,5,now()),
+       VALUES($1,$2,'On Sale Car','Acme','Rules',10000,10000,5,strftime('%Y-%m-%dT%H:%M:%fZ','now')),
              ($3,$4,'Draft Car','Acme','Rules',10000,10000,5,NULL)`,
       [onSale, `RULES-${randomUUID()}`, draft, `RULES-${randomUUID()}`],
     );
@@ -504,19 +500,19 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
 
   it('resolves 7-digit codes, SKUs and old serials and sells exactly the scanned unit', async () => {
     const password = 'scan codes password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const sellerId = randomUUID();
     const buyerId = randomUUID();
     const sellerEmail = `scan-seller-${randomUUID()}@example.com`;
     const buyerEmail = `scan-buyer-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Scan Seller',$2,$5,'seller',now()),($3,'Scan Buyer',$4,$5,'customer',now())`,
+       VALUES($1,'Scan Seller',$2,$5,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Scan Buyer',$4,$5,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [sellerId, sellerEmail, buyerId, buyerEmail, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), sellerId],
     );
@@ -526,15 +522,15 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     await pool.query(
       `INSERT INTO catalogue_products
         (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
-       VALUES($1,$2,'Numbered Car','Acme','Scan',50000,50000,3,now(),true),
-             ($3,$4,'Bulk Car','Acme','Scan',10000,10000,5,now(),false)`,
+       VALUES($1,$2,'Numbered Car','Acme','Scan',50000,50000,3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),true),
+             ($3,$4,'Bulk Car','Acme','Scan',10000,10000,5,strftime('%Y-%m-%dT%H:%M:%fZ','now'),false)`,
       [serialProduct, serialSku, bulkProduct, `SCAN-${randomUUID()}`],
     );
     const unitIds = [randomUUID(), randomUUID(), randomUUID()];
     for (const [index, id] of unitIds.entries())
       await pool.query(
         `INSERT INTO inventory_units(id,product_id,serial_code,created_at)
-         VALUES($1,$2,$3,now() + make_interval(secs => $4))`,
+         VALUES($1,$2,$3,strftime('%Y-%m-%dT%H:%M:%fZ','now','+' || $4 || ' seconds'))`,
         [id, serialProduct, `OLD-SERIAL-${randomUUID()}`, index],
       );
     const codes = await pool.query<{ id: string; code: string; serial_code: string }>(
@@ -647,7 +643,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
 
   it('takes split payments that must match the total', async () => {
     const password = 'split payment password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { one: randomUUID(), two: randomUUID(), admin: randomUUID() };
     const emails = {
       one: `split-one-${randomUUID()}@example.com`,
@@ -656,13 +652,13 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Split One',$2,$7,'seller',now()),($3,'Split Two',$4,$7,'seller',now()),
-             ($5,'Split Admin',$6,$7,'admin',now())`,
+       VALUES($1,'Split One',$2,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Split Two',$4,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             ($5,'Split Admin',$6,$7,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ids.one, emails.one, ids.two, emails.two, ids.admin, emails.admin, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), ids.admin],
     );
@@ -674,7 +670,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     const productId = randomUUID();
     await pool.query(
       `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
-       VALUES($1,$2,'Split Car','Acme','Split',100000,100000,5,now())`,
+       VALUES($1,$2,'Split Car','Acme','Split',100000,100000,5,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [productId, `SPLIT-${randomUUID()}`],
     );
     const total = 100000 + Math.floor((100000 * tax) / 10000);
@@ -753,7 +749,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
 
   it('bills one row per SKU at its sticker price, with row discounts, set cars and coupons', async () => {
     const password = 'desk password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), seller: randomUUID(), owner: randomUUID() };
     const emails = {
       admin: `desk-admin-${randomUUID()}@example.com`,
@@ -762,13 +758,13 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Desk Admin',$2,$7,'admin',now()),($3,'Desk Seller',$4,$7,'seller',now()),
-             ($5,'Desk Owner',$6,$7,'super_admin',now())`,
+       VALUES($1,'Desk Admin',$2,$7,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Desk Seller',$4,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             ($5,'Desk Owner',$6,$7,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ids.admin, emails.admin, ids.seller, emails.seller, ids.owner, emails.owner, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), ids.admin],
     );
@@ -1019,7 +1015,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     const coupon = `DESK${randomUUID().slice(0, 6).toUpperCase()}`;
     await pool.query(
       `INSERT INTO commerce_vouchers(id,code,kind,value,minimum_subtotal_paise,use_scope,expires_at,created_by)
-       VALUES($1,$2,'percent',1000,0,'global_once',now()+interval '1 day',$3)`,
+       VALUES($1,$2,'percent',1000,0,'global_once',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'),$3)`,
       [randomUUID(), coupon, ids.owner],
     );
     expect(
@@ -1098,7 +1094,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
 
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {
     const password = 'bill edit password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { one: randomUUID(), two: randomUUID(), admin: randomUUID() };
     const emails = {
       one: `edit-one-${randomUUID()}@example.com`,
@@ -1107,13 +1103,13 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Edit One',$2,$7,'seller',now()),($3,'Edit Two',$4,$7,'seller',now()),
-             ($5,'Edit Admin',$6,$7,'admin',now())`,
+       VALUES($1,'Edit One',$2,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Edit Two',$4,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             ($5,'Edit Admin',$6,$7,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ids.one, emails.one, ids.two, emails.two, ids.admin, emails.admin, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), ids.admin],
     );
@@ -1127,8 +1123,8 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     const numbered = randomUUID();
     await pool.query(
       `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
-       VALUES($1,$2,'Edit Bulk Car','Acme','Edit',10000,10000,5,now(),false),
-             ($3,$4,'Edit Numbered Car','Acme','Edit',50000,50000,1,now(),true)`,
+       VALUES($1,$2,'Edit Bulk Car','Acme','Edit',10000,10000,5,strftime('%Y-%m-%dT%H:%M:%fZ','now'),false),
+             ($3,$4,'Edit Numbered Car','Acme','Edit',50000,50000,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),true)`,
       [bulk, `EDIT-${randomUUID()}`, numbered, `EDIT-${randomUUID()}`],
     );
     const unitId = randomUUID();
@@ -1251,7 +1247,7 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     const eventId = randomUUID();
     await pool.query(
       `INSERT INTO events(id,name,starts_on,ends_on,status,created_by)
-       VALUES($1,'Edit Fair',current_date,current_date,'live',$2)`,
+       VALUES($1,'Edit Fair',date('now','+330 minutes'),date('now','+330 minutes'),'live',$2)`,
       [eventId, ids.admin],
     );
     await pool.query('UPDATE catalogue_products SET available=available-2 WHERE id=$1', [bulk]);
@@ -1288,5 +1284,383 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
       ).rows[0].quantity,
     ).toBe(2);
     expect(await stock(bulk)).toBe(3);
+  });
+
+  describe('races and rollbacks on D1 (atomic batches)', () => {
+    const password = 'race password 123';
+    const ids = { one: randomUUID(), two: randomUUID(), admin: randomUUID(), owner: randomUUID() };
+    let one: Record<string, string>;
+    let two: Record<string, string>;
+    let admin: Record<string, string>;
+    let taxBps = 0;
+    const withTax = (paise: number) => paise + Math.floor((paise * taxBps) / 10000);
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      expect(login.statusCode, login.body).toBe(200);
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const bill = (headers: Record<string, string>, payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers,
+        payload: {
+          channel: 'offline',
+          idempotencyKey: randomUUID(),
+          customerName: 'Walk-in customer',
+          paymentMethod: 'cash',
+          ...payload,
+        },
+      });
+    const newProduct = async (available: number, serial: boolean, price = 10000) => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO catalogue_products
+          (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
+         VALUES($1,$2,$3,'Acme','Race',$4,$4,$5,strftime('%Y-%m-%dT%H:%M:%fZ','now'),$6)`,
+        [id, `RACE-${randomUUID()}`, `Race Car ${id.slice(0, 6)}`, price, available, serial],
+      );
+      return id;
+    };
+    const newUnit = async (productId: string, piecesTotal = 1, piecesLeft = piecesTotal) => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO inventory_units(id,product_id,serial_code,sticker_price_paise,pieces_total,pieces_left)
+         VALUES($1,$2,$3,$4,$5,$6)`,
+        [id, productId, `RACE-UNIT-${randomUUID()}`, 20000, piecesTotal, piecesLeft],
+      );
+      const row = await pool.one<{ code: string }>('SELECT code FROM inventory_units WHERE id=$1', [
+        id,
+      ]);
+      return { id, code: row!.code };
+    };
+    const available = async (productId: string) =>
+      (await pool.one<{ available: number }>(
+        'SELECT available FROM catalogue_products WHERE id=$1',
+        [productId],
+      ))!.available;
+    const unit = async (id: string) =>
+      (await pool.one<Record<string, unknown>>(
+        'SELECT state,pieces_left,pieces_sold_paise,sold_price_paise,sale_reference FROM inventory_units WHERE id=$1',
+        [id],
+      ))!;
+    const count = async (query: string, params: unknown[]) =>
+      Number((await pool.one<{ n: number }>(query, params))!.n);
+
+    beforeAll(async () => {
+      const hash = await hashPassword(password);
+      const email = (key: string) => `race-${key}-${ids[key as keyof typeof ids]}@example.com`;
+      await pool.query(
+        `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+         VALUES($1,'Race One',$2,$9,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+               ($3,'Race Two',$4,$9,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+               ($5,'Race Admin',$6,$9,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+               ($7,'Race Owner',$8,$9,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+        [
+          ids.one,
+          email('one'),
+          ids.two,
+          email('two'),
+          ids.admin,
+          email('admin'),
+          ids.owner,
+          email('owner'),
+          hash,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+         SELECT $1,'Tiny Kars','TK',0,1,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active=1)`,
+        [randomUUID(), ids.admin],
+      );
+      taxBps = (await pool.one<{ default_tax_bps: number }>(
+        'SELECT default_tax_bps FROM billing_settings WHERE active=1',
+      ))!.default_tax_bps;
+      one = await headersFor(email('one'));
+      two = await headersFor(email('two'));
+      admin = await headersFor(email('admin'));
+    });
+
+    it('sells one physical car once when two staff scan it at the same moment', async () => {
+      const productId = await newProduct(2, true);
+      const car = await newUnit(productId);
+      await newUnit(productId);
+      const items = [{ productId, quantity: 1, unitCodes: [car.code] }];
+      const results = await simultaneously([
+        () => bill(one, { items }),
+        () => bill(two, { items }),
+      ]);
+      expect(results.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+      expect(results.find((r) => r.statusCode === 409)!.json().error.code).toBe(
+        'UNIT_NOT_AVAILABLE',
+      );
+      expect(await unit(car.id)).toMatchObject({ state: 'sold' });
+      expect(await available(productId)).toBe(1);
+      expect(
+        await count('SELECT count(*) AS n FROM billing_invoice_item_units WHERE unit_id=$1', [
+          car.id,
+        ]),
+      ).toBe(1);
+      expect(
+        await count(
+          `SELECT count(*) AS n FROM inventory_movements WHERE product_id=$1 AND reason='Offline invoice sale'`,
+          [productId],
+        ),
+      ).toBe(1);
+    });
+
+    it('never oversells the last single cars of a set when bills arrive together', async () => {
+      const productId = await newProduct(1, true);
+      const set = await newUnit(productId, 3, 2);
+      const sellOne = (headers: Record<string, string>) =>
+        bill(headers, {
+          items: [
+            {
+              productId,
+              quantity: 1,
+              unitCodes: [set.code],
+              pieceSale: true,
+              unitPricePaise: 5000,
+            },
+          ],
+        });
+      // Three single cars asked for, two left: exactly two bills go through.
+      const results = await simultaneously([
+        () => sellOne(one),
+        () => sellOne(two),
+        () => sellOne(admin),
+      ]);
+      expect(results.map((r) => r.statusCode).sort()).toEqual([201, 201, 409]);
+      // The loser sees the set sold out (as with PostgreSQL), or the count change if it raced to the end.
+      expect(['UNIT_NOT_AVAILABLE', 'PIECES_LEFT']).toContain(
+        results.find((r) => r.statusCode === 409)!.json().error.code,
+      );
+      expect(await unit(set.id)).toMatchObject({
+        state: 'sold',
+        pieces_left: 0,
+        pieces_sold_paise: 10000,
+        sold_price_paise: 10000,
+      });
+      // The set left the store once, when its last car went.
+      expect(await available(productId)).toBe(0);
+
+      // Two bills each wanting the last 2 cars of another set: one wins, never negative.
+      const productTwo = await newProduct(1, true);
+      const setTwo = await newUnit(productTwo, 4, 2);
+      const sellTwo = (headers: Record<string, string>) =>
+        bill(headers, {
+          items: [
+            {
+              productId: productTwo,
+              quantity: 2,
+              unitCodes: [setTwo.code],
+              pieceSale: true,
+              unitPricePaise: 5000,
+            },
+          ],
+        });
+      const pair = await simultaneously([() => sellTwo(one), () => sellTwo(two)]);
+      expect(pair.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+      expect(await unit(setTwo.id)).toMatchObject({
+        state: 'sold',
+        pieces_left: 0,
+        pieces_sold_paise: 10000,
+      });
+      expect(await available(productTwo)).toBe(0);
+    });
+
+    it('leaves no invoice, payment, coupon use or stock change when a bill fails mid-way', async () => {
+      const productId = await newProduct(3, true);
+      const car = await newUnit(productId);
+      const bulk = await newProduct(4, false);
+      const coupon = `ROLL${randomUUID().slice(0, 6).toUpperCase()}`;
+      const voucherId = randomUUID();
+      await pool.query(
+        `INSERT INTO commerce_vouchers(id,code,kind,value,minimum_subtotal_paise,use_scope,expires_at,created_by)
+         VALUES($1,$2,'fixed',1000,0,'global_once',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'),$3)`,
+        [voucherId, coupon, ids.owner],
+      );
+      const movementsBefore = await count('SELECT count(*) AS n FROM inventory_movements', []);
+      const invoicesBefore = await count('SELECT count(*) AS n FROM billing_invoices', []);
+      // Forces the batch to fail at the last payment row, after the stock, the invoice, its
+      // rows and the coupon use were already written inside the same batch.
+      await pool.exec(
+        "CREATE TRIGGER test_interrupt_bill BEFORE INSERT ON billing_invoice_payments WHEN NEW.reference = 'INTERRUPT' BEGIN SELECT RAISE(ABORT, 'simulated outage'); END;",
+      );
+      const idempotencyKey = randomUUID();
+      const total = withTax(20000 + 10000 - 1000);
+      const payload = {
+        idempotencyKey,
+        couponCode: coupon,
+        paymentMethod: undefined,
+        payments: [
+          { method: 'cash', amountPaise: 10000 },
+          { method: 'upi', amountPaise: total - 10000, reference: 'INTERRUPT' },
+        ],
+        items: [
+          { productId, quantity: 1, unitCodes: [car.code] },
+          { productId: bulk, quantity: 1 },
+        ],
+      };
+      try {
+        const failed = await bill(one, payload);
+        expect(failed.statusCode, failed.body).toBe(503);
+        expect(failed.json().error.code).toBe('BILLING_UNAVAILABLE');
+      } finally {
+        await pool.exec('DROP TRIGGER test_interrupt_bill;');
+      }
+      expect(await count('SELECT count(*) AS n FROM billing_invoices', [])).toBe(invoicesBefore);
+      expect(
+        await count('SELECT count(*) AS n FROM billing_invoices WHERE idempotency_key=$1', [
+          idempotencyKey,
+        ]),
+      ).toBe(0);
+      expect(
+        await count(
+          `SELECT count(*) AS n FROM billing_invoice_payments p
+            WHERE NOT EXISTS (SELECT 1 FROM billing_invoices i WHERE i.id=p.invoice_id)`,
+          [],
+        ),
+      ).toBe(0);
+      expect(
+        await count('SELECT count(*) AS n FROM billing_coupon_uses WHERE voucher_id=$1', [
+          voucherId,
+        ]),
+      ).toBe(0);
+      expect(await unit(car.id)).toMatchObject({ state: 'available', sale_reference: null });
+      expect(await available(productId)).toBe(3);
+      expect(await available(bulk)).toBe(4);
+      expect(await count('SELECT count(*) AS n FROM inventory_movements', [])).toBe(
+        movementsBefore,
+      );
+      // Nothing half-written blocks the retry: the same submission now goes through once.
+      const retried = await bill(one, payload);
+      expect(retried.statusCode, retried.body).toBe(201);
+      expect(retried.json().invoice).toMatchObject({ coupon_code: coupon, total_paise: total });
+      expect(await unit(car.id)).toMatchObject({ state: 'sold' });
+      expect(await available(productId)).toBe(2);
+      expect(await available(bulk)).toBe(3);
+    });
+
+    it('lets a use-once coupon go on only one of two bills made at the same moment', async () => {
+      const productId = await newProduct(5, false);
+      const coupon = `ONCE${randomUUID().slice(0, 6).toUpperCase()}`;
+      const voucherId = randomUUID();
+      await pool.query(
+        `INSERT INTO commerce_vouchers(id,code,kind,value,minimum_subtotal_paise,use_scope,expires_at,created_by)
+         VALUES($1,$2,'fixed',500,0,'global_once',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'),$3)`,
+        [voucherId, coupon, ids.owner],
+      );
+      const withCoupon = (headers: Record<string, string>) =>
+        bill(headers, { couponCode: coupon, items: [{ productId, quantity: 1 }] });
+      const results = await simultaneously([() => withCoupon(one), () => withCoupon(two)]);
+      expect(results.map((r) => r.statusCode).sort()).toEqual([201, 400]);
+      expect(results.find((r) => r.statusCode === 400)!.json().error.code).toBe('COUPON_USED');
+      expect(
+        await count('SELECT count(*) AS n FROM billing_coupon_uses WHERE voucher_id=$1', [
+          voucherId,
+        ]),
+      ).toBe(1);
+      // The refused bill took no stock.
+      expect(await available(productId)).toBe(4);
+    });
+
+    it('lets only one of an edit and a cancellation of the same bill win', async () => {
+      const productId = await newProduct(5, false);
+      const car = await newUnit(await newProduct(1, true));
+      const issued = await bill(one, {
+        items: [
+          { productId, quantity: 2 },
+          {
+            productId: (await pool.one<{ product_id: string }>(
+              'SELECT product_id FROM inventory_units WHERE id=$1',
+              [car.id],
+            ))!.product_id,
+            quantity: 1,
+            unitCodes: [car.code],
+          },
+        ],
+      });
+      expect(issued.statusCode, issued.body).toBe(201);
+      const original = issued.json().invoice as { id: string };
+      expect(await available(productId)).toBe(3);
+      const [edit, cancel] = await simultaneously([
+        () =>
+          app.inject({
+            method: 'POST',
+            url: `/api/billing/invoices/${original.id}/replace`,
+            headers: one,
+            payload: {
+              reason: 'Customer kept one car',
+              idempotencyKey: randomUUID(),
+              customerName: 'Walk-in customer',
+              paymentMethod: 'cash',
+              items: [{ productId, quantity: 1 }],
+            },
+          }),
+        () =>
+          app.inject({
+            method: 'POST',
+            url: `/api/billing/invoices/${original.id}/cancel`,
+            headers: admin,
+            payload: { reason: 'Customer returned everything' },
+          }),
+      ]);
+      expect([edit.statusCode, cancel.statusCode].sort()).toEqual([201, 409]);
+      const loser = edit.statusCode === 409 ? edit : cancel;
+      expect(loser.json().error.code).toBe('INVOICE_CLOSED');
+      // Exactly one credit note, and stock matches whichever won.
+      expect(
+        await count(
+          `SELECT count(*) AS n FROM billing_invoice_corrections WHERE invoice_id=$1 AND kind='void_notice'`,
+          [original.id],
+        ),
+      ).toBe(1);
+      const replacements = await count(
+        'SELECT count(*) AS n FROM billing_invoices WHERE replaces_invoice_id=$1',
+        [original.id],
+      );
+      expect(replacements).toBe(edit.statusCode === 201 ? 1 : 0);
+      expect(await available(productId)).toBe(edit.statusCode === 201 ? 4 : 5);
+      expect(await unit(car.id)).toMatchObject({ state: 'available' });
+    });
+
+    it('lets an edit sell again the very piece its cancellation puts back', async () => {
+      const serial = await newProduct(1, true);
+      const car = await newUnit(serial);
+      const issued = await bill(one, {
+        items: [{ productId: serial, quantity: 1, unitCodes: [car.code] }],
+      });
+      expect(issued.statusCode, issued.body).toBe(201);
+      const replaced = await app.inject({
+        method: 'POST',
+        url: `/api/billing/invoices/${issued.json().invoice.id}/replace`,
+        headers: one,
+        payload: {
+          reason: 'Customer name was wrong',
+          idempotencyKey: randomUUID(),
+          customerName: 'Correct Customer',
+          paymentMethod: 'upi',
+          items: [{ productId: serial, quantity: 1, unitCodes: [car.code] }],
+        },
+      });
+      expect(replaced.statusCode, replaced.body).toBe(201);
+      expect(replaced.json().invoice).toMatchObject({ customer_name: 'Correct Customer' });
+      expect(await unit(car.id)).toMatchObject({
+        state: 'sold',
+        sale_reference: replaced.json().invoice.invoice_number,
+      });
+      expect(await available(serial)).toBe(0);
+    });
   });
 });
