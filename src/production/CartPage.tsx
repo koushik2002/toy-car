@@ -53,7 +53,7 @@ export function CartPage() {
       <div className="breadcrumbs">
         <Link to="/">Home</Link>
         <ChevronRight size={13} />
-        Your shopping cart
+        Your garage
       </div>
       <div className="page-heading">
         <span className="eyebrow red">SHELF SPACE WELL SPENT</span>
@@ -142,7 +142,7 @@ export function CartPage() {
         </div>
       ) : (
         <Empty
-          title="Your shopping cart is waiting"
+          title="Your garage is waiting"
           detail="Start with one car. Who knows where it'll lead?"
         >
           <Link to="/shop" className="btn btn-primary">

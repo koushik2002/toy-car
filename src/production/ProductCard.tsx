@@ -87,7 +87,9 @@ export function ProductCard({ product }: { product: CatalogueProduct }) {
             {product.mrpPaise > product.pricePaise && <del>{money(product.mrpPaise)}</del>}
             <p className={`stock-note ${isLowStock(product) ? 'low' : ''}`}>
               {!product.available
-                ? 'Sold out'
+                ? product.atEvent
+                  ? `At event · ${product.atEvent}`
+                  : 'Sold out'
                 : isLowStock(product)
                   ? `● Only ${product.available} left`
                   : '● In stock'}

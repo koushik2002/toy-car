@@ -23,9 +23,7 @@ async function login(page: Page, email: string) {
 async function verify(page: Page, selector: string, path: string) {
   const mascot = page.locator(selector);
   await mascot.waitFor();
-  const loaded = await mascot.evaluate(
-    (element) => !(element instanceof HTMLImageElement) || element.naturalWidth > 0,
-  );
+  const loaded = await mascot.evaluate((image: HTMLImageElement) => image.naturalWidth > 0);
   if (!loaded) throw new Error(`${selector} did not load.`);
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,
@@ -38,7 +36,7 @@ async function capture(name: string, viewport: { width: number; height: number }
   const publicContext = await browser.newContext({ viewport });
   const home = await publicContext.newPage();
   await home.goto(baseUrl, { waitUntil: 'networkidle' });
-  await verify(home, '.garage-hero-art img', `${output}/home-${name}.png`);
+  await verify(home, '.hero-mascot', `${output}/home-${name}.png`);
   await publicContext.close();
 
   const customerContext: BrowserContext = await browser.newContext({ viewport });
@@ -47,13 +45,7 @@ async function capture(name: string, viewport: { width: number; height: number }
   await account.goto(`${baseUrl}/account`, { waitUntil: 'networkidle' });
   await verify(account, '.account-mascot', `${output}/account-${name}.png`);
   await customerContext.close();
-
-  const sellerContext: BrowserContext = await browser.newContext({ viewport });
-  const billing = await sellerContext.newPage();
-  await login(billing, 'seller@tinykars.local');
-  await billing.goto(`${baseUrl}/admin/billing`, { waitUntil: 'networkidle' });
-  await verify(billing, '.counter-scan', `${output}/billing-${name}.png`);
-  await sellerContext.close();
+  // The billing desk no longer shows the mascot: staff screens keep to the work.
 }
 
 try {

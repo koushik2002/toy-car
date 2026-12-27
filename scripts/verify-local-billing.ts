@@ -16,14 +16,12 @@ try {
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.waitForURL('**/billing');
   await page.goto('http://127.0.0.1:5173/billing');
-  await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
-  await page.getByText('Customer details (optional)', { exact: true }).click();
+  await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
   await page.getByLabel('Customer name').fill('Production Walkthrough');
-  await page.getByText('Find product', { exact: true }).click();
-  const picker = page.getByLabel('Product name or SKU');
+  const picker = page.getByLabel(/Scan or search/);
   await picker.fill('482916-P000001');
-  await page.getByRole('button', { name: /Blue Sports Car.*Add/ }).waitFor();
   await picker.press('Enter');
+  await page.locator('table.pos-lines tbody tr', { hasText: 'Blue Sports Car' }).waitFor();
   await page.getByLabel('Payment received by').selectOption('upi');
   await page.getByRole('button', { name: 'Generate bill' }).click();
   await page.waitForURL('**/admin/billing/invoices/**');

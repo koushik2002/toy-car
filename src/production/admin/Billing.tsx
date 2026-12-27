@@ -1,42 +1,22 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Download, Pencil, Printer, ReceiptText, Save, Settings2 } from 'lucide-react';
-import './products.css';
-import { ApiError, dateTime, money, mutate, apiBase } from '../api';
-import { EditEventBill } from './EditEventBill';
+import {
+  ArrowLeft,
+  Ban,
+  Download,
+  Pencil,
+  Printer,
+  ReceiptText,
+  Save,
+  Settings2,
+} from 'lucide-react';
+import { dateTime, money, mutate, apiBase, type Invoice } from '../api';
 import { InvoiceDocument } from '../InvoiceDocument';
-import { Badge, Empty, ErrorPanel, PageLoading, useUI } from '../ui';
+import { BillingDesk } from './BillingDesk';
+import { Badge, ErrorPanel, Modal, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
-import { InvoiceSheet, type EventBilling } from './InvoiceSheet';
-import { InvoiceRevisions } from './InvoiceRevisions';
-import { todayIst, type SavedInvoice } from './invoiceModel';
-import { EditableBarcode } from './EditableBarcode';
 
-type InvoiceSummary = {
-  id: string;
-  invoice_number: string;
-  order_id: string | null;
-  channel: 'online' | 'offline';
-  customer_name: string;
-  customer_phone: string;
-  coupon_code: string;
-  total_paise: number;
-  created_at: string;
-  bill_date: string;
-  payment_method: string;
-  payment_breakdown: { cash: number; upi: number; card: number } | null;
-  stock_type: string;
-  event_id: string | null;
-};
-type EligibleOrder = {
-  id: string;
-  total_paise: number;
-  status: string;
-  created_at: string;
-  customer_name: string;
-  email: string;
-};
 type BillingSettings = {
   id: string;
   legalName: string;
@@ -45,351 +25,14 @@ type BillingSettings = {
   defaultTaxBps: number;
   active: boolean;
 };
-const payments = [
-  ['cash', 'Cash'],
-  ['upi', 'UPI'],
-  ['card', 'Card'],
-  ['bank_transfer', 'Bank transfer'],
-] as const;
-const paymentLabel = (invoice: InvoiceSummary) => {
-  if (invoice.payment_breakdown)
-    return (['cash', 'upi', 'card'] as const)
-      .filter((m) => invoice.payment_breakdown![m] > 0)
-      .map((m) => m.toUpperCase())
-      .join(' + ');
-  if (!invoice.payment_method) return '—';
-  return invoice.payment_method === 'upi' ? 'UPI' : invoice.payment_method.replaceAll('_', ' ');
-};
 
-export function BillingPage({ event }: { event?: EventBilling } = {}) {
-  const ui = useUI();
-  const navigate = useNavigate();
-  const { csrfToken, manager, superAdmin } = useRole();
-  const [queryParams] = useSearchParams();
-  const [view, setView] = useState<'counter' | 'history' | 'settings'>(() =>
-    superAdmin && !event && queryParams.get('view') === 'settings' ? 'settings' : 'counter',
-  );
-  const [historyQuery, setHistoryQuery] = useState('');
-  const [stockFilter, setStockFilter] = useState('all');
-  const today = todayIst();
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
-  const [historyPayment, setHistoryPayment] = useState('');
-  const [historyOffset, setHistoryOffset] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const historyParams = new URLSearchParams();
-  if (historyQuery.trim()) historyParams.set('q', historyQuery.trim());
-  if (stockFilter !== 'all') historyParams.set('stock', stockFilter);
-  if (superAdmin && from) historyParams.set('from', from);
-  if (superAdmin && to) historyParams.set('to', to);
-  if (event) historyParams.set('eventId', event.id);
-  if (historyPayment) historyParams.set('payment', historyPayment);
-  const invoices = useResource<{ items: InvoiceSummary[]; total: number; totalPaise: number }>(
-    view === 'history' ? `/billing/invoices?${historyParams}&offset=${historyOffset}` : null,
-  );
-  const eligible = useResource<{ items: EligibleOrder[] }>(
-    manager && !event && view === 'history' ? '/billing/eligible-orders' : null,
-  );
-  const active = useResource<{ settings: BillingSettings | null }>('/billing/settings/active');
-
-  async function invoiceOnline(submission: FormEvent<HTMLFormElement>) {
-    submission.preventDefault();
-    const orderId = String(new FormData(submission.currentTarget).get('orderId') || '');
-    setBusy(true);
-    await ui.run(async () => {
-      const result = await mutate<{ invoice: { id: string } }>(
-        '/billing/invoices',
-        { channel: 'online', orderId, idempotencyKey: newKey() },
-        csrfToken,
-      );
-      navigate(`/admin/billing/invoices/${result.invoice.id}`);
-    }, 'Online invoice issued.');
-    setBusy(false);
-  }
-
+/** The billing desk, with the shop's invoice settings below it for the super admin. */
+export function BillingPage() {
+  const { superAdmin } = useRole();
   return (
-    <>
-      {!event && <PageHeading title="Billing desk" />}
-      {event && (
-        <div className="billing-context">
-          <span>{event.name} · Selling</span>
-        </div>
-      )}
-      <div className="billing-page inv-desk">
-        <div className="billing-actions" role="group" aria-label="Billing views">
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={view === 'counter'}
-            onClick={() => setView('counter')}
-          >
-            New bill
-          </button>
-          <button
-            type="button"
-            className="btn"
-            aria-pressed={view === 'history'}
-            onClick={() => setView('history')}
-          >
-            Bill history
-          </button>
-          {superAdmin && !event && (
-            <button
-              type="button"
-              className="btn"
-              aria-pressed={view === 'settings'}
-              onClick={() => setView('settings')}
-            >
-              Billing settings
-            </button>
-          )}
-        </div>
-        {view === 'counter' && (
-          <>
-            {active.data?.settings === null && (
-              <p className="form-error" role="alert">
-                Billing settings must be activated before issuing a bill.
-              </p>
-            )}
-            <InvoiceSheet
-              mode="new"
-              event={event}
-              onSaved={(id) => navigate(`/admin/billing/invoices/${id}`)}
-            />
-          </>
-        )}
-        {view === 'history' && (
-          <>
-            {manager && !event && (
-              <div className="panel">
-                <h2>Invoice a paid online order</h2>
-                {eligible.error ? (
-                  <ErrorPanel error={eligible.error} retry={eligible.reload} />
-                ) : eligible.loading ? (
-                  <p role="status">Loading paid orders…</p>
-                ) : eligible.data?.items.length ? (
-                  <form className="cr-inline-form" onSubmit={invoiceOnline}>
-                    <label>
-                      Order
-                      <select name="orderId" required>
-                        {eligible.data.items.map((order) => (
-                          <option key={order.id} value={order.id}>
-                            {order.customer_name} · {money(order.total_paise)} ·{' '}
-                            {dateTime(order.created_at)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <button className="btn btn-primary" disabled={busy}>
-                      Issue online invoice
-                    </button>
-                  </form>
-                ) : (
-                  <p className="muted">Every paid online order already has an invoice.</p>
-                )}
-              </div>
-            )}
-            <div className="panel table-panel">
-              <h2>{superAdmin ? 'All bills' : 'Today’s bills'}</h2>
-              <p className="muted">
-                {superAdmin
-                  ? 'Search every bill or choose a date range. Open any bill to edit it.'
-                  : 'You can open and edit bills dated today (India time). Earlier bills are kept by the super admin.'}
-              </p>
-              <div className="admin-toolbar">
-                {superAdmin && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-small"
-                      onClick={() => {
-                        setFrom(today);
-                        setTo(today);
-                        setHistoryOffset(0);
-                      }}
-                    >
-                      Today
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-small"
-                      onClick={() => {
-                        setFrom('');
-                        setTo('');
-                        setHistoryOffset(0);
-                      }}
-                    >
-                      All dates
-                    </button>
-                  </>
-                )}
-                <input
-                  aria-label="Search bills"
-                  value={historyQuery}
-                  onChange={(e) => {
-                    setHistoryQuery(e.target.value);
-                    setHistoryOffset(0);
-                  }}
-                  placeholder="Bill, customer, model or barcode"
-                />
-                <select
-                  aria-label="Stock type"
-                  value={stockFilter}
-                  onChange={(e) => {
-                    setStockFilter(e.target.value);
-                    setHistoryOffset(0);
-                  }}
-                >
-                  <option value="all">All stock</option>
-                  <option>Regular</option>
-                  <option>Custom</option>
-                  <option>Mixed</option>
-                </select>
-                {superAdmin && (
-                  <>
-                    <label>
-                      From
-                      <input
-                        type="date"
-                        value={from}
-                        onChange={(e) => {
-                          setFrom(e.target.value);
-                          setHistoryOffset(0);
-                        }}
-                      />
-                    </label>
-                    <label>
-                      To
-                      <input
-                        type="date"
-                        value={to}
-                        onChange={(e) => {
-                          setTo(e.target.value);
-                          setHistoryOffset(0);
-                        }}
-                      />
-                    </label>
-                  </>
-                )}
-                <select
-                  aria-label="Filter payment"
-                  value={historyPayment}
-                  onChange={(e) => {
-                    setHistoryPayment(e.target.value);
-                    setHistoryOffset(0);
-                  }}
-                >
-                  <option value="">All payments</option>
-                  {[...payments, ['split', 'Split']].map(([m, label]) => (
-                    <option key={m} value={m}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-                <a
-                  className="btn btn-small"
-                  href={`${apiBase}/billing/invoices?${historyParams}&export=csv`}
-                  download
-                >
-                  Export Excel (CSV)
-                </a>
-              </div>
-              {invoices.data && (
-                <p>
-                  <strong>{money(invoices.data.totalPaise)}</strong> · {invoices.data.total}{' '}
-                  matching bills
-                </p>
-              )}
-              {invoices.error ? (
-                <ErrorPanel error={invoices.error} retry={invoices.reload} />
-              ) : invoices.loading ? (
-                <p role="status">Loading bills…</p>
-              ) : invoices.data?.items.length ? (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Invoice</th>
-                        <th>Date</th>
-                        <th>Customer</th>
-                        <th>Sale</th>
-                        <th>Stock</th>
-                        <th>Payment</th>
-                        <th>Total</th>
-                        <th>
-                          <span className="psheet-sr">Edit</span>
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {invoices.data.items.map((invoice) => (
-                        <tr key={invoice.id}>
-                          <td>
-                            <Link to={`/admin/billing/invoices/${invoice.id}`}>
-                              {invoice.invoice_number}
-                            </Link>
-                          </td>
-                          <td className="nowrap">{invoice.bill_date}</td>
-                          <td>
-                            {invoice.customer_name || <span className="muted">Walk-in</span>}
-                            {invoice.customer_phone && <small> {invoice.customer_phone}</small>}
-                          </td>
-                          <td>
-                            <Badge
-                              status={invoice.channel === 'online' ? 'shipped' : 'confirmed'}
-                              label={
-                                invoice.channel === 'online'
-                                  ? 'Online'
-                                  : invoice.event_id
-                                    ? 'Event'
-                                    : 'Counter'
-                              }
-                            />
-                          </td>
-                          <td>{invoice.stock_type}</td>
-                          <td>{paymentLabel(invoice)}</td>
-                          <td className="nowrap">{money(invoice.total_paise)}</td>
-                          <td>
-                            <Link
-                              className="btn btn-small"
-                              to={`/admin/billing/invoices/${invoice.id}`}
-                              aria-label={`Edit ${invoice.invoice_number}`}
-                            >
-                              <Pencil size={14} /> Edit
-                            </Link>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <Empty title="No matching bills" />
-              )}
-              {!!invoices.data && invoices.data.total > 50 && (
-                <div className="billing-actions">
-                  <button
-                    className="btn"
-                    disabled={historyOffset === 0}
-                    onClick={() => setHistoryOffset(Math.max(0, historyOffset - 50))}
-                  >
-                    Previous
-                  </button>
-                  <button
-                    className="btn"
-                    disabled={historyOffset + 50 >= invoices.data.total}
-                    onClick={() => setHistoryOffset(historyOffset + 50)}
-                  >
-                    Next
-                  </button>
-                </div>
-              )}
-            </div>
-          </>
-        )}
-        {view === 'settings' && superAdmin && <BillingSettingsPanel onActivated={active.reload} />}
-      </div>
-    </>
+    <BillingDesk
+      settingsPanel={superAdmin ? <BillingSettingsPanel onActivated={() => {}} /> : null}
+    />
   );
 }
 
@@ -513,78 +156,79 @@ function BillingSettingsPanel({ onActivated }: { onActivated: () => void }) {
 
 export function InvoicePage() {
   const { id } = useParams();
-  const { manager, superAdmin } = useRole();
-  const [editingEvent, setEditingEvent] = useState(false);
-  const [printing, setPrinting] = useState(false);
-  const invoice = useResource<{ invoice: SavedInvoice }>(id ? `/billing/invoices/${id}` : null);
-  const pricing = useResource<{
-    items: {
-      name: string;
-      sku: string;
-      serial_code: string | null;
-      purchase_price_paise: number | null;
-      sticker_price_paise: number | null;
-      unit_price_paise: number;
-      line_discount_paise: number;
-      quantity: number;
-    }[];
-  }>(manager && id && invoice.data ? `/admin/billing/invoices/${id}/prices` : null);
-  // The customer copy prints on its own: mark it printable, open the print dialog, then unmark.
+  const ui = useUI();
+  const navigate = useNavigate();
+  const { manager, csrfToken } = useRole();
+  const invoice = useResource<{
+    invoice: Invoice;
+    canEdit: boolean;
+    editBlockedReason: string | null;
+  }>(id ? `/billing/invoices/${id}` : null);
+  const [cancelling, setCancelling] = useState(false);
+  // "Print" on the billing desk opens the new bill here and prints it straight away.
+  const [params, setParams] = useSearchParams();
+  const loaded = Boolean(invoice.data);
   useEffect(() => {
-    if (!printing) return;
-    const done = () => setPrinting(false);
-    window.addEventListener('afterprint', done, { once: true });
-    const timer = window.setTimeout(() => window.print(), 60);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('afterprint', done);
-    };
-  }, [printing]);
+    if (!loaded || params.get('print') !== '1') return;
+    setParams({}, { replace: true });
+    const timer = window.setTimeout(() => window.print(), 300);
+    return () => window.clearTimeout(timer);
+  }, [loaded, params, setParams]);
   if (invoice.loading) return <PageLoading label="Loading invoice…" />;
   if (invoice.error || !invoice.data)
     return (
-      <div className="billing-page">
-        <PageHeading title="Invoice" kicker="TINY KARS / BILL" />
-        {invoice.error instanceof ApiError && invoice.error.status === 403 ? (
-          <Empty
-            title="This bill is from an earlier date"
-            detail={`${invoice.error.message} Bills dated today open from Bill history.`}
-          />
-        ) : (
-          <ErrorPanel
-            error={invoice.error || new Error('Invoice not found.')}
-            retry={invoice.reload}
-          />
-        )}
-        <Link className="btn" to="/admin/billing">
-          <ArrowLeft size={16} /> Back to the billing desk
-        </Link>
-      </div>
+      <ErrorPanel error={invoice.error || new Error('Invoice not found.')} retry={invoice.reload} />
     );
   const value = invoice.data.invoice;
+  const closed = value.cancelled || !!value.replaced_by;
   return (
-    <div className={`billing-page inv-desk${printing ? ' printing-copy' : ''}`}>
-      <PageHeading title={value.invoice_number} kicker="TINY KARS / BILL" />
-      <div className="billing-actions inv-page-actions">
-        <Link
-          className="btn"
-          to={value.event_id ? `/admin/events/${value.event_id}?sell=1` : '/admin/billing'}
-        >
-          <ArrowLeft size={16} /> Next customer
-        </Link>
-        {value.event_id && (superAdmin || value.bill_date === todayIst()) && (
-          <button className="btn" onClick={() => setEditingEvent(true)}>
-            Edit event bill (cars only)
-          </button>
+    <div className="billing-page">
+      <PageHeading title={value.invoice_number} kicker="TINY KARS / ISSUED BILL">
+        {value.replaces && <Badge status="pending" label="Edited" />}
+        {value.replaced_by ? (
+          <Badge status="draft" label="Replaced" />
+        ) : (
+          value.cancelled && <Badge status="failed" label="Cancelled" />
         )}
+      </PageHeading>
+      {value.replaces && (
+        <p className="notice">
+          Edited bill. Replaces{' '}
+          <Link to={`/admin/billing/invoices/${value.replaces.id}`}>{value.replaces.number}</Link>
+          {value.edit_reason ? `: ${value.edit_reason}` : '.'}
+        </p>
+      )}
+      {value.replaced_by && (
+        <p className="notice">
+          This bill was edited and replaced by{' '}
+          <Link to={`/admin/billing/invoices/${value.replaced_by.id}`}>
+            {value.replaced_by.number}
+          </Link>
+          . It stays on record, cancelled by a credit note.
+        </p>
+      )}
+      <div className="billing-actions">
+        <Link className="btn" to="/admin/billing">
+          <ArrowLeft size={16} /> Billing desk
+        </Link>
         {value.order_id && (
           <Link className="btn" to={`/admin/orders/${value.order_id}`}>
             Open order
           </Link>
         )}
-        <button className="btn" onClick={() => setPrinting(true)}>
-          <Printer size={17} /> Print customer copy
+        <button className="btn btn-primary" onClick={() => window.print()}>
+          <Printer size={17} /> Print / Save PDF
         </button>
+        {invoice.data.canEdit && (
+          <>
+            <button className="btn" onClick={() => navigate(`/admin/billing?edit=${value.id}`)}>
+              <Pencil size={16} /> Edit bill
+            </button>
+            <button className="btn" onClick={() => setCancelling(true)}>
+              <Ban size={16} /> Cancel bill
+            </button>
+          </>
+        )}
         <a
           className="btn"
           href={`${apiBase}/billing/invoices/${value.id}/download`}
@@ -592,88 +236,31 @@ export function InvoicePage() {
         >
           <Download size={17} /> Download invoice
         </a>
+        <a
+          className="btn"
+          href={`${apiBase}/billing/invoices/${value.id}/pdf`}
+          download={`${value.invoice_number}.pdf`}
+        >
+          <Download size={17} /> Download PDF
+        </a>
       </div>
       <div className="notice">
         <ReceiptText size={18} />
         <span>
-          Issued {dateTime(value.created_at)} IST · Bill date {value.bill_date}
-          {value.revision ? ` · Revision ${value.revision}` : ''}.
+          Issued {dateTime(value.created_at)} IST.{' '}
+          {closed
+            ? 'This bill is closed.'
+            : invoice.data.canEdit
+              ? 'Editing keeps this bill on record: it is cancelled by a credit note and a new bill is issued.'
+              : (invoice.data.editBlockedReason ?? 'Issued bills cannot be changed.')}
         </span>
       </div>
-      <InvoiceSheet
-        key={`${value.id}:${value.revision ?? 0}`}
-        mode="edit"
-        invoice={value}
-        onSaved={() => {
-          invoice.reload();
-          pricing.reload();
-        }}
-      />
-      {printing && <InvoiceDocument invoice={value} className="invoice-only bill-screen-preview" />}
-      {editingEvent && (
-        <EditEventBill
-          invoice={value}
-          onClose={() => setEditingEvent(false)}
-          onSaved={() => {
-            setEditingEvent(false);
-            invoice.reload();
-            pricing.reload();
-          }}
-        />
-      )}
-      <InvoiceRevisions revisions={value.revisions ?? []} />
-      {manager && pricing.data && (
-        <details className="panel">
-          <summary>Private purchase, sticker and sold prices</summary>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Product</th>
-                  <th>Barcode</th>
-                  <th>Purchase</th>
-                  <th>Sticker</th>
-                  <th>Sold before bill discount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pricing.data.items.map((row, index) => (
-                  <tr key={index}>
-                    <td>{row.name}</td>
-                    <td>
-                      {row.serial_code ? (
-                        <EditableBarcode serialCode={row.serial_code} onSaved={pricing.reload} />
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td>
-                      {row.purchase_price_paise === null
-                        ? 'Unknown'
-                        : money(row.purchase_price_paise)}
-                    </td>
-                    <td>
-                      {row.sticker_price_paise === null
-                        ? 'Unknown'
-                        : money(row.sticker_price_paise)}
-                    </td>
-                    <td>
-                      {money(
-                        row.unit_price_paise - Math.floor(row.line_discount_paise / row.quantity),
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      )}
+      <InvoiceDocument invoice={value} className="invoice-only bill-screen-preview" />
       {!!value.corrections?.length && (
         <section className="panel invoice-corrections">
           <h2>Correction history</h2>
           <p className="muted">
-            Corrections recorded before bills became editable stay here as append-only records.
+            The issued invoice remains unchanged. These records are append-only.
           </p>
           <div className="cr-list">
             {value.corrections.map((correction) => (
@@ -691,7 +278,45 @@ export function InvoicePage() {
           </div>
         </section>
       )}
-      {manager && id && <InvoiceCorrectionForm invoiceId={id} onSaved={invoice.reload} />}
+      {manager && id && !closed && (
+        <InvoiceCorrectionForm invoiceId={id} onSaved={invoice.reload} />
+      )}
+      {cancelling && (
+        <Modal title={`Cancel ${value.invoice_number}`} onClose={() => setCancelling(false)}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const reason = String(new FormData(event.currentTarget).get('reason') || '').trim();
+              void ui
+                .run(
+                  () => mutate(`/billing/invoices/${value.id}/cancel`, { reason }, csrfToken),
+                  'Bill cancelled. Its items are back in stock.',
+                )
+                .then((ok) => {
+                  if (ok) {
+                    setCancelling(false);
+                    invoice.reload();
+                  }
+                });
+            }}
+          >
+            <p className="muted">
+              A credit note cancels the full bill and its items go back into stock. The bill itself
+              stays on record. Refund the customer the way they paid.
+            </p>
+            <label>
+              Reason
+              <input name="reason" required minLength={3} maxLength={500} />
+            </label>
+            <div className="cr-editor-actions">
+              <button type="button" className="btn" onClick={() => setCancelling(false)}>
+                Keep the bill
+              </button>
+              <button className="btn btn-primary">Cancel bill</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

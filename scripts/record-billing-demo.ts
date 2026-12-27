@@ -122,25 +122,22 @@ page.on('console', (message) => {
 
 try {
   await login(page, 'seller@tinykars.local', /\/admin\/billing$/);
-  await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
   await caption(page, 'SELLER VIEW — secure billing-only access');
 
   const sellerNav = page.getByRole('navigation', { name: 'Control room navigation' });
   await focus(page, sellerNav);
   await caption(page, 'Seller permissions: one billing desk, no admin controls');
 
-  await page.getByText('Customer details (optional)', { exact: true }).click();
   const customer = page.getByLabel('Customer name');
   await focus(page, customer);
   await customer.pressSequentially('Walk-in Collector', { delay: 40 });
-  await page.getByText('Find product', { exact: true }).click();
-  const picker = page.getByLabel('Product name or SKU');
+  const picker = page.getByLabel(/Scan or search/);
   await focus(page, picker);
   await picker.pressSequentially('482916-P000001', { delay: 55 });
-  await page.getByRole('button', { name: /Blue Sports Car.*Add/ }).waitFor();
-  await caption(page, 'Find a product by name or SKU, or scan a unit barcode');
+  await caption(page, 'Scan a label: the code, SKU or unit serial');
   await picker.press('Enter');
-  await page.getByText(/₹1,299 each/).waitFor();
+  await page.locator('table.pos-lines tbody tr', { hasText: 'Blue Sports Car' }).waitFor();
 
   const method = page.getByLabel('Payment received by');
   await focus(page, method);
@@ -166,8 +163,7 @@ try {
 
   await page.getByRole('link', { name: 'Billing desk' }).first().click();
   await page.waitForURL('**/admin/billing');
-  await page.getByRole('button', { name: 'Bill history' }).click();
-  const issuedBills = page.getByRole('heading', { name: 'Issued bills' });
+  const issuedBills = page.getByRole('heading', { name: 'ISSUED BILLS' });
   await issuedBills.scrollIntoViewIfNeeded();
   await caption(page, 'SAVED BILLS — every issued invoice stays in history');
   const latestInvoiceLink = page.getByRole('link', { name: invoiceNumber }).last();
@@ -184,9 +180,8 @@ try {
   await caption(page, 'Dashboard separates online revenue and counter billing');
 
   await page.getByRole('link', { name: 'Billing desk' }).click();
-  await page.getByRole('heading', { name: 'Billing desk', exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Bill history' }).click();
-  await page.getByRole('heading', { name: 'Issued bills' }).scrollIntoViewIfNeeded();
+  await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
+  await page.getByRole('heading', { name: 'ISSUED BILLS' }).scrollIntoViewIfNeeded();
   await caption(page, 'Admin billing history — online and counter invoices together');
   await focus(page, page.getByRole('link', { name: invoiceNumber }).last());
 

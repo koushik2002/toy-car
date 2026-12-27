@@ -13,8 +13,6 @@ import {
   ShoppingBag,
   Truck,
   UserRound,
-  Moon,
-  Sun,
   X,
 } from 'lucide-react';
 import {
@@ -25,10 +23,10 @@ import {
   type CatalogueResult,
 } from './api';
 import { useSession } from './session';
+import { eventLine, type EventAnnouncement } from './EventMessage';
 import { useCart } from './cart';
 import { useWishlist } from './wishlistStore';
 import { Empty, Modal, Photo, Quantity, useUI } from './ui';
-import { setAdminTheme, useAdminTheme } from './admin/theme';
 
 const scales = ['1:64', '1:43', '1:32', '1:24', '1:18'];
 const budgets = [499, 799, 999, 1499];
@@ -45,6 +43,26 @@ export function Logo() {
       <span>DIECAST. DONE RIGHT.</span>
     </Link>
   );
+}
+
+export type { EventAnnouncement };
+/** The shop's event message for today, if a super admin switched one on. Public. */
+export function useEventAnnouncement() {
+  const [value, setValue] = useState<EventAnnouncement | null>(null);
+  useEffect(() => {
+    let live = true;
+    cached<{ announcement: EventAnnouncement | null }>(
+      '/storefront/event-announcement',
+      'public',
+    ).then(
+      (result) => live && setValue(result.announcement),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return value;
 }
 
 /** Catalogue data is only requested when the visitor is allowed to browse. */
@@ -109,7 +127,7 @@ export function useOverview() {
 function teamLink(role: string | undefined) {
   if (role === 'seller') return { to: '/admin/billing', label: 'Billing desk' };
   if (role === 'staff') return { to: '/admin/orders', label: 'Order desk' };
-  if (role === 'admin' || role === 'super_admin') return { to: '/admin', label: 'Admin panel' };
+  if (role === 'admin' || role === 'super_admin') return { to: '/admin', label: 'Control room' };
   return null;
 }
 
@@ -130,6 +148,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const offers = useOffers();
   const hasOffers = offers.length > 0;
   const offerLink = `/shop?offer=${encodeURIComponent(offers[0] || '')}`;
+  const announcement = useEventAnnouncement();
   const team = teamLink(user?.role);
   const loginTo = `/account/login?next=${encodeURIComponent(location.pathname + location.search)}`;
 
@@ -163,62 +182,6 @@ export function Layout({ children }: { children: ReactNode }) {
     };
   }, [query, browsable]);
 
-  const adminTheme = useAdminTheme();
-  const billingDesk = location.pathname === '/admin/billing';
-  const eventsDesk = /^\/admin\/events(?:\/|$)/.test(location.pathname);
-  if (team && /^\/admin(?:\/|$)/.test(location.pathname)) {
-    return (
-      <>
-        <a className="skip-link" href="#main-content">
-          Skip to content
-        </a>
-        <header className="counter-header">
-          <div className="container">
-            <Logo />
-            <nav
-              aria-label={
-                billingDesk
-                  ? 'Billing shortcuts'
-                  : eventsDesk
-                    ? 'Event shortcuts'
-                    : 'Admin shortcuts'
-              }
-            >
-              {billingDesk ? (
-                <Link to="/admin/events">Events</Link>
-              ) : eventsDesk ? (
-                <Link to="/admin/billing">Billing</Link>
-              ) : user?.role === 'admin' || user?.role === 'super_admin' ? (
-                <Link to="/admin">Dashboard</Link>
-              ) : null}
-              <Link to="/shop" aria-label="Customer view">
-                <span className="counter-label">Customer view</span> <ArrowUpRight size={15} />
-              </Link>
-              <Link to="/account" aria-label="Account">
-                <UserRound size={17} /> <span className="counter-label">Account</span>
-              </Link>
-              <button
-                type="button"
-                className="theme-toggle"
-                aria-label={
-                  adminTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
-                }
-                title={adminTheme === 'dark' ? 'Light theme' : 'Dark theme'}
-                onClick={() => setAdminTheme(adminTheme === 'dark' ? 'light' : 'dark')}
-              >
-                {adminTheme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
-                <span className="counter-label">{adminTheme === 'dark' ? 'Light' : 'Dark'}</span>
-              </button>
-            </nav>
-          </div>
-        </header>
-        <main id="main-content" className="admin-workspace" data-theme={adminTheme} tabIndex={-1}>
-          {children}
-        </main>
-      </>
-    );
-  }
-
   const brands = overview?.brands ?? [];
   const freeAbove = cart.freeShippingAbovePaise;
 
@@ -239,7 +202,9 @@ export function Layout({ children }: { children: ReactNode }) {
         <span>
           <span className="live-dot" /> LITTLE CARS. HUGE COLLECTOR ENERGY.
         </span>
-        {hasOffers ? (
+        {announcement ? (
+          <span className="announcement-event">{eventLine(announcement)}</span>
+        ) : hasOffers ? (
           <Link to={offerLink}>
             {offers[0]} offers are live <ArrowRight size={13} />
           </Link>
@@ -260,13 +225,7 @@ export function Layout({ children }: { children: ReactNode }) {
             : 'PAN-INDIA DELIVERY 🇮🇳'}
         </span>
       </div>
-      <header
-        className={
-          location.pathname === '/'
-            ? 'site-header compact-header home-overlay-header'
-            : 'site-header'
-        }
-      >
+      <header className="site-header">
         <div className="container header-main">
           <Logo />
           <div className="header-search">
@@ -348,7 +307,7 @@ export function Layout({ children }: { children: ReactNode }) {
             >
               <ShoppingBag size={22} />
               <i>{cart.count}</i>
-              <span>Shopping cart</span>
+              <span>Your garage</span>
             </button>
             <button
               className="icon-btn mobile-menu"
@@ -497,7 +456,7 @@ export function Layout({ children }: { children: ReactNode }) {
             <Link to={browsable ? '/shop' : loginTo}>All collectibles</Link>
             <Link to={browsable ? '/shop?sort=newest' : loginTo}>New arrivals</Link>
             <Link to={browsable ? '/shop?rare=true' : loginTo}>Rare finds</Link>
-            <Link to="/cart">Shopping cart</Link>
+            <Link to="/cart">Your garage</Link>
           </div>
           <div>
             <h3>THE COLLECTOR'S CORNER</h3>
@@ -663,10 +622,10 @@ export function CartDrawer() {
   const ui = useUI();
   const { user } = useSession();
   return (
-    <Modal title={`Shopping cart (${cart.count})`} onClose={ui.closeCart} className="drawer">
+    <Modal title={`Your garage (${cart.count})`} onClose={ui.closeCart} className="drawer">
       <div className="drawer-body">
         {!cart.count ? (
-          <Empty title="Room for your next obsession" detail="Add a model to your shopping cart.">
+          <Empty title="Room for your next obsession" detail="Add a model to start your garage.">
             <Link className="btn btn-primary" to="/shop" onClick={ui.closeCart}>
               Explore collectibles <ArrowRight size={16} />
             </Link>
@@ -692,7 +651,7 @@ export function CartDrawer() {
                 {user ? 'Head to checkout' : 'Sign in to check out'} <ArrowRight size={18} />
               </Link>
               <Link className="text-link" to="/cart" onClick={ui.closeCart}>
-                View shopping cart
+                View full garage
               </Link>
             </div>
           </>

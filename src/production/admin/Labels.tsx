@@ -1,654 +1,543 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, Plus, Printer, Save, Search, X } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
-import { apiBase, money, request, send } from '../api';
-import { Modal } from '../ui';
-import { PageHeading, useRole } from './shared';
-import {
-  BarcodeDesigner,
-  DesignedLabel,
-  defaultDesign,
-  type Design,
-  type LabelData,
-} from './BarcodeDesigner';
+import { Eye, Minus, Plus, Printer, ScanBarcode, TestTube2, Trash2 } from 'lucide-react';
+import { money, request } from '../api';
+import { Empty, ErrorPanel, Modal, PageLoading } from '../ui';
 import { useResource } from '../useResource';
-import './labels.css';
+import { PageHeading, useRole } from './shared';
+import { LabelDesigner } from './LabelDesigner';
+import { LabelView, samplePiece, type LabelPiece, type LabelTemplate } from './labelRender';
 
-type Piece = {
-  id: string;
-  serialCode: string;
-  productId: string;
-  name: string;
-  sku: string;
-  pricePaise: number;
-  mrpPaise: number;
+/** Label stock the shop can buy: thermal rolls (one label per page) and A4 sticker sheets. */
+type Paper = {
+  mode: 'roll' | 'sheet';
+  columns: number;
+  rows: number;
+  top: number;
+  left: number;
+  gapX: number;
+  gapY: number;
+  startAt: number;
 };
-type Row = {
-  key: string;
-  productId: string;
-  name: string;
-  sku: string;
-  pricePaise: number;
-  mrpPaise: number;
-  pieces: { id: string; serialCode: string }[];
-  count: number;
-};
-type Field = 'shop' | 'product' | 'price' | 'mrp' | 'none' | 'custom';
-type LineKey = 'header' | 'line1' | 'line2';
-type TextSettings = Record<LineKey, { field: Field; custom: string }>;
-type Size = { id: string; label: string; w: number; h: number; sheet?: SheetGrid };
-type SheetGrid = { cols: number; rows: number; top: number; left: number; gap: number };
-
-const sizes: Size[] = [
-  { id: 't50x25', label: 'Thermal · 50 × 25 mm', w: 50, h: 25 },
-  { id: 't38x25', label: 'Thermal · 38 × 25 mm', w: 38, h: 25 },
-  {
-    id: 'a4-65',
-    label: 'A4 sheet · 65 labels (38 × 21 mm)',
-    w: 38,
-    h: 21,
-    sheet: { cols: 5, rows: 13, top: 12, left: 5, gap: 2.5 },
+const sheetPresets: Record<string, Omit<Paper, 'mode' | 'startAt'> & { name: string }> = {
+  'a4-24': {
+    name: 'A4 · 24 labels (63.5 × 33.9 mm)',
+    columns: 3,
+    rows: 8,
+    top: 13.1,
+    left: 7.2,
+    gapX: 2.5,
+    gapY: 0,
   },
-  {
-    id: 'a4-24',
-    label: 'A4 sheet · 24 labels (64 × 34 mm)',
-    w: 64,
-    h: 34,
-    sheet: { cols: 3, rows: 8, top: 12.5, left: 7, gap: 2 },
+  'a4-40': {
+    name: 'A4 · 40 labels (52.5 × 29.7 mm)',
+    columns: 4,
+    rows: 10,
+    top: 0,
+    left: 0,
+    gapX: 0,
+    gapY: 0,
   },
-];
-const fields: [Field, string][] = [
-  ['shop', 'Shop name'],
-  ['product', 'Product name'],
-  ['price', 'Selling price'],
-  ['mrp', 'MRP'],
-  ['none', 'None'],
-  ['custom', 'Custom text'],
-];
-const lines: [LineKey, string][] = [
-  ['header', 'Header'],
-  ['line1', 'Line 1'],
-  ['line2', 'Line 2'],
-];
-const defaults: TextSettings = {
-  header: { field: 'shop', custom: '' },
-  line1: { field: 'product', custom: '' },
-  line2: { field: 'price', custom: '' },
+  'a4-65': {
+    name: 'A4 · 65 labels (38.1 × 21.2 mm)',
+    columns: 5,
+    rows: 13,
+    top: 10.7,
+    left: 4.7,
+    gapX: 2.5,
+    gapY: 0,
+  },
 };
-const STORE = 'tinykars.barcode-labels';
-
-type Mode = 'simple' | 'custom';
-
-function loadSaved(): { size: string; text: TextSettings; mode: Mode } {
+const paperKey = 'tinykars-label-paper';
+const defaultPaper: Paper = { mode: 'roll', ...sheetPresets['a4-24'], startAt: 1 };
+function loadPaper(): Paper {
   try {
-    const saved = JSON.parse(localStorage.getItem(STORE) ?? '{}') as {
-      size?: string;
-      text?: Partial<TextSettings>;
-      mode?: Mode;
-    };
-    const text = { ...defaults };
-    for (const [key] of lines) {
-      const line = saved.text?.[key];
-      if (line && fields.some(([f]) => f === line.field))
-        text[key] = { field: line.field, custom: String(line.custom ?? '').slice(0, 40) };
-    }
-    const size = sizes.some((s) => s.id === saved.size) ? saved.size! : sizes[0].id;
-    return { size, text, mode: saved.mode === 'custom' ? 'custom' : 'simple' };
+    const saved = JSON.parse(localStorage.getItem(paperKey) || 'null') as Partial<Paper> | null;
+    if (saved && (saved.mode === 'roll' || saved.mode === 'sheet'))
+      return { ...defaultPaper, ...saved, startAt: 1 };
   } catch {
-    return { size: sizes[0].id, text: defaults, mode: 'simple' };
+    // Fall back to the defaults.
   }
+  return defaultPaper;
 }
 
-function toRows(pieces: Piece[]): Row[] {
-  const rows = new Map<string, Row>();
-  for (const p of pieces) {
-    const row = rows.get(p.productId) ?? {
-      key: p.productId,
-      productId: p.productId,
-      name: p.name,
-      sku: p.sku,
-      pricePaise: p.pricePaise,
-      mrpPaise: p.mrpPaise,
-      pieces: [],
-      count: 0,
-    };
-    row.pieces.push({ id: p.id, serialCode: p.serialCode });
-    row.count = row.pieces.length;
-    rows.set(p.productId, row);
-  }
-  return [...rows.values()];
-}
-
-type Label = { key: string; code: string; texts: string[]; data: LabelData };
-
-function LabelArt({ label }: { label: Label }) {
-  return (
-    <div className="bc-label">
-      {label.texts[0] && <b className="bc-text">{label.texts[0]}</b>}
-      <img
-        src={`${apiBase}/admin/barcode.svg?text=${encodeURIComponent(label.code)}`}
-        alt={`Barcode ${label.code}`}
-      />
-      <span className="bc-code">{label.code}</span>
-      {label.texts[1] && <span className="bc-text">{label.texts[1]}</span>}
-      {label.texts[2] && <span className="bc-text">{label.texts[2]}</span>}
-    </div>
-  );
-}
-
-/** The labels laid out as they print: one per page on thermal rolls, a grid on A4 sheets. */
-function Sheet({
-  labels,
-  size,
-  className,
-  design,
-}: {
-  labels: Label[];
-  size: Size;
-  className: string;
-  design: Design | null;
-}) {
-  const art = (label: Label) =>
-    design ? (
-      <div key={label.key} className="bc-cell">
-        <DesignedLabel design={design} data={label.data} w={size.w} h={size.h} />
-      </div>
-    ) : (
-      <LabelArt key={label.key} label={label} />
-    );
-  const style = {
-    '--mm': '1mm',
-    '--bc-w': `${size.w}mm`,
-    '--bc-h': `${size.h}mm`,
-    '--bc-font': `${size.h <= 21 ? 5.6 : size.h <= 25 ? 6.4 : 8}pt`,
-  } as CSSProperties;
-  if (!size.sheet)
-    return (
-      <div className={`${className} bc-thermal`} style={style}>
-        {labels.map(art)}
-      </div>
-    );
-  const grid = size.sheet;
-  const perPage = grid.cols * grid.rows;
-  const pages = Array.from({ length: Math.ceil(labels.length / perPage) }, (_, i) =>
-    labels.slice(i * perPage, (i + 1) * perPage),
-  );
-  return (
-    <div className={`${className} bc-a4`} style={style}>
-      {pages.map((page, index) => (
-        <div
-          key={index}
-          className="bc-page"
-          style={{
-            padding: `${grid.top}mm ${grid.left}mm`,
-            gridTemplateColumns: `repeat(${grid.cols}, ${size.w}mm)`,
-            gridAutoRows: `${size.h}mm`,
-            columnGap: `${grid.gap}mm`,
-          }}
-        >
-          {page.map(art)}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** Vyapar-style barcode printing: printer size, items and how many, three text lines, print. */
 export function LabelsPage() {
-  const [params] = useSearchParams();
-  const receiptParam = params.get('receipt') ?? '';
-  const serialParam = params.get('serial') ?? '';
-  const saved = useRef(loadSaved());
-  const [sizeId, setSizeId] = useState(saved.current.size);
-  const [text, setText] = useState<TextSettings>(saved.current.text);
-  const [rows, setRows] = useState<Row[]>([]);
-  const [status, setStatus] = useState('');
-  const [adding, setAdding] = useState(false);
-  const [q, setQ] = useState('');
-  const [results, setResults] = useState<Piece[] | null>(null);
-  const [preview, setPreview] = useState(false);
-  const [printing, setPrinting] = useState(false);
-  const [mode, setMode] = useState<Mode>(saved.current.mode);
-  const [designs, setDesigns] = useState<Record<string, Design>>({});
-  const [drafts, setDrafts] = useState<Record<string, Design>>({});
-  const [designStatus, setDesignStatus] = useState('');
-  const { superAdmin, csrfToken } = useRole();
-  const layout = useResource<{ layout: { brand?: string } }>('/admin/unit-label-layout');
-  const shop = layout.data?.layout.brand?.trim() || 'Tiny Kars';
-  const size = sizes.find((s) => s.id === sizeId) ?? sizes[0];
-  const savedDesign = designs[sizeId] ?? null;
-  const design = drafts[sizeId] ?? savedDesign ?? defaultDesign(size.w, size.h);
-  const dirty = !!drafts[sizeId];
-
-  useEffect(() => {
-    request<{ designs: Record<string, Design> }>('/admin/barcode-designs').then(
-      (data) => setDesigns(data.designs),
-      () => undefined,
-    );
-  }, []);
-
-  async function saveDesign() {
-    setDesignStatus('Saving…');
-    try {
-      const result = await send<{ design: Design }>(
-        'PUT',
-        `/admin/barcode-designs/${sizeId}`,
-        { elements: design.elements },
-        csrfToken,
-      );
-      setDesigns((d) => ({ ...d, [sizeId]: result.design }));
-      setDrafts(({ [sizeId]: _saved, ...rest }) => rest);
-      setDesignStatus('Saved');
-    } catch (reason) {
-      setDesignStatus((reason as Error).message);
-    }
-  }
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE, JSON.stringify({ size: sizeId, text, mode }));
-    } catch {
-      // Private windows may block storage; the choices still work for this visit.
-    }
-  }, [sizeId, text, mode]);
-
-  // Deep links from Purchases (?receipt=) and from a piece (?serial=) start with those cars.
-  useEffect(() => {
-    if (!receiptParam && !serialParam) return;
-    const controller = new AbortController();
-    const query = receiptParam
-      ? `receiptId=${encodeURIComponent(receiptParam)}&sort=oldest&limit=500`
-      : `q=${encodeURIComponent(serialParam)}&state=all&limit=50`;
-    setStatus('Loading…');
-    request<{ items: Piece[] }>(`/admin/label-pieces?${query}`, { signal: controller.signal })
-      .then(({ items }) => {
-        const pieces = serialParam
-          ? items.filter((p) => p.serialCode.toLowerCase() === serialParam.toLowerCase())
-          : items;
-        setRows(toRows(pieces));
-        setStatus(
-          pieces.length
-            ? ''
-            : receiptParam
-              ? 'No available pieces from this purchase.'
-              : `No piece ${serialParam}.`,
-        );
-      })
-      .catch((reason: Error) => {
-        if (!controller.signal.aborted) setStatus(reason.message);
-      });
-    return () => controller.abort();
-  }, [receiptParam, serialParam]);
-
-  useEffect(() => {
-    const search = q.trim();
-    if (!adding || !search) {
-      setResults(null);
-      return;
-    }
-    const controller = new AbortController();
-    const id = setTimeout(() => {
-      request<{ items: Piece[] }>(`/admin/label-pieces?q=${encodeURIComponent(search)}&limit=200`, {
-        signal: controller.signal,
-      }).then(
-        ({ items }) => setResults(items),
-        () => !controller.signal.aborted && setResults([]),
-      );
-    }, 250);
-    return () => {
-      clearTimeout(id);
-      controller.abort();
-    };
-  }, [q, adding]);
-
-  const models = results ? toRows(results).slice(0, 8) : [];
-
-  async function addModel(model: Row) {
-    setAdding(false);
-    setQ('');
-    if (rows.some((r) => r.productId === model.productId)) return;
-    try {
-      const { items } = await request<{ items: Piece[] }>(
-        `/admin/label-pieces?productId=${model.productId}&sort=oldest&limit=500`,
-      );
-      const [row] = toRows(items);
-      if (row) setRows((current) => [...current.filter((r) => r.key !== row.key), row]);
-    } catch (reason) {
-      setStatus((reason as Error).message);
-    }
-  }
-
-  const value = (line: LineKey, row: Row) => {
-    const { field, custom } = text[line];
-    if (field === 'shop') return shop;
-    if (field === 'product') return row.name;
-    if (field === 'price') return money(row.pricePaise);
-    if (field === 'mrp') return `MRP ${money(row.mrpPaise)}`;
-    if (field === 'custom') return custom.trim();
-    return '';
-  };
-  const labels: Label[] = rows.flatMap((row) => {
-    const texts = lines.map(([line]) => value(line, row));
-    const base = {
-      shop,
-      product: row.name,
-      price: money(row.pricePaise),
-      mrp: `MRP ${money(row.mrpPaise)}`,
-    };
-    return row.pieces.slice(0, row.count).map((piece) => ({
-      key: piece.id,
-      code: piece.serialCode,
-      texts,
-      data: { ...base, code: piece.serialCode },
-    }));
-  });
-  const sample: LabelData = labels[0]?.data ?? {
-    code: '100001',
-    shop,
-    product: 'Product name',
-    price: money(49900),
-    mrp: `MRP ${money(59900)}`,
-  };
-  const printDesign = mode === 'custom' ? design : null;
-  const total = labels.length;
-
-  // Printing waits for every barcode picture, so a half-loaded sheet never reaches the printer.
-  useEffect(() => {
-    if (!printing) return;
-    let cancelled = false;
-    const images = [...document.querySelectorAll<HTMLImageElement>('.bc-print img')];
-    void Promise.all(
-      images.map((img) =>
-        img.complete
-          ? Promise.resolve()
-          : new Promise<void>((resolve) => {
-              img.addEventListener('load', () => resolve(), { once: true });
-              img.addEventListener('error', () => resolve(), { once: true });
-            }),
-      ),
-    ).then(() => {
-      if (cancelled) return;
-      setPrinting(false);
-      window.print();
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [printing]);
-
-  const pageRule = size.sheet
-    ? '@page { size: A4; margin: 0; }'
-    : `@page { size: ${size.w}mm ${size.h}mm; margin: 0; }`;
-
+  const { superAdmin } = useRole();
+  const [tab, setTab] = useState<'print' | 'design'>('print');
+  // Kept here so the chosen design survives the list reloading after a save or copy.
+  const [designId, setDesignId] = useState('');
+  const templates = useResource<{ items: LabelTemplate[] }>('/admin/label-templates');
   return (
     <>
-      <PageHeading title="Barcode labels" />
-      <div className="bc-screen">
-        <section className="panel bc-panel" aria-label="Printer">
-          <label className="bc-field">
-            <span>Printer & size</span>
-            <select value={sizeId} onChange={(event) => setSizeId(event.target.value)}>
-              {sizes.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </section>
+      <PageHeading title="LABELS." />
+      <div className="collection-tabs" role="tablist" aria-label="Label views">
+        <button
+          role="tab"
+          aria-selected={tab === 'print'}
+          className={tab === 'print' ? 'active' : ''}
+          onClick={() => setTab('print')}
+        >
+          Print labels
+        </button>
+        {superAdmin && (
+          <button
+            role="tab"
+            aria-selected={tab === 'design'}
+            className={tab === 'design' ? 'active' : ''}
+            onClick={() => setTab('design')}
+          >
+            Design labels
+          </button>
+        )}
+      </div>
+      {templates.error ? (
+        <ErrorPanel error={templates.error} retry={templates.reload} />
+      ) : !templates.data ? (
+        <PageLoading label="Loading label designs…" />
+      ) : tab === 'print' ? (
+        <PrintLabels templates={templates.data.items} />
+      ) : (
+        <LabelDesigner
+          templates={templates.data.items}
+          reload={templates.reload}
+          currentId={designId}
+          setCurrentId={setDesignId}
+        />
+      )}
+    </>
+  );
+}
 
-        <section className="panel bc-panel" aria-label="Items">
-          <h2>Items</h2>
-          {status && (
-            <p className="muted" role="status">
-              {status}
-            </p>
-          )}
-          {rows.length > 0 && (
-            <div className="bc-table">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Item name</th>
-                    <th className="num">In stock</th>
-                    <th className="num">No. of labels</th>
-                    <th aria-label="Remove" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((row) => (
-                    <tr key={row.key}>
-                      <td>
-                        <b>{row.name}</b>
-                      </td>
-                      <td className="num">{row.pieces.length}</td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          inputMode="numeric"
-                          min={0}
-                          max={row.pieces.length}
-                          aria-label={`No. of labels for ${row.name}`}
-                          value={row.count}
-                          onChange={(event) => {
-                            const count = Math.max(
-                              0,
-                              Math.min(row.pieces.length, Math.round(Number(event.target.value))),
-                            );
-                            setRows((current) =>
-                              current.map((r) =>
-                                r.key === row.key ? { ...r, count: count || 0 } : r,
-                              ),
-                            );
-                          }}
-                        />
-                      </td>
-                      <td>
+function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
+  const [params] = useSearchParams();
+  const [templateId, setTemplateId] = useState(
+    () => templates.find((template) => template.isDefault)?.id ?? templates[0]?.id ?? '',
+  );
+  const template = templates.find((item) => item.id === templateId) ?? templates[0];
+  const [pieces, setPieces] = useState<(LabelPiece & { copies: number })[]>([]);
+  const [scan, setScan] = useState('');
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [paper, setPaper] = useState<Paper>(loadPaper);
+  const [printing, setPrinting] = useState<'labels' | 'test' | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const scanRef = useRef<HTMLInputElement>(null);
+  useEffect(() => localStorage.setItem(paperKey, JSON.stringify(paper)), [paper]);
+
+  async function addCodes(query: string) {
+    try {
+      const result = await request<{ items: LabelPiece[]; unknown: string[] }>(
+        `/admin/label-pieces?${query}`,
+      );
+      setPieces((current) => {
+        const have = new Set(current.map((piece) => piece.code));
+        return [
+          ...current,
+          ...result.items
+            .filter((piece) => !have.has(piece.code))
+            .map((p) => ({ ...p, copies: 1 })),
+        ];
+      });
+      setFeedback(
+        result.unknown.length
+          ? { ok: false, text: `Not found: ${result.unknown.join(', ')}` }
+          : {
+              ok: true,
+              text: `${result.items.length} label${result.items.length === 1 ? '' : 's'} added.`,
+            },
+      );
+    } catch (reason) {
+      setFeedback({ ok: false, text: (reason as Error).message });
+    }
+  }
+  // SKUs ticked on the stock sheet or a stock in arrive as ?codes=, models from the grid as ?products=.
+  useEffect(() => {
+    const codes = params.get('codes');
+    const products = params.get('products');
+    if (!codes && !products) return;
+    const query = new URLSearchParams();
+    if (codes) query.set('codes', codes);
+    if (products) query.set('products', products);
+    void addCodes(query.toString());
+  }, [params]);
+
+  function scanned() {
+    const codes = scan
+      .split(/[\s,]+/)
+      .map((code) => code.trim())
+      .filter(Boolean);
+    setScan('');
+    if (codes.length) void addCodes(`codes=${encodeURIComponent(codes.join(','))}`);
+    scanRef.current?.focus();
+  }
+
+  const labels = pieces.flatMap((piece) =>
+    Array.from({ length: piece.copies }, (_, index) => ({ key: `${piece.code}-${index}`, piece })),
+  );
+  const perSheet = paper.columns * paper.rows;
+  const blanks =
+    paper.mode === 'sheet' ? Math.min(Math.max(0, paper.startAt - 1), perSheet - 1) : 0;
+  const printable =
+    printing === 'test' ? [{ key: 'test', piece: labels[0]?.piece ?? samplePiece }] : labels;
+  const sequence = [...Array.from({ length: blanks }, () => null), ...printable];
+  const sheets: (typeof sequence)[] = [];
+  for (let at = 0; at < sequence.length; at += perSheet)
+    sheets.push(sequence.slice(at, at + perSheet));
+
+  // The browser prints exactly the label size on a roll printer, or an A4 page of stickers.
+  useEffect(() => {
+    if (!printing || !template) return;
+    const style = document.createElement('style');
+    style.textContent =
+      paper.mode === 'sheet'
+        ? '@page { size: 210mm 297mm; margin: 0 }'
+        : `@page { size: ${template.widthMm}mm ${template.heightMm}mm; margin: 0 }`;
+    document.head.appendChild(style);
+    const done = () => setPrinting(null);
+    window.addEventListener('afterprint', done, { once: true });
+    const timer = window.setTimeout(() => window.print(), 50);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('afterprint', done);
+      style.remove();
+    };
+  }, [printing, paper.mode, template]);
+
+  if (!template)
+    return (
+      <Empty
+        title="No label design yet"
+        detail="The super admin can create one under Design labels."
+      />
+    );
+  const previewScale = Math.min(2, 80 / template.widthMm, 60 / template.heightMm);
+  const setNumber = (key: keyof Paper, value: string) =>
+    setPaper((current) => ({ ...current, [key]: Number(value) || 0 }));
+  return (
+    <div className="label-print-layout">
+      <section className="panel">
+        <h2>WHAT TO PRINT</h2>
+        <div className="search-input">
+          <ScanBarcode size={17} />
+          <input
+            ref={scanRef}
+            aria-label="Scan or type SKUs"
+            placeholder="Scan a label, or type SKUs (1000123, 1000124)"
+            value={scan}
+            onChange={(event) => setScan(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                scanned();
+              }
+            }}
+          />
+        </div>
+        <p className="muted small-print">
+          Tick pieces on the Stock sheet and press Print labels, or scan them here. Scanning a
+          model&rsquo;s code adds every piece of it in stock.
+        </p>
+        {feedback && (
+          <p className={feedback.ok ? 'form-success' : 'form-error'} role="status">
+            {feedback.text}
+          </p>
+        )}
+        {pieces.length ? (
+          <div className="table-wrap">
+            <table className="sheet">
+              <thead>
+                <tr>
+                  <th>SKU</th>
+                  <th>Product</th>
+                  <th>Sticker</th>
+                  <th>Copies</th>
+                  <th>
+                    <span className="sr-only">Remove</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {pieces.map((piece) => (
+                  <tr key={piece.code}>
+                    <td>
+                      <b className="mono">{piece.code}</b>
+                    </td>
+                    <td>{piece.name}</td>
+                    <td>
+                      {piece.stickerPricePaise === null ? '—' : money(piece.stickerPricePaise)}
+                    </td>
+                    <td>
+                      <span className="label-copies">
                         <button
-                          type="button"
-                          className="bc-remove"
-                          aria-label={`Remove ${row.name}`}
+                          className="icon-btn"
+                          aria-label={`One copy fewer of ${piece.code}`}
                           onClick={() =>
-                            setRows((current) => current.filter((r) => r.key !== row.key))
+                            setPieces((current) =>
+                              current.map((item) =>
+                                item.code === piece.code
+                                  ? { ...item, copies: Math.max(1, item.copies - 1) }
+                                  : item,
+                              ),
+                            )
                           }
                         >
-                          <X size={16} />
+                          <Minus size={14} />
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {adding ? (
-            <div className="bc-add">
-              <div className="search-input">
-                <Search size={17} />
-                <input
-                  autoFocus
-                  aria-label="Find item"
-                  placeholder="Model, SKU or barcode"
-                  value={q}
-                  onChange={(event) => setQ(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Escape') setAdding(false);
-                    if (event.key === 'Enter' && models[0]) void addModel(models[0]);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="bc-remove"
-                  aria-label="Close search"
-                  onClick={() => {
-                    setAdding(false);
-                    setQ('');
-                  }}
-                >
-                  <X size={16} />
-                </button>
-              </div>
-              {results && (
-                <ul className="bc-results" aria-label="Matching items">
-                  {models.map((model) => (
-                    <li key={model.productId}>
-                      <button type="button" onClick={() => void addModel(model)}>
-                        <b>{model.name}</b>
-                      </button>
-                    </li>
-                  ))}
-                  {!models.length && <li className="muted">No items in stock</li>}
-                </ul>
-              )}
-            </div>
-          ) : (
-            <button type="button" className="btn" onClick={() => setAdding(true)}>
-              <Plus size={16} /> Add item
-            </button>
-          )}
-        </section>
-
-        <section className="panel bc-panel" aria-label="Label design">
-          <div className="bc-design-head">
-            <h2>Label design</h2>
-            <div className="bc-modes" role="group" aria-label="Design type">
-              <button
-                type="button"
-                className="btn btn-small"
-                aria-pressed={mode === 'simple'}
-                onClick={() => setMode('simple')}
-              >
-                Simple
-              </button>
-              <button
-                type="button"
-                className="btn btn-small"
-                aria-pressed={mode === 'custom'}
-                onClick={() => setMode('custom')}
-              >
-                Custom design
-              </button>
-            </div>
-          </div>
-          {mode === 'simple' ? (
-            <>
-              <div className="bc-lines">
-                {lines.map(([line, name]) => (
-                  <div key={line} className="bc-line">
-                    <label className="bc-field">
-                      <span>{name}</span>
-                      <select
-                        value={text[line].field}
-                        onChange={(event) =>
-                          setText((t) => ({
-                            ...t,
-                            [line]: { ...t[line], field: event.target.value as Field },
-                          }))
+                        {piece.copies}
+                        <button
+                          className="icon-btn"
+                          aria-label={`One more copy of ${piece.code}`}
+                          onClick={() =>
+                            setPieces((current) =>
+                              current.map((item) =>
+                                item.code === piece.code
+                                  ? { ...item, copies: Math.min(50, item.copies + 1) }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          <Plus size={14} />
+                        </button>
+                      </span>
+                    </td>
+                    <td>
+                      <button
+                        className="icon-btn"
+                        aria-label={`Remove ${piece.code}`}
+                        onClick={() =>
+                          setPieces((current) => current.filter((item) => item.code !== piece.code))
                         }
                       >
-                        {fields.map(([field, fieldName]) => (
-                          <option key={field} value={field}>
-                            {fieldName}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    {text[line].field === 'custom' && (
-                      <input
-                        aria-label={`${name} text`}
-                        maxLength={40}
-                        value={text[line].custom}
-                        onChange={(event) =>
-                          setText((t) => ({
-                            ...t,
-                            [line]: { ...t[line], custom: event.target.value },
-                          }))
-                        }
-                      />
-                    )}
-                  </div>
+                        <Trash2 size={15} />
+                      </button>
+                    </td>
+                  </tr>
                 ))}
-              </div>
-            </>
-          ) : (
-            <>
-              <BarcodeDesigner
-                key={sizeId}
-                design={design}
-                w={size.w}
-                h={size.h}
-                data={sample}
-                onChange={(next) => {
-                  setDrafts((d) => ({ ...d, [sizeId]: next }));
-                  setDesignStatus('');
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <Empty title="Nothing to print yet" detail="Scan or type the SKUs to label." />
+        )}
+      </section>
+      <section className="panel">
+        <h2>HOW TO PRINT</h2>
+        <label>
+          Label design
+          <select value={template.id} onChange={(event) => setTemplateId(event.target.value)}>
+            {templates.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name} ({item.widthMm} × {item.heightMm} mm)
+                {item.isDefault ? ' · default' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Paper
+          <select
+            value={paper.mode}
+            onChange={(event) =>
+              setPaper((current) => ({ ...current, mode: event.target.value as Paper['mode'] }))
+            }
+          >
+            <option value="roll">Label printer roll (one label per page)</option>
+            <option value="sheet">A4 sticker sheet</option>
+          </select>
+        </label>
+        {paper.mode === 'sheet' && (
+          <div className="label-sheet-settings">
+            <label className="label-sheet-preset">
+              Sheet layout
+              <select
+                value=""
+                onChange={(event) => {
+                  const preset = sheetPresets[event.target.value];
+                  if (preset) {
+                    setPaper((current) => ({
+                      ...current,
+                      columns: preset.columns,
+                      rows: preset.rows,
+                      top: preset.top,
+                      left: preset.left,
+                      gapX: preset.gapX,
+                      gapY: preset.gapY,
+                    }));
+                  }
                 }}
-              />
-              {superAdmin && (
-                <div className="bc-actions bc-design-save">
-                  <span role="status">
-                    {designStatus || (dirty ? 'Unsaved changes' : savedDesign ? 'Saved' : '')}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!dirty || designStatus === 'Saving…'}
-                    onClick={() => void saveDesign()}
-                  >
-                    <Save size={16} /> Save design
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-        </section>
-
-        <div className="bc-actions">
-          <span role="status">
-            <b>{total}</b> {total === 1 ? 'label' : 'labels'}
-          </span>
-          <button type="button" className="btn" disabled={!total} onClick={() => setPreview(true)}>
-            <Eye size={16} /> Preview
+              >
+                <option value="">Choose a common sheet…</option>
+                {Object.entries(sheetPresets).map(([id, preset]) => (
+                  <option key={id} value={id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {(
+              [
+                ['columns', 'Across'],
+                ['rows', 'Down'],
+                ['top', 'Top margin mm'],
+                ['left', 'Left margin mm'],
+                ['gapX', 'Gap across mm'],
+                ['gapY', 'Gap down mm'],
+                ['startAt', 'Start at label no.'],
+              ] as [keyof Paper, string][]
+            ).map(([key, label]) => (
+              <label key={key}>
+                {label}
+                <input
+                  inputMode="decimal"
+                  value={String(paper[key])}
+                  onChange={(event) => setNumber(key, event.target.value)}
+                />
+              </label>
+            ))}
+          </div>
+        )}
+        <div className="label-preview" aria-label="Label preview">
+          {/* Enlarged (up to twice the real size) so small print can be checked first. */}
+          <div
+            style={{
+              width: `${template.widthMm * previewScale}mm`,
+              height: `${template.heightMm * previewScale}mm`,
+            }}
+          >
+            <div style={{ transform: `scale(${previewScale})`, transformOrigin: 'top left' }}>
+              <LabelView template={template} piece={labels[0]?.piece ?? samplePiece} />
+            </div>
+          </div>
+        </div>
+        <p className="muted">
+          {labels.length} label{labels.length === 1 ? '' : 's'} · {template.widthMm} ×{' '}
+          {template.heightMm} mm
+          {paper.mode === 'sheet' && labels.length
+            ? ` · ${sheets.length} sheet${sheets.length === 1 ? '' : 's'}`
+            : ''}
+        </p>
+        <div className="cr-actions">
+          <button className="btn" disabled={!labels.length} onClick={() => setPreviewing(true)}>
+            <Eye size={16} /> Print preview
+          </button>
+          <button className="btn" onClick={() => setPrinting('test')}>
+            <TestTube2 size={16} /> Test print
           </button>
           <button
-            type="button"
             className="btn btn-primary"
-            disabled={!total || printing}
-            onClick={() => setPrinting(true)}
+            disabled={!labels.length}
+            onClick={() => setPrinting('labels')}
           >
-            <Printer size={16} /> Print
+            <Printer size={16} /> Print {labels.length || ''} label{labels.length === 1 ? '' : 's'}
           </button>
         </div>
-      </div>
-
-      {preview && (
-        <Modal title="Preview" onClose={() => setPreview(false)} className="bc-modal">
-          <div className="bc-preview-wrap" aria-label="Label preview" role="region">
-            <Sheet labels={labels} size={size} className="bc-preview" design={printDesign} />
+      </section>
+      {previewing && (
+        <Modal
+          title={`Print preview · ${labels.length} label${labels.length === 1 ? '' : 's'} on ${
+            paper.mode === 'sheet'
+              ? `${sheets.length} A4 sheet${sheets.length === 1 ? '' : 's'}`
+              : `${labels.length + blanks} roll page${labels.length === 1 ? '' : 's'}`
+          }`}
+          onClose={() => setPreviewing(false)}
+          className="wide-modal"
+        >
+          <p className="muted">Exactly what will come out of the printer, page by page.</p>
+          <div className={`label-preview-pages ${paper.mode === 'sheet' ? 'is-sheet' : 'is-roll'}`}>
+            <LabelPages template={template} paper={paper} sheets={sheets} test={false} numbered />
           </div>
-          <div className="bc-actions">
-            <span>
-              <b>{total}</b> {total === 1 ? 'label' : 'labels'} · {size.label}
-            </span>
+          <div className="cr-editor-actions">
+            <button type="button" className="btn" onClick={() => setPreviewing(false)}>
+              Close
+            </button>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!total || printing}
-              onClick={() => setPrinting(true)}
+              onClick={() => {
+                setPreviewing(false);
+                setPrinting('labels');
+              }}
             >
-              <Printer size={16} /> Print
+              <Printer size={16} /> Print {labels.length} label{labels.length === 1 ? '' : 's'}
             </button>
           </div>
         </Modal>
       )}
-      {total > 0 &&
+      {printing &&
         createPortal(
-          <div className="bc-print" aria-hidden="true">
-            <style>{`@media print { ${pageRule} }`}</style>
-            <Sheet labels={labels} size={size} className="bc-sheet" design={printDesign} />
+          <div
+            className={`label-print ${paper.mode === 'sheet' ? 'label-print-sheet' : 'label-print-roll'}`}
+          >
+            <LabelPages
+              template={template}
+              paper={paper}
+              sheets={sheets}
+              test={printing === 'test'}
+            />
           </div>,
+          // Printed straight from the page body, so nothing else on the page takes up paper.
           document.body,
         )}
+    </div>
+  );
+}
+
+/** The printed pages: one label per page on a roll, or the A4 sticker-sheet layout. */
+function LabelPages({
+  template,
+  paper,
+  sheets,
+  test,
+  numbered = false,
+}: {
+  template: LabelTemplate;
+  paper: Paper;
+  sheets: ({ key: string; piece: LabelPiece } | null)[][];
+  test: boolean;
+  numbered?: boolean;
+}) {
+  if (paper.mode === 'sheet')
+    return (
+      <>
+        {sheets.map((page, pageIndex) => (
+          <div
+            className="label-page"
+            key={pageIndex}
+            data-page={numbered ? `Sheet ${pageIndex + 1}` : undefined}
+          >
+            {page.map((item, index) =>
+              item ? (
+                <div
+                  key={item.key}
+                  className="label-slot"
+                  style={{
+                    left: `${paper.left + (index % paper.columns) * (template.widthMm + paper.gapX)}mm`,
+                    top: `${paper.top + Math.floor(index / paper.columns) * (template.heightMm + paper.gapY)}mm`,
+                  }}
+                >
+                  <LabelView template={template} piece={item.piece} test={test} />
+                </div>
+              ) : null,
+            )}
+          </div>
+        ))}
+      </>
+    );
+  const items = sheets
+    .flat()
+    .filter((item): item is { key: string; piece: LabelPiece } => item !== null);
+  return (
+    <>
+      {items.map((item, index) =>
+        numbered ? (
+          <div className="label-roll-page" key={item.key} data-page={`Page ${index + 1}`}>
+            <LabelView template={template} piece={item.piece} test={test} />
+          </div>
+        ) : (
+          <LabelView key={item.key} template={template} piece={item.piece} test={test} />
+        ),
+      )}
     </>
   );
 }

@@ -119,13 +119,7 @@ export function ProductPage() {
     ['Scale', product.scale],
     ['Condition', product.condition],
     ['Year of manufacture', product.manufactureYear ? String(product.manufactureYear) : ''],
-    [
-      'Barcode',
-      (product.barcodes ?? []).slice(0, 3).join(', ') +
-        ((product.barcodes?.length ?? 0) > 3
-          ? ` +${(product.barcodes?.length ?? 0) - 3} more`
-          : ''),
-    ],
+    ['Product code', product.sku],
   ] as const;
 
   return (
@@ -203,6 +197,7 @@ export function ProductPage() {
           <div className="detail-tags">
             {product.scale && <span>{product.scale} SCALE</span>}
             <span>{product.condition}</span>
+            <span>{product.sku}</span>
           </div>
           <p className="detail-copy">
             {product.description || 'Full product details are being prepared.'}
@@ -219,7 +214,7 @@ export function ProductPage() {
                     className={variant.id === product.id ? 'active' : ''}
                     aria-current={variant.id === product.id ? 'true' : undefined}
                   >
-                    <span>{variant.variantLabel || variant.name}</span>
+                    <span>{variant.variantLabel || variant.sku}</span>
                     <small>
                       {money(variant.pricePaise)} · {variant.available ? 'In stock' : 'Sold out'}
                     </small>
@@ -241,7 +236,9 @@ export function ProductPage() {
           <p className={`detail-stock ${isLowStock(product) || !product.available ? 'low' : ''}`}>
             {product.available
               ? `● ${isLowStock(product) ? `Only ${product.available} left. This one's a keeper.` : 'In stock & ready for your shelf.'}`
-              : '● Sold out. The hunt isn’t over.'}
+              : product.atEvent
+                ? `● At event · ${product.atEvent}. Back online after the event.`
+                : '● Sold out. The hunt isn’t over.'}
           </p>
           {product.offer && (
             <div className="detail-offer">
@@ -265,7 +262,7 @@ export function ProductPage() {
                     className="btn btn-primary"
                     onClick={(event) => add(product, quantity, event.currentTarget)}
                   >
-                    <ShoppingBag size={18} /> Add to cart
+                    <ShoppingBag size={18} /> Add to your garage
                   </button>
                   <button
                     className="btn"

@@ -73,7 +73,11 @@ export class RazorpayClient {
       },
       signal: AbortSignal.timeout(10000),
     });
-    if (!response.ok) throw new Error(`Razorpay API returned HTTP ${response.status}.`);
+    // providerStatus lets callers tell a definite refusal (4xx) from an unknown outcome.
+    if (!response.ok)
+      throw Object.assign(new Error(`Razorpay API returned HTTP ${response.status}.`), {
+        providerStatus: response.status,
+      });
     return response.json() as Promise<T>;
   }
   async createOrder(amount: number, receipt: string): Promise<RazorpayOrder> {
@@ -113,6 +117,26 @@ export class RazorpayClient {
     )
       throw new Error('Razorpay returned an unexpected refund.');
     return result;
+  }
+  /** Finds the refund created with this receipt, or null when Razorpay has none. */
+  async findRefundByReceipt(paymentId: string, receipt: string): Promise<RazorpayRefund | null> {
+    if (!/^pay_[A-Za-z0-9]+$/.test(paymentId)) throw new Error('Invalid payment identifier.');
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(receipt)) throw new Error('Invalid refund receipt.');
+    const result = await this.call<{ items?: (RazorpayRefund & { receipt?: string | null })[] }>(
+      `/payments/${paymentId}/refunds?count=100`,
+      { method: 'GET' },
+    );
+    if (!Array.isArray(result.items)) throw new Error('Razorpay returned an unexpected list.');
+    const match = result.items.find((item) => item.receipt === receipt);
+    if (!match) return null;
+    if (
+      !/^rfnd_[A-Za-z0-9]+$/.test(match.id) ||
+      match.payment_id !== paymentId ||
+      !Number.isSafeInteger(match.amount) ||
+      !['pending', 'processed', 'failed'].includes(match.status)
+    )
+      throw new Error('Razorpay returned an unexpected refund.');
+    return match;
   }
   async fetchRefund(id: string): Promise<RazorpayRefund> {
     if (!/^rfnd_[A-Za-z0-9]+$/.test(id)) throw new Error('Invalid refund identifier.');
