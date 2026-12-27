@@ -34,7 +34,7 @@ export function InvoiceDocument({
         />
         <div>
           <h2>{settings.legalName}</h2>
-          <p>{settings.gstin ? `GSTIN: ${settings.gstin}` : 'GST not registered'}</p>
+          {settings.gstin && <p>GSTIN: {settings.gstin}</p>}
         </div>
         <div>
           <h3>{settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h3>

@@ -320,7 +320,7 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
       : paymentWords[String(invoice.payment_method)] || invoice.payment_method;
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoice_number)}</title>
 <style>@page{size:A4;margin:14mm}body{font:13px Arial,sans-serif;color:#18212d;margin:0}header{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}h1,h2,p{margin:4px 0}.customer{padding:20px 0}table{width:100%;border-collapse:collapse}th,td{padding:9px;border:1px solid #dbe0e6;text-align:left}th{background:#f2f4f7}small{display:block;color:#526072}.totals{width:320px;margin:20px 0 0 auto}.totals p{display:flex;justify-content:space-between}.grand{border-top:2px solid;padding-top:8px;font-size:17px}footer{text-align:center;margin-top:30px}@media print{button{display:none}}</style></head><body>
-<header><div><h1>${escapeHtml(settings.legalName)}</h1><p>${settings.gstin ? `GSTIN: ${escapeHtml(settings.gstin)}` : 'GST not registered'}</p></div>
+<header><div><h1>${escapeHtml(settings.legalName)}</h1>${settings.gstin ? `<p>GSTIN: ${escapeHtml(settings.gstin)}</p>` : ''}</div>
 <div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoice.created_at)}</p><p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p></div></header>
 <section class="customer"><small>BILL TO</small><h2>${escapeHtml(invoice.customer_name)}</h2><p>${escapeHtml(invoice.customer_address)}</p><p>${escapeHtml([invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · '))}</p></section>
 <table><thead><tr><th>Item / SKU</th><th>HSN</th><th>Qty</th><th>Price</th><th>Disc</th><th>Net price</th></tr></thead><tbody>${rows}</tbody></table>
@@ -396,7 +396,8 @@ export async function invoicePdf(invoice: Record<string, unknown>) {
     `${settings.legalName} · ${invoice.invoice_number}`,
   );
   pdf.heading(String(settings.legalName ?? 'Tiny Kars'), 18);
-  pdf.text(settings.gstin ? `GSTIN: ${settings.gstin}` : 'GST not registered');
+  // The GSTIN prints once it is added in the billing settings; nothing is printed until then.
+  if (settings.gstin) pdf.text(`GSTIN: ${settings.gstin}`);
   pdf.text(`${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}  ${invoice.invoice_number}`, {
     bold: true,
     size: 12,
