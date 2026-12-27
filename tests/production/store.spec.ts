@@ -465,11 +465,12 @@ test.describe('control room (super admin)', () => {
     await page.goto('/admin/labels');
     await page.getByLabel('Search products for labels').fill('Blue Sports');
     await page.getByRole('button', { name: /^Add$/ }).first().click();
+    // The barcode is drawn in the browser at the label's real size and has visible bars.
     const label = page.getByLabel('Label preview').getByRole('img').first();
     await expect(label).toBeVisible();
-    await expect
-      .poll(() => label.evaluate((image: HTMLImageElement) => image.naturalWidth))
-      .toBeGreaterThan(0);
+    await expect(label).toHaveAccessibleName(/^Barcode \d{7}$/);
+    expect((await label.boundingBox())!.width).toBeGreaterThan(50);
+    expect(await label.locator('svg path, svg rect').count()).toBeGreaterThan(0);
 
     await page.goto('/admin/team');
     await expect(page.getByRole('heading', { name: /SERIES CODE PREFIXES/ })).toBeVisible();

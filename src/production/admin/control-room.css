@@ -1067,3 +1067,134 @@
   font-size: 12px;
   font-weight: 400;
 }
+
+/* Label designer: labels are drawn at their real size in millimetres. */
+.label-designer {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.label-designer .panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.label-designer .search-input {
+  max-width: none;
+  width: 100%;
+}
+.label-fields {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  display: grid;
+  gap: 6px;
+}
+.label-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px;
+  background: #e9ebee;
+  border-radius: 4px;
+}
+.label {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4mm;
+  padding: 1.2mm 1.5mm;
+  overflow: hidden;
+  background: #fff;
+  color: #000;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 2.6mm;
+  line-height: 1.1;
+  text-align: center;
+}
+.label-preview .label {
+  box-shadow: 0 0 0 1px #c8ccd2;
+}
+.label-small {
+  font-size: 2.1mm;
+}
+.label-name {
+  font-weight: 700;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.label-meta,
+.label-shop {
+  font-size: 0.85em;
+}
+.label-shop {
+  letter-spacing: 0.3mm;
+  font-weight: 700;
+}
+.label-barcode {
+  display: block;
+  width: 92%;
+  flex: none;
+}
+.label-barcode svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.label-code {
+  font-family: 'Courier New', monospace;
+  font-weight: 700;
+  letter-spacing: 0.2mm;
+}
+.label-price {
+  display: flex;
+  gap: 1.5mm;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.label-price span {
+  font-size: 0.8em;
+}
+.label-test {
+  outline: 0.3mm solid #000;
+  outline-offset: -0.6mm;
+}
+.label-print {
+  display: none;
+}
+@media print {
+  body:has(.label-print) * {
+    visibility: hidden;
+  }
+  body:has(.label-print) .label-print,
+  body:has(.label-print) .label-print * {
+    visibility: visible;
+  }
+  .label-print {
+    display: block;
+    position: absolute;
+    inset: 0 auto auto 0;
+  }
+  .label-print-roll .label {
+    break-after: page;
+  }
+  .label-page {
+    box-sizing: border-box;
+    display: grid;
+    width: 210mm;
+    height: 297mm;
+    break-after: page;
+  }
+}
+@media (max-width: 1000px) {
+  .label-designer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

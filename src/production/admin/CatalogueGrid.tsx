@@ -13,6 +13,7 @@ import {
   type ValueParserParams,
 } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
+import { useNavigate } from 'react-router-dom';
 import { Barcode, Columns3, Download, Pencil, RotateCcw, Save, Tag } from 'lucide-react';
 import { apiBase, money, mutate, request, send } from '../api';
 import { Modal, useUI } from '../ui';
@@ -119,6 +120,7 @@ export function CatalogueGrid({
   onToggle: (row: GridRow) => void;
 }) {
   const ui = useUI();
+  const navigate = useNavigate();
   const { csrfToken, superAdmin } = useRole();
   const api = useRef<GridApi<GridRow> | null>(null);
   const [rows, setRows] = useState<GridRow[] | null>(null);
@@ -680,6 +682,16 @@ export function CatalogueGrid({
             </span>
           )}
         </span>
+        <button
+          type="button"
+          className="btn btn-small"
+          disabled={!selection.length}
+          onClick={() =>
+            navigate(`/admin/labels?products=${selection.map((row) => row.id).join(',')}`)
+          }
+        >
+          <Barcode size={15} /> Print labels for selected
+        </button>
         <button type="button" className="btn btn-small" onClick={() => setNewCategory(true)}>
           <Tag size={15} /> New category
         </button>
