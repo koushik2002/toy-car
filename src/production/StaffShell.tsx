@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowUpRight, LogOut } from 'lucide-react';
 import { send } from './api';
@@ -21,6 +21,12 @@ export function StaffShell({ children }: { children: ReactNode }) {
   const ui = useUI();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
+  // Staff screens are light: easier to read at a bright event stall. The shop stays dark.
+  // Set on the page itself so pop-ups and messages shown above the screen match it.
+  useEffect(() => {
+    document.body.classList.add('staff-light');
+    return () => document.body.classList.remove('staff-light');
+  }, []);
 
   async function signOut() {
     setBusy(true);

@@ -42,7 +42,7 @@ export function TallyPage() {
   }
   return (
     <>
-      <PageHeading title="THE TALLY CONNECTION." />
+      <PageHeading title="TALLY SYNC." />
       <div className="panel tally-connection">
         <div>
           <span className="connection-indicator off">

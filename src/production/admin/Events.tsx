@@ -121,7 +121,7 @@ export function EventsPage() {
 
   return (
     <>
-      <PageHeading title="EVENTS & STALLS.">
+      <PageHeading title="EVENTS.">
         {manager && (
           <button className="btn btn-primary btn-small" onClick={() => setCreating(true)}>
             <Plus size={15} /> New event

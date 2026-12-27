@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Barcode, Download, Plus, Search } from 'lucide-react';
+import { ArrowRight, Barcode, Plus, Search } from 'lucide-react';
 import { apiBase, mutate, request, send, type CatalogueProduct } from '../api';
 import { Badge, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
@@ -69,13 +69,21 @@ export function ProductsPage() {
 
   return (
     <>
-      <PageHeading title="THE COLLECTIBLES." />
+      <PageHeading title="PRODUCTS.">
+        <button className="btn btn-primary btn-small" onClick={() => setEditing('new')}>
+          <Plus size={16} /> Add model
+        </button>
+      </PageHeading>
+      <p className="muted">
+        What shoppers see on the website, one listing per model. A model goes live once its five
+        photos are added and it is published. Each piece&rsquo;s SKU is on the stock sheet.
+      </p>
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />
           <input
             aria-label="Search products"
-            placeholder="Search name, code or brand"
+            placeholder="Search name or brand"
             value={q}
             onChange={(event) => setQ(event.target.value)}
           />
@@ -114,18 +122,6 @@ export function ProductsPage() {
           Low stock only
         </label>
       </div>
-      <div className="admin-toolbar cr-actions">
-        <a className="btn btn-small" href={`${apiBase}/admin/products/export.csv?${filters}`}>
-          <Download size={15} /> Export CSV
-        </a>
-        <Link className="btn btn-small" to="/admin/labels">
-          <Barcode size={15} /> Print labels
-        </Link>
-        <button className="btn btn-primary btn-small" onClick={() => setEditing('new')}>
-          <Plus size={16} /> Add model
-        </button>
-      </div>
-      <p className="muted">A model goes live once all five photos are added and it is published.</p>
       <CatalogueGrid
         query={filters.toString()}
         reloadKey={reloadKey}

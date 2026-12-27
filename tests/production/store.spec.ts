@@ -449,7 +449,7 @@ test.describe('control room (super admin)', () => {
     await expect(page.getByText(/^\d{6}$/).first()).toBeVisible();
 
     await page.goto('/admin/audit');
-    await expect(page.getByRole('heading', { name: /EVERY ADMIN ACTION/ })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AUDIT LOGS.' })).toBeVisible();
     await expect(page.getByRole('table')).toBeVisible();
   });
 
@@ -485,7 +485,7 @@ test.describe('delivery staff', () => {
     await expect(page).toHaveURL(/\/admin\/orders$/);
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
     // Delivery staff see their orders and the events they pack for, nothing else.
-    await expect(nav.getByRole('link')).toHaveText(['Orders & delivery', 'Events']);
+    await expect(nav.getByRole('link')).toHaveText(['Events', 'Orders & delivery']);
     await expect(nav.getByRole('link', { name: /Orders & delivery/ })).toBeVisible();
 
     test.skip(testInfo.project.name === 'mobile', desktopOnly);
@@ -541,8 +541,8 @@ test.describe('seller billing desk', () => {
       page.getByRole('status').filter({ hasText: 'No piece has the SKU' }),
     ).toBeVisible();
     await page.getByLabel('Row 1 quantity').fill('1');
-    await page.getByRole('button', { name: 'Put the rest on UPI' }).click();
-    await expect(page.getByText('Paid in full')).toBeVisible();
+    // One tap: the whole bill is paid by UPI.
+    await page.getByRole('radio', { name: 'UPI' }).click();
     await page.getByRole('button', { name: 'Submit' }).click();
     await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);
     await expect(page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
@@ -564,6 +564,7 @@ test.describe('seller billing desk', () => {
     await scan.fill('482916-P000001');
     await scan.press('Enter');
     await expect(page.locator('table.desk-table tbody tr')).toHaveCount(1);
+    await page.getByRole('radio', { name: 'Split' }).click();
     await page.getByLabel('Cash amount').fill('100');
     await expect(page.getByText('To collect ₹1,199')).toBeVisible();
     await page.getByRole('button', { name: 'Put the rest on UPI' }).click();
@@ -585,7 +586,6 @@ test.describe('seller billing desk', () => {
       await scan.press('Enter');
     }
     await expect(page.getByLabel('Row 1 quantity')).toHaveValue('2');
-    await page.getByRole('button', { name: 'Put the rest on Cash' }).click();
     await page.getByRole('button', { name: 'Submit' }).click();
     const original = page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ });
     await expect(original).toBeVisible();
@@ -594,8 +594,6 @@ test.describe('seller billing desk', () => {
     await expect(page.locator('.pos-editing')).toContainText(`Editing ${originalNumber}.`);
     await expect(page.getByLabel('Row 1 quantity')).toHaveValue('2');
     await page.getByLabel('Row 1 quantity').fill('1');
-    await page.getByLabel('Cash amount').fill('');
-    await page.getByRole('button', { name: 'Put the rest on Cash' }).click();
     await page.getByLabel('Reason for editing').fill('Customer returned one car');
     await page.getByRole('button', { name: 'Submit' }).click();
     await expect(page.getByText(`Edited bill. Replaces`)).toBeVisible();
@@ -665,7 +663,7 @@ test.describe('admin billing desk', () => {
     await page.getByLabel('Row 2 price').fill('700');
     await page.getByLabel('Row 1 discount').fill('49');
     await expect(page.locator('.desk-grand')).toContainText('₹2,350');
-    await page.getByRole('button', { name: 'Put the rest on Card' }).click();
+    await page.getByRole('radio', { name: 'Card' }).click();
     await page.getByRole('button', { name: 'Submit' }).click();
     await expect(page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
     await expect(page.getByText(f80)).toBeVisible();

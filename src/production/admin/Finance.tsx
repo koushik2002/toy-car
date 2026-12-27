@@ -29,7 +29,7 @@ export function FinancePage() {
   const { superAdmin } = useRole();
   return (
     <>
-      <PageHeading title="REWARDS, CREDIT & REFUNDS." />
+      <PageHeading title="LOYALTY & REFUNDS." />
       <p className="muted">
         Every change is saved as a permanent ledger entry and can be traced later. Card, UPI and
         bank details are never stored here.

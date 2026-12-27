@@ -122,6 +122,10 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
     discountPaise: number;
   } | null>(null);
   const [paid, setPaid] = useState<Record<Method, string>>({ cash: '', upi: '', card: '' });
+  // One tap pays the whole bill by Cash, UPI or Card; Split shows an amount for each.
+  const [payMode, setPayMode] = useState<Method | 'split'>('cash');
+  // The desk is for billing; past bills and website-order invoices have their own tab.
+  const [view, setView] = useState<'bill' | 'bills'>('bill');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [billKey, setBillKey] = useState(newKey);
@@ -145,7 +149,10 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
     const tax = Math.floor(((gross - discount) * taxBps) / 10000);
     return { gross, rowDiscount, couponDiscount, discount, tax, total: gross - discount + tax };
   }, [rows, couponPreview, taxBps]);
-  const paidTotal = methods.reduce((sum, [method]) => sum + rupeesToPaise(paid[method] || '0'), 0);
+  const paidTotal =
+    payMode === 'split'
+      ? methods.reduce((sum, [method]) => sum + rupeesToPaise(paid[method] || '0'), 0)
+      : totals.total;
   const balance = totals.total - paidTotal;
   // The coupon is priced again whenever the bill changes, so the total shown is the one charged.
   useEffect(() => setCouponPreview(null), [totals.gross, totals.rowDiscount]);
@@ -161,6 +168,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
     setCoupon('');
     setCouponPreview(null);
     setPaid({ cash: '', upi: '', card: '' });
+    setPayMode('cash');
     setPreview(null);
     setFeedback(null);
     setError('');
@@ -334,6 +342,11 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
         setPhone(original.customer_phone);
         setCoupon(original.coupon_code ?? '');
         const tenders = original.payments ?? [];
+        setPayMode(
+          tenders.length > 1
+            ? 'split'
+            : ((['cash', 'upi', 'card'] as const).find((m) => m === tenders[0]?.method) ?? 'cash'),
+        );
         setPaid({
           cash: rupees(
             tenders.filter((t) => t.method === 'cash').reduce((s, t) => s + t.amount_paise, 0),
@@ -392,7 +405,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
     if (coupon.trim() && !couponPreview) return 'Press Apply to check the coupon first.';
     if (totals.total > 0 && balance !== 0)
       return balance > 0
-        ? `₹${rupees(balance)} still to collect. Fill in Cash, UPI or Card.`
+        ? `₹${rupees(balance)} still to collect. Fill in the Cash, UPI and Card amounts.`
         : `The payments are ₹${rupees(-balance)} more than the total.`;
     if (editing && editReason.trim().length < 3)
       return 'Give a short reason for editing this bill.';
@@ -429,9 +442,14 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
         };
       return { productId: row.productId, quantity: 1, unitCodes: [row.code], discountPaise };
     });
-    const payments = methods
-      .map(([method]) => ({ method, amountPaise: rupeesToPaise(paid[method] || '0') }))
-      .filter((tender) => tender.amountPaise > 0);
+    const payments =
+      payMode === 'split'
+        ? methods
+            .map(([method]) => ({ method, amountPaise: rupeesToPaise(paid[method] || '0') }))
+            .filter((tender) => tender.amountPaise > 0)
+        : totals.total > 0
+          ? [{ method: payMode, amountPaise: totals.total }]
+          : [];
     const body = {
       idempotencyKey: billKey,
       customerName: name.trim() || 'Walk-in customer',
@@ -473,6 +491,26 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
   return (
     <>
       <PageHeading title="BILLING DESK.">
+        <div className="desk-tabs" role="tablist" aria-label="Billing desk views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === 'bill'}
+            className={view === 'bill' ? 'active' : ''}
+            onClick={() => setView('bill')}
+          >
+            New bill
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === 'bills'}
+            className={view === 'bills' ? 'active' : ''}
+            onClick={() => setView('bills')}
+          >
+            Bills
+          </button>
+        </div>
         <label className="desk-sell-from">
           Selling at
           <select
@@ -491,7 +529,8 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
       </PageHeading>
       {active.data?.settings === null && (
         <p className="notice">
-          Billing is not set up yet. The super admin sets the shop&rsquo;s invoice details below.
+          Billing is not set up yet. The super admin sets the shop&rsquo;s invoice details in the
+          Bills tab.
         </p>
       )}
       {editing && (
@@ -515,23 +554,23 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
       )}
       <form
         className="desk"
+        hidden={view !== 'bill'}
         onSubmit={(event: FormEvent) => {
           event.preventDefault();
           void submit(false);
         }}
       >
         <div className="panel desk-head">
-          <label>
-            Invoice no.
-            <input
-              value={editing ? `${editing.number} → new number` : 'Given when you submit'}
-              readOnly
-            />
-          </label>
-          <label>
-            Date
-            <input value={today} readOnly />
-          </label>
+          <div className="desk-meta">
+            <span>
+              Invoice no.
+              <b>{editing ? `${editing.number} → new` : 'Given on submit'}</b>
+            </span>
+            <span>
+              Date
+              <b>{today}</b>
+            </span>
+          </div>
           <label className="desk-wide">
             Name
             <input
@@ -828,35 +867,53 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
               </label>
               <fieldset className="desk-payment">
                 <legend>Payment</legend>
-                {methods.map(([method, label]) => (
-                  <label key={method}>
-                    {label}
-                    <span>
-                      <input
-                        inputMode="decimal"
-                        aria-label={`${label} amount`}
-                        value={paid[method]}
-                        placeholder="0"
-                        onChange={(event) => setPaid({ ...paid, [method]: event.target.value })}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        aria-label={`Put the rest on ${label}`}
-                        onClick={() => fillRest(method)}
-                      >
-                        Rest
-                      </button>
-                    </span>
-                  </label>
-                ))}
-                <p className={balance === 0 ? 'saving' : 'red'}>
-                  {balance === 0
-                    ? 'Paid in full'
-                    : balance > 0
-                      ? `To collect ${money(balance)}`
-                      : `${money(-balance)} too much`}
-                </p>
+                <div className="desk-pay-modes" role="radiogroup" aria-label="Paid by">
+                  {([...methods, ['split', 'Split']] as const).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="radio"
+                      aria-checked={payMode === mode}
+                      className={payMode === mode ? 'active' : ''}
+                      onClick={() => setPayMode(mode)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {payMode === 'split' && (
+                  <>
+                    {methods.map(([method, label]) => (
+                      <label key={method}>
+                        {label}
+                        <span>
+                          <input
+                            inputMode="decimal"
+                            aria-label={`${label} amount`}
+                            value={paid[method]}
+                            placeholder="0"
+                            onChange={(event) => setPaid({ ...paid, [method]: event.target.value })}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            aria-label={`Put the rest on ${label}`}
+                            onClick={() => fillRest(method)}
+                          >
+                            Rest
+                          </button>
+                        </span>
+                      </label>
+                    ))}
+                    <p className={balance === 0 ? 'saving' : 'red'}>
+                      {balance === 0
+                        ? 'Paid in full'
+                        : balance > 0
+                          ? `To collect ${money(balance)}`
+                          : `${money(-balance)} too much`}
+                    </p>
+                  </>
+                )}
               </fieldset>
               {error && (
                 <p className="form-error" role="alert">
@@ -886,7 +943,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
         </div>
       </form>
 
-      {manager && eligible.data && eligible.data.items.length > 0 && (
+      {view === 'bills' && manager && eligible.data && eligible.data.items.length > 0 && (
         <div className="panel">
           <h2>INVOICE A PAID WEBSITE ORDER</h2>
           <form
@@ -919,7 +976,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
           </form>
         </div>
       )}
-      <div className="panel table-panel">
+      <div className="panel table-panel" hidden={view !== 'bills'}>
         <h2>BILLS</h2>
         {invoices.data?.items.length ? (
           <div className="table-wrap">
@@ -965,7 +1022,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
           <Empty title="No bills yet" />
         )}
       </div>
-      {settingsPanel}
+      {view === 'bills' && settingsPanel}
     </>
   );
 }

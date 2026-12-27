@@ -2082,3 +2082,303 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Light theme for the staff screens (client decision, 27 Dec 2026). The same variables the
+   dark shop uses, set to light values, so every screen, pop-up and message follows. */
+body.staff-light {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --surface-raised: #f7f9fb;
+  --line: #dde2e9;
+  --text: #121826;
+  --muted: #5a6474;
+  --red: #d92535;
+  --yellow: #b77d00;
+  --blue: #0b6fb8;
+  --green: #127a4b;
+  color-scheme: light;
+  color: var(--text);
+  background: var(--bg);
+}
+body.staff-light input::placeholder,
+body.staff-light textarea::placeholder {
+  color: #8a93a2;
+}
+body.staff-light input,
+body.staff-light select,
+body.staff-light textarea {
+  background: #fff;
+}
+body.staff-light input:focus-visible,
+body.staff-light select:focus-visible,
+body.staff-light textarea:focus-visible,
+body.staff-light button:focus-visible,
+body.staff-light a:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+/* Text the dark theme coloured by hand, set again for the light screens. */
+body.staff-light td {
+  color: var(--text);
+}
+body.staff-light td b,
+body.staff-light .collection-tabs > button.active,
+body.staff-light .admin-sidebar nav > a:hover {
+  color: var(--text);
+}
+body.staff-light .admin-sidebar nav > a.active {
+  background: #fde8ea;
+  color: var(--red);
+  font-weight: 700;
+}
+body.staff-light .admin-nav-count {
+  background: #fde8ea;
+  color: var(--red);
+}
+body.staff-light .toast {
+  background: #e9f7ef;
+  border-color: #8ccfab;
+  color: #0f5132;
+  box-shadow: 0 6px 24px rgba(16, 24, 40, 0.12);
+}
+body.staff-light .toast.error {
+  background: #fdecee;
+  border-color: #f0a2aa;
+  color: #8a1622;
+}
+body.staff-light .panel {
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+}
+body.staff-light th {
+  color: var(--muted);
+}
+/* Menu grouped by job: Sell, Stock, Website, Admin. */
+.admin-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.admin-nav-group + .admin-nav-group {
+  margin-top: 10px;
+}
+.admin-nav-heading {
+  margin: 0;
+  padding: 6px 10px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.admin-sidebar nav > .admin-nav-group > a {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 13px;
+  color: var(--muted);
+  padding: 9px 10px;
+  border-radius: 5px;
+}
+.admin-sidebar nav > .admin-nav-group > a:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+.admin-sidebar nav > .admin-nav-group > a.active {
+  background: #ef334014;
+  color: var(--red);
+  font-weight: 700;
+}
+body.staff-light .admin-sidebar nav > .admin-nav-group > a.active {
+  background: #fde8ea;
+}
+body.staff-light .admin-sidebar nav > .admin-nav-group > a {
+  color: #3d4655;
+}
+/* Billing desk, simplified: tabs, one-tap payment, big total. */
+.desk-tabs {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.desk-tabs button {
+  padding: 7px 16px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font-weight: 700;
+  cursor: pointer;
+}
+.desk-tabs button.active {
+  background: var(--red);
+  color: #fff;
+}
+.desk-head {
+  grid-template-columns: 1.1fr 2fr 1fr;
+  align-items: end;
+}
+.desk-meta {
+  display: flex;
+  gap: 24px;
+  padding-bottom: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.desk-meta span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.desk-meta b {
+  color: var(--text);
+  font-size: 15px;
+}
+.desk-scan {
+  padding: 14px 18px;
+}
+.desk-scan input {
+  font-size: 20px;
+}
+.desk-grand {
+  font-size: 30px;
+  font-weight: 800;
+}
+.desk-grand b {
+  color: var(--red);
+}
+.desk-pay-modes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.desk-pay-modes button {
+  padding: 12px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 700;
+  cursor: pointer;
+}
+.desk-pay-modes button.active {
+  border-color: var(--red);
+  background: #fde8ea;
+  color: var(--red);
+  box-shadow: inset 0 0 0 1px var(--red);
+}
+.desk-buttons .btn {
+  min-height: 52px;
+  font-size: 16px;
+}
+@media (max-width: 768px) {
+  .desk-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+/* Status badges, readable on white. */
+body.staff-light .badge {
+  color: #3d4655;
+  border-color: #cfd5de;
+  background: #f3f5f8;
+}
+body.staff-light .status-success,
+body.staff-light .status-delivered,
+body.staff-light .status-live,
+body.staff-light .status-paid-\(demo\) {
+  color: #0f6b3f;
+  border-color: #a6dbbd;
+  background: #ebf8f1;
+}
+body.staff-light .status-failed,
+body.staff-light .status-cancelled,
+body.staff-light .status-refunded {
+  color: #a3172a;
+  border-color: #f2b1b9;
+  background: #fdecee;
+}
+body.staff-light .status-pending,
+body.staff-light .status-placed,
+body.staff-light .status-return-requested {
+  color: #8a5a00;
+  border-color: #f0d08a;
+  background: #fff7e3;
+}
+body.staff-light .status-shipped,
+body.staff-light .status-out-for-delivery {
+  color: #0b5c99;
+  border-color: #a9d1f2;
+  background: #eaf4fd;
+}
+body.staff-light .status-confirmed,
+body.staff-light .status-packed {
+  color: #5a3fb8;
+  border-color: #cbbdf3;
+  background: #f3effd;
+}
+body.staff-light .status-draft {
+  color: #4b5563;
+  border-color: #d1d5db;
+  background: #f3f4f6;
+}
+/* Desk: one outline on the scan box; compact inputs so every column fits. */
+.desk-scan input:focus,
+.desk-scan input:focus-visible {
+  outline: none;
+}
+.desk-scan:focus-within {
+  border-color: var(--red);
+  outline: 3px solid #fde8ea;
+  outline-offset: 0;
+}
+.desk-table .sheet-narrow {
+  min-width: 52px;
+  width: 56px;
+}
+.desk-table .sheet-money {
+  min-width: 78px;
+  width: 86px;
+}
+.desk-table td:nth-child(3) {
+  min-width: 170px;
+}
+.desk-tabs button {
+  min-height: 0;
+  padding: 8px 18px;
+  line-height: 1.2;
+}
+body.staff-light .desk-scan input,
+body.staff-light .desk-scan input:focus,
+body.staff-light .desk-scan input:focus-visible {
+  border: 0;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+}
+.desk-body {
+  grid-template-columns: minmax(0, 1fr) 310px;
+}
+.desk-table th,
+.desk-table td {
+  padding: 8px 6px;
+}
+.desk-table td:nth-child(3) {
+  min-width: 140px;
+}
+.admin-heading-actions:has(.desk-tabs) {
+  align-items: flex-end;
+}
+.desk-tabs {
+  align-self: flex-end;
+}
+.desk-head > label {
+  margin: 0;
+  align-self: end;
+}
+@media (max-width: 1100px) {
+  .desk-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

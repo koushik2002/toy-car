@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AllCommunityModule,
   ModuleRegistry,
-  colorSchemeDark,
   themeQuartz,
   type CellClassParams,
   type CellValueChangedEvent,
@@ -81,16 +80,20 @@ const fieldLabels: Record<EditableField, string> = {
 };
 const viewKey = 'tinykars-catalogue-grid-columns';
 
-const theme = themeQuartz.withPart(colorSchemeDark).withParams({
-  backgroundColor: '#11161e',
-  foregroundColor: '#f5f5f0',
-  headerBackgroundColor: '#161c26',
-  borderColor: '#272e3a',
-  accentColor: '#ef3340',
+// Light, like the rest of the staff screens: a spreadsheet that reads like Excel.
+const theme = themeQuartz.withParams({
+  backgroundColor: '#ffffff',
+  foregroundColor: '#121826',
+  headerBackgroundColor: '#f3f5f8',
+  headerTextColor: '#3d4655',
+  borderColor: '#dde2e9',
+  rowHoverColor: '#f7f9fb',
+  selectedRowBackgroundColor: '#fde8ea',
+  accentColor: '#d92535',
   fontFamily: 'inherit',
   fontSize: 13,
-  rowHeight: 34,
-  headerHeight: 36,
+  rowHeight: 36,
+  headerHeight: 38,
   spacing: 6,
 });
 
