@@ -913,7 +913,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toBe(409);
   });
 
-  it('protects catalogue writes, stages CSV, commits once and generates unique SKUs and serials', async () => {
+  it('protects catalogue writes and generates unique SKUs and serials', async () => {
     const adminEmail = `catalogue-${randomUUID()}@example.com`;
     const password = 'a long catalogue password 123';
     const id = randomUUID();
@@ -1049,49 +1049,6 @@ suite('production catalogue and identity against PostgreSQL', () => {
     });
     expect(label.statusCode).toBe(200);
     expect(label.body).toContain('<svg');
-    const csv =
-      'name,brand,series,price_paise,mrp_paise,serial_tracking\nToy Racer,Acme,Road Legends,10000,12000,true\nToy Coupe,Acme,Road Legends,20000,20000,false\n';
-    const staged = await app.inject({
-      method: 'POST',
-      url: '/api/admin/imports',
-      headers,
-      payload: { csv },
-    });
-    expect(staged.statusCode).toBe(201);
-    expect(staged.json().errorCount).toBe(0);
-    const jobId = staged.json().jobId;
-    expect(
-      (await app.inject({ method: 'POST', url: `/api/admin/imports/${jobId}/commit`, headers }))
-        .statusCode,
-    ).toBe(200);
-    expect(
-      (
-        await app.inject({ method: 'POST', url: `/api/admin/imports/${jobId}/commit`, headers })
-      ).json().status,
-    ).toBe('committed');
-    const imported = await pool.query<{ sku: string }>(
-      "SELECT sku FROM catalogue_products WHERE name IN ('Toy Racer','Toy Coupe')",
-    );
-    expect(imported.rows).toHaveLength(2);
-    expect(new Set(imported.rows.map((row) => row.sku)).size).toBe(2);
-    expect(imported.rows.every((row) => row.sku.startsWith(`${seriesPrefix}-P`))).toBe(true);
-    const invalid = await app.inject({
-      method: 'POST',
-      url: '/api/admin/imports',
-      headers,
-      payload: { csv: 'name,brand,series,price_paise,mrp_paise\nBad,Acme,Road Legends,20,10\n' },
-    });
-    expect(invalid.statusCode).toBe(201);
-    expect(invalid.json().errorCount).toBe(1);
-    expect(
-      (
-        await app.inject({
-          method: 'POST',
-          url: `/api/admin/imports/${invalid.json().jobId}/commit`,
-          headers,
-        })
-      ).statusCode,
-    ).toBe(409);
     expect(
       (
         await app.inject({
@@ -2751,7 +2708,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
       ).toBe(products[0]);
   });
 
-  it('takes split payments that must match the total and keeps held bills per seller', async () => {
+  it('takes split payments that must match the total', async () => {
     const password = 'split payment password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });
     const ids = { one: randomUUID(), two: randomUUID(), admin: randomUUID() };
@@ -2798,8 +2755,6 @@ suite('production catalogue and identity against PostgreSQL', () => {
       };
     };
     const one = await headersFor(emails.one);
-    const two = await headersFor(emails.two);
-    const admin = await headersFor(emails.admin);
     const bill = (extra: Record<string, unknown>) =>
       app.inject({
         method: 'POST',
@@ -2828,55 +2783,8 @@ suite('production catalogue and identity against PostgreSQL', () => {
         .rows[0].available,
     ).toBe(5);
 
-    // Held bills: owner and admins can see and recall them; another seller cannot.
-    const held = await app.inject({
-      method: 'POST',
-      url: '/api/billing/drafts',
-      headers: one,
-      payload: { label: 'Blue shirt', payload: { lines: [{ productId, quantity: 1 }] } },
-    });
-    expect(held.statusCode).toBe(201);
-    const draftId = held.json().draft.id as string;
-    const list = async (headers: Record<string, string>) =>
-      (
-        (await app.inject({ method: 'GET', url: '/api/billing/drafts', headers })).json().items as {
-          id: string;
-        }[]
-      ).map((item) => item.id);
-    expect(await list(one)).toContain(draftId);
-    expect(await list(admin)).toContain(draftId);
-    expect(await list(two)).not.toContain(draftId);
-    expect(
-      (
-        await app.inject({
-          method: 'PUT',
-          url: `/api/billing/drafts/${draftId}`,
-          headers: two,
-          payload: { label: 'Hijack', payload: {} },
-        })
-      ).statusCode,
-    ).toBe(409);
-    const renamed = await app.inject({
-      method: 'PUT',
-      url: `/api/billing/drafts/${draftId}`,
-      headers: one,
-      payload: { label: 'Blue shirt, 2 cars', payload: { lines: [] }, version: 1 },
-    });
-    expect(renamed.json().draft.version).toBe(2);
-    expect(
-      (
-        await app.inject({
-          method: 'PUT',
-          url: `/api/billing/drafts/${draftId}`,
-          headers: one,
-          payload: { label: 'Stale', payload: {}, version: 1 },
-        })
-      ).statusCode,
-    ).toBe(409);
-
-    // A split bill records each tender and clears the held bill it came from.
+    // A split bill records each tender.
     const split = await bill({
-      draftId,
       payments: [
         { method: 'cash', amountPaise: 50000 },
         { method: 'upi', amountPaise: total - 50000, reference: 'UPI-REF-42' },
@@ -2888,7 +2796,6 @@ suite('production catalogue and identity against PostgreSQL', () => {
       { method: 'cash', amount_paise: 50000, reference: '' },
       { method: 'upi', amount_paise: total - 50000, reference: 'UPI-REF-42' },
     ]);
-    expect(await list(one)).not.toContain(draftId);
     const html = await app.inject({
       method: 'GET',
       url: `/api/billing/invoices/${split.json().invoice.id}/download`,

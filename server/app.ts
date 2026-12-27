@@ -6,7 +6,6 @@ import swagger from '@fastify/swagger';
 import type { Pool } from 'pg';
 import { registerCatalogueRoutes } from './catalogue/routes.js';
 import { registerAdminCatalogueRoutes } from './catalogue/admin.js';
-import { registerImportRoutes } from './catalogue/import.js';
 import { registerMediaRoutes } from './catalogue/media.js';
 import { registerOrderRoutes } from './commerce/orders.js';
 import { registerShippingRoutes } from './commerce/shipping.js';
@@ -17,7 +16,6 @@ import { registerFinanceRoutes } from './commerce/finance.js';
 import { registerPaymentReviewRoutes } from './commerce/payment-reviews.js';
 import { registerCodeRoutes } from './catalogue/codes.js';
 import { registerCatalogueGridRoutes } from './catalogue/grid.js';
-import { registerBillingDraftRoutes } from './billing/drafts.js';
 import { registerEventRoutes } from './events/routes.js';
 import { registerPurchaseRoutes } from './purchases/routes.js';
 import { registerStockSheetRoutes } from './catalogue/stock-sheet.js';
@@ -138,13 +136,6 @@ export async function createApp(
     publicWebUrl: config.publicWebUrl,
     outboxEncryptionKey: config.outboxEncryptionKey,
   });
-  await registerImportRoutes(app, pool, {
-    emailPasswordEnabled: true,
-    production: config.production,
-    allowedOrigins: config.allowedOrigins,
-    publicWebUrl: config.publicWebUrl,
-    outboxEncryptionKey: config.outboxEncryptionKey,
-  });
   await registerMediaRoutes(app, pool, config);
   await registerOrderRoutes(app, pool, {
     emailPasswordEnabled: true,
@@ -220,7 +211,6 @@ export async function createApp(
   await registerPaymentReviewRoutes(app, pool, identity);
   await registerCodeRoutes(app, pool, identity);
   await registerCatalogueGridRoutes(app, pool, identity);
-  await registerBillingDraftRoutes(app, pool, identity);
   await registerEventRoutes(app, pool, identity);
   await registerPurchaseRoutes(app, pool, identity);
   await registerStockSheetRoutes(app, pool, identity);

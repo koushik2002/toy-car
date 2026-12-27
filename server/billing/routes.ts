@@ -20,7 +20,6 @@ type IssueBody = {
     amountPaise: number;
     reference?: string;
   }[];
-  draftId?: string;
   eventId?: string;
   note?: string;
   shippingPaise?: number;
@@ -1581,13 +1580,6 @@ export async function registerBillingRoutes(
           index + 1,
         ],
       );
-    // A held bill that has now been issued is no longer needed.
-    if (b.draftId)
-      await client.query(`DELETE FROM billing_drafts WHERE id=$1 AND (created_by=$2 OR $3)`, [
-        b.draftId,
-        session.user.id,
-        session.user.role !== 'seller',
-      ]);
     await client.query('INSERT INTO billing_tally_jobs(id,invoice_id) VALUES($1,$2)', [
       randomUUID(),
       invoiceId,
@@ -1619,7 +1611,6 @@ export async function registerBillingRoutes(
             paymentMethod: { type: 'string', enum: ['cash', 'upi', 'card', 'bank_transfer'] },
             // Split tender: the amounts must add up to the bill total worked out by the server.
             payments: issueProperties.payments,
-            draftId: { type: 'string', format: 'uuid' },
             // Sell from a live event's stall stock instead of the store.
             eventId: { type: 'string', format: 'uuid' },
             note: { type: 'string', maxLength: 500 },
@@ -2102,7 +2093,7 @@ export async function registerBillingRoutes(
 
   app.post<{
     Params: { id: string };
-    Body: Omit<IssueBody, 'channel' | 'orderId' | 'eventId' | 'draftId'> & { reason: string };
+    Body: Omit<IssueBody, 'channel' | 'orderId' | 'eventId'> & { reason: string };
   }>(
     '/api/billing/invoices/:id/replace',
     {

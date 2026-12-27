@@ -1,12 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Barcode, Download, FileSpreadsheet, Plus, Search, Upload } from 'lucide-react';
+import { ArrowRight, Barcode, Download, Plus, Search } from 'lucide-react';
 import { apiBase, mutate, request, send, type CatalogueProduct } from '../api';
 import { Badge, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
 import { CatalogueGrid } from './CatalogueGrid';
-import { ExcelImportDialog } from './ExcelImport';
 
 export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
 type ProductList = { items: AdminProduct[]; total: number; brands: string[] };
@@ -21,54 +20,6 @@ export const viewNames = [
   'Right side / detail',
   'Top / interior',
 ];
-const templateColumns = [
-  'name',
-  'brand',
-  'series',
-  'manufacture_year',
-  'scale',
-  'condition',
-  'price',
-  'mrp',
-  'stock',
-  'low_stock_threshold',
-  'rare',
-  'offer',
-  'serial_tracking',
-  'variant_group',
-  'variant_label',
-  'description',
-  'sku',
-];
-
-function downloadTemplate() {
-  const example = [
-    'Nissan Skyline GT-R (R34)',
-    'Hot Wheels',
-    'Mainline',
-    '2024',
-    '1:64',
-    'New',
-    '249',
-    '349',
-    '8',
-    '3',
-    'no',
-    'Starter Garage',
-    'no',
-    'hot-wheels-r34',
-    'Blue / Mainline',
-    'Detailed diecast body with real rider tyres.',
-    '',
-  ];
-  const csv = `${templateColumns.join(',')}\r\n${example.map((v) => `"${v}"`).join(',')}\r\n`;
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob(['﻿', csv], { type: 'text/csv' }));
-  link.download = 'tiny-kars-product-template.csv';
-  link.click();
-  URL.revokeObjectURL(link.href);
-}
-
 export function ProductsPage() {
   const ui = useUI();
   const { csrfToken } = useRole();
@@ -78,7 +29,6 @@ export function ProductsPage() {
   const [status, setStatus] = useState('');
   const [lowStock, setLowStock] = useState(false);
   const [editing, setEditing] = useState<AdminProduct | 'new' | null>(null);
-  const [importing, setImporting] = useState(false);
   useEffect(() => {
     const id = setTimeout(() => {
       setSearch(q.trim());
@@ -168,12 +118,6 @@ export function ProductsPage() {
         <a className="btn btn-small" href={`${apiBase}/admin/products/export.csv?${filters}`}>
           <Download size={15} /> Export CSV
         </a>
-        <button className="btn btn-small" onClick={downloadTemplate}>
-          <FileSpreadsheet size={15} /> Download template
-        </button>
-        <button className="btn btn-small" onClick={() => setImporting(true)}>
-          <Upload size={15} /> Import Excel / CSV
-        </button>
         <Link className="btn btn-small" to="/admin/labels">
           <Barcode size={15} /> Print labels
         </Link>
@@ -194,15 +138,6 @@ export function ProductsPage() {
           brands={list.data?.brands || []}
           onClose={() => setEditing(null)}
           onSaved={reload}
-        />
-      )}
-      {importing && (
-        <ExcelImportDialog
-          onClose={() => setImporting(false)}
-          onDone={() => {
-            setImporting(false);
-            reload();
-          }}
         />
       )}
     </>

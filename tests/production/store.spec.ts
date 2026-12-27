@@ -354,34 +354,6 @@ test.describe('control room (super admin)', () => {
     await expect(dialog.locator('input[type="file"]')).toHaveCount(5);
   });
 
-  test('downloads the CSV template and imports a new draft model', async ({ page }) => {
-    await page.goto('/admin/products');
-    const download = page.waitForEvent('download');
-    await page.getByRole('button', { name: /Download template/ }).click();
-    expect((await download).suggestedFilename()).toMatch(/\.csv$/);
-
-    const suffix = unique();
-    const series = `E2E ${suffix}`;
-    const name = `E2E Roadster ${suffix}`;
-    await page.getByRole('button', { name: /Import Excel \/ CSV/ }).click();
-    const dialog = page.getByRole('dialog', { name: 'Import products from Excel or CSV' });
-    await dialog.locator('input[type="file"]').setInputFiles({
-      name: 'catalogue.csv',
-      mimeType: 'text/csv',
-      buffer: Buffer.from(
-        `name,brand,series,price,mrp,stock\n${name},Tiny Kars,${series},499,599,4\n`,
-      ),
-    });
-    await expect(dialog.getByText(name)).toBeVisible();
-    await dialog.getByRole('button', { name: /Commit|Import \d+|Add \d+/ }).click();
-    await expect(dialog).toBeHidden();
-    await page.getByLabel('Search products').fill(name);
-    const nameCell = page.getByRole('gridcell', { name, exact: true });
-    await expect(nameCell).toBeVisible();
-    const rowId = await nameCell.locator('xpath=ancestor::*[@row-id][1]').getAttribute('row-id');
-    await expect(page.locator(`.ag-row[row-id="${rowId}"] [col-id="status"]`)).toHaveText('Draft');
-  });
-
   test('edits a price in the Excel-style grid, reviews it and keeps it after reload', async ({
     page,
   }, testInfo) => {
@@ -592,8 +564,9 @@ test.describe('seller billing desk', () => {
     const scan = page.getByLabel('Scan a label or type a SKU');
     await scan.fill('482916-P000001');
     await scan.press('Enter');
+    await expect(page.locator('table.desk-table tbody tr')).toHaveCount(1);
     await page.getByLabel('Cash amount').fill('100');
-    await expect(page.getByText(/^To collect/)).toBeVisible();
+    await expect(page.getByText('To collect ₹1,199')).toBeVisible();
     await page.getByRole('button', { name: 'Put the rest on UPI' }).click();
     await expect(page.getByText('Paid in full')).toBeVisible();
     await page.getByRole('button', { name: 'Submit' }).click();
@@ -911,47 +884,5 @@ test.describe('label designer', () => {
     const option = page.getByLabel('Label design').locator('option', { hasText: name });
     await page.getByLabel('Label design').selectOption((await option.getAttribute('value'))!);
     await expect(page.getByLabel('Label preview')).toContainText('COLLECTOR GRADE');
-  });
-});
-
-test.describe('excel import', () => {
-  test.use({ storageState: authFile('superadmin') });
-
-  test('matches the columns of an owner spreadsheet and updates only the filled cells', async ({
-    page,
-  }, testInfo) => {
-    test.skip(testInfo.project.name === 'mobile', desktopOnly);
-    const product = await findProduct(page, 'McLaren 720S');
-    const before = (
-      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
-        product: { code: string; available: number; mrpPaise: number };
-      }
-    ).product;
-    const price = Math.floor(before.mrpPaise / 100) - 1;
-    const { default: writeXlsxFile } = await import('write-excel-file/node');
-    const buffer = await writeXlsxFile([
-      ['Item Code', 'Rate', 'Category'].map((value) => ({ value })),
-      [{ value: before.code }, { value: price }, { value: `E2E Supercars ${unique()}` }],
-    ]).toBuffer();
-    await page.goto('/admin/products');
-    await page.getByRole('button', { name: /Import Excel \/ CSV/ }).click();
-    const dialog = page.getByRole('dialog', { name: 'Import products from Excel or CSV' });
-    await dialog.locator('input[type="file"]').setInputFiles({
-      name: 'owner-sheet.xlsx',
-      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      buffer,
-    });
-    await expect(dialog.getByLabel('Field for column Item Code')).toHaveValue('code');
-    await expect(dialog.getByLabel('Field for column Rate')).toHaveValue('price');
-    await dialog.getByRole('button', { name: /Check 1 rows/ }).click();
-    await expect(dialog.getByRole('cell', { name: 'Update' })).toBeVisible();
-    await dialog.getByRole('button', { name: /Import 1 rows/ }).click();
-    await expect(dialog).toBeHidden();
-    const after = (
-      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
-        product: { pricePaise: number; available: number };
-      }
-    ).product;
-    expect(after).toMatchObject({ pricePaise: price * 100, available: before.available });
   });
 });
