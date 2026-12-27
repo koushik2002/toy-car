@@ -2511,3 +2511,299 @@ body.staff-light .desk-scan input:focus-visible {
     flex: 1;
   }
 }
+
+/* ===== Staff screens: one type scale, spacing and component style (UI review, 27 Dec 2026).
+   Readable sizes (no text below 11px), consistent cards, inputs and buttons, calm empty states.
+   Works in both light and dark mode because it only uses the colour variables. ===== */
+.staff-shell {
+  --radius-card: 10px;
+  --radius-control: 6px;
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 3px rgba(16, 24, 40, 0.06);
+  font-size: 14px;
+}
+body:not(.staff-light) .staff-shell {
+  --shadow-card: none;
+}
+
+/* Page heading and its description */
+.staff-shell .admin-page-heading {
+  margin-bottom: 8px;
+}
+.staff-shell .admin-page-heading h1 {
+  font-size: 28px;
+  letter-spacing: 0.01em;
+}
+.staff-shell .admin-content > p.muted,
+.staff-shell .admin-content > .muted {
+  font-size: 14px;
+  line-height: 1.55;
+  max-width: 820px;
+  margin: 0 0 20px;
+}
+
+/* Section titles: smaller than the page title, the same everywhere */
+.staff-shell .admin-content h2 {
+  font-size: 20px;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+}
+.staff-shell .panel h2 {
+  font-size: 17px;
+  margin-bottom: 14px;
+}
+.staff-shell .admin-content h3 {
+  font-size: 15px;
+}
+
+/* Cards */
+.staff-shell .panel {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-card);
+  padding: 20px 22px;
+}
+.staff-shell .panel.table-panel {
+  padding: 6px 6px 10px;
+}
+.staff-shell .panel.table-panel > h2 {
+  padding: 14px 16px 0;
+}
+
+/* Form controls */
+.staff-shell label {
+  font-size: 13px;
+  font-weight: 500;
+  gap: 6px;
+}
+.staff-shell input:not([type='checkbox']):not([type='radio']):not([type='range']),
+.staff-shell select,
+.staff-shell textarea {
+  font-size: 14px;
+  border-radius: var(--radius-control);
+  padding: 10px 12px;
+}
+.staff-shell .search-input {
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  min-height: 42px;
+}
+.staff-shell .search-input input {
+  font-size: 14px;
+  padding: 10px 0;
+}
+.staff-shell input:focus-visible,
+.staff-shell select:focus-visible,
+.staff-shell textarea:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--red) 55%, transparent);
+  outline-offset: 1px;
+}
+.staff-shell .admin-toolbar {
+  gap: 10px;
+  margin-bottom: 16px;
+  align-items: center;
+}
+.staff-shell .check-row {
+  font-size: 14px;
+}
+
+/* Buttons */
+.staff-shell .btn {
+  border-radius: var(--radius-control);
+  font-weight: 700;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s,
+    box-shadow 0.15s;
+}
+.staff-shell .btn-small {
+  font-size: 13px;
+  min-height: 38px;
+  padding: 8px 14px;
+}
+.staff-shell .btn:not(.btn-primary):hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--text) 30%, var(--line));
+}
+.staff-shell .btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--red) 30%, transparent);
+}
+
+/* Tables */
+.staff-shell th {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 12px 12px;
+  white-space: nowrap;
+}
+.staff-shell td {
+  font-size: 14px;
+  padding: 12px 12px;
+}
+.staff-shell td small {
+  font-size: 12px;
+  margin-top: 3px;
+}
+.staff-shell tbody tr {
+  transition: background-color 0.12s;
+}
+.staff-shell tbody tr:hover {
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+.staff-shell .badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+/* Empty states: calm and centred, inside cards or on their own */
+.staff-shell .empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 44px 20px;
+}
+.staff-shell .empty-symbol {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  margin-bottom: 14px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: var(--red);
+  font-family: inherit;
+  font-size: 22px;
+}
+.staff-shell .empty h2 {
+  font-size: 20px;
+  margin-bottom: 6px;
+  text-align: center;
+}
+.staff-shell .empty p {
+  font-size: 14px;
+  margin-bottom: 16px;
+  max-width: 420px;
+}
+
+/* Sidebar: the top bar already names the shop and the person, so the menu starts at once */
+.staff-shell .admin-sidebar-title {
+  display: none;
+}
+.staff-shell .admin-sidebar {
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: 14px 12px;
+  position: sticky;
+  top: 72px;
+  align-self: start;
+  max-height: calc(100vh - 88px);
+  overflow-y: auto;
+}
+.staff-shell .admin-sidebar nav > .admin-nav-group > a {
+  font-size: 14px;
+}
+.staff-shell .admin-sidebar-note {
+  font-size: 12px;
+}
+
+/* Dashboard tiles */
+.staff-shell .kpi {
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: 18px 20px;
+  gap: 6px;
+  transition:
+    border-color 0.15s,
+    transform 0.15s;
+}
+.staff-shell .kpi:hover {
+  border-color: color-mix(in srgb, var(--red) 45%, var(--line));
+  transform: translateY(-1px);
+}
+.staff-shell .kpi > strong {
+  font-size: 30px;
+}
+.staff-shell .kpi > span {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* Top bar */
+.staff-shell .staff-topbar {
+  box-shadow: var(--shadow-card);
+}
+.staff-shell .staff-theme span {
+  font-size: 13px;
+}
+
+/* Modals */
+.staff-shell .modal,
+body.staff-light .modal {
+  border-radius: 12px;
+}
+.staff-shell small {
+  font-size: 12px;
+}
+.staff-shell .desk-scan input:not([type='checkbox']) {
+  font-size: 19px;
+  padding: 8px 0;
+}
+.staff-shell .desk-totals > p {
+  font-size: 15px;
+}
+.staff-shell .desk-totals > p.desk-grand {
+  font-size: 26px;
+  font-weight: 800;
+  margin-top: 4px;
+}
+.staff-shell .desk-totals > p.desk-grand b {
+  color: var(--red);
+}
+.staff-shell .stock-sheet-date {
+  flex-direction: row;
+  align-items: center;
+  margin: 0;
+  white-space: nowrap;
+}
+.staff-shell .stock-sheet-date input {
+  width: auto;
+}
+.staff-shell .stock-sheet th:first-child,
+.staff-shell .stock-sheet td:first-child {
+  width: 44px;
+  padding-inline: 14px 6px;
+}
+.staff-shell .desk-scan input:not([type='checkbox']):not([type='radio']):not([type='range']) {
+  font-size: 19px;
+  padding: 8px 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+}
+.staff-shell .label-print-layout .search-input {
+  width: 100%;
+  max-width: none;
+}
+.staff-shell .label-print-layout .panel > label {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+.staff-shell .label-print-layout .panel > label select {
+  width: 100%;
+}
+.staff-shell .label-print-layout .cr-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.staff-shell .label-print-layout .cr-actions .btn-primary {
+  grid-column: 1 / -1;
+  min-height: 48px;
+}

@@ -422,7 +422,7 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
             <Eye size={16} /> Print preview
           </button>
           <button className="btn" onClick={() => setPrinting('test')}>
-            <TestTube2 size={16} /> Print one test label
+            <TestTube2 size={16} /> Test print
           </button>
           <button
             className="btn btn-primary"
