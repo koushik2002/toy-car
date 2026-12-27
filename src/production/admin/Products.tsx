@@ -1,20 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Barcode,
-  Download,
-  FileSpreadsheet,
-  Pencil,
-  Plus,
-  Search,
-  Upload,
-} from 'lucide-react';
+import { ArrowRight, Barcode, Download, FileSpreadsheet, Plus, Search, Upload } from 'lucide-react';
 import { apiBase, money, mutate, request, send, type CatalogueProduct } from '../api';
-import { Badge, Empty, Modal, Photo, useUI } from '../ui';
+import { Badge, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import { CatalogueGrid } from './CatalogueGrid';
 
 export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
 type ProductList = { items: AdminProduct[]; total: number; brands: string[] };
@@ -45,7 +36,6 @@ export const viewNames = [
   'Right side / detail',
   'Top / interior',
 ];
-const pageSize = 25;
 const templateColumns = [
   'name',
   'brand',
@@ -102,13 +92,11 @@ export function ProductsPage() {
   const [brand, setBrand] = useState('');
   const [status, setStatus] = useState('');
   const [lowStock, setLowStock] = useState(false);
-  const [offset, setOffset] = useState(0);
   const [editing, setEditing] = useState<AdminProduct | 'new' | null>(null);
   const [importing, setImporting] = useState(false);
   useEffect(() => {
     const id = setTimeout(() => {
       setSearch(q.trim());
-      setOffset(0);
     }, 300);
     return () => clearTimeout(id);
   }, [q]);
@@ -117,13 +105,19 @@ export function ProductsPage() {
   if (brand) filters.set('brand', brand);
   if (status) filters.set('status', status);
   if (lowStock) filters.set('lowStock', 'true');
-  const list = useResource<ProductList>(
-    `/admin/products?${filters}&limit=${pageSize}&offset=${offset}`,
-  );
-  const items = list.data?.items || [];
-  const total = list.data?.total || 0;
+  // Brand names for the filter and the editor's suggestions.
+  const list = useResource<ProductList>('/admin/products?limit=1');
+  const [reloadKey, setReloadKey] = useState(0);
+  const reload = () => setReloadKey((value) => value + 1);
 
-  async function quickToggle(product: AdminProduct) {
+  async function open(id: string) {
+    await ui.run(async () => {
+      const result = await request<{ product: AdminProduct }>(`/admin/products/${id}`);
+      setEditing(result.product);
+    });
+  }
+
+  async function quickToggle(product: { id: string; name: string; published: boolean }) {
     if (
       await ui.run(
         () =>
@@ -135,7 +129,7 @@ export function ProductsPage() {
         product.published ? `${product.name} is hidden from shoppers.` : `${product.name} is live.`,
       )
     )
-      list.reload();
+      reload();
   }
 
   return (
@@ -156,7 +150,6 @@ export function ProductsPage() {
           value={brand}
           onChange={(event) => {
             setBrand(event.target.value);
-            setOffset(0);
           }}
         >
           <option value="">All brands</option>
@@ -169,7 +162,6 @@ export function ProductsPage() {
           value={status}
           onChange={(event) => {
             setStatus(event.target.value);
-            setOffset(0);
           }}
         >
           <option value="">Live and drafts</option>
@@ -182,7 +174,6 @@ export function ProductsPage() {
             checked={lowStock}
             onChange={(event) => {
               setLowStock(event.target.checked);
-              setOffset(0);
             }}
           />
           Low stock only
@@ -205,150 +196,19 @@ export function ProductsPage() {
           <Plus size={16} /> Add model
         </button>
       </div>
-      <p className="muted" role="status">
-        {list.loading
-          ? 'Loading models…'
-          : `${total} models · A model goes live once all five photos are added and it is published.`}
-      </p>
-      <div className="panel table-panel">
-        {list.error ? (
-          <Empty title="Products could not be loaded" detail={list.error.message}>
-            <button className="btn" onClick={list.reload}>
-              Try again
-            </button>
-          </Empty>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Collectible</th>
-                  <th>Code</th>
-                  <th>Brand / series</th>
-                  <th>Scale</th>
-                  <th>Price</th>
-                  <th>Stock</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((product) => {
-                  const low = product.available <= product.lowStockThreshold;
-                  return (
-                    <tr key={product.id}>
-                      <td>
-                        <div className="table-product">
-                          <Photo url={product.images[0]?.url} alt="" />
-                          <span>
-                            <b>{product.name}</b>
-                            <small>
-                              {product.condition}
-                              {product.rare ? ' · ✦ Rare' : ''} · {product.images.length}/5 photos
-                            </small>
-                          </span>
-                        </div>
-                      </td>
-                      <td>{product.sku}</td>
-                      <td>
-                        {product.brand}
-                        <small>{product.series}</small>
-                      </td>
-                      <td>{product.scale || '—'}</td>
-                      <td>{money(product.pricePaise)}</td>
-                      <td>
-                        <span className={low ? 'low' : ''}>
-                          {product.available}
-                          {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
-                        </span>
-                      </td>
-                      <td>
-                        <Badge
-                          status={product.published ? 'live' : 'draft'}
-                          label={
-                            product.requiresReview
-                              ? 'Needs name review'
-                              : product.published
-                                ? 'Live'
-                                : 'Draft'
-                          }
-                        />
-                      </td>
-                      <td>
-                        <div className="table-actions">
-                          <button
-                            className="icon-btn"
-                            aria-label={`Edit ${product.name}`}
-                            onClick={() => setEditing(product)}
-                          >
-                            <Pencil size={16} />
-                          </button>
-                          <a
-                            className="icon-btn"
-                            aria-label={`Print barcode for ${product.name}`}
-                            href={`${apiBase}/admin/products/${product.id}/label.svg`}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            <Barcode size={16} />
-                          </a>
-                          <button
-                            className="btn btn-small"
-                            disabled={
-                              !product.published &&
-                              (product.images.length < 5 || product.requiresReview)
-                            }
-                            title={
-                              !product.published && product.requiresReview
-                                ? 'Replace the temporary import identifier first'
-                                : !product.published && product.images.length < 5
-                                  ? 'Add all five photos first'
-                                  : undefined
-                            }
-                            onClick={() => void quickToggle(product)}
-                          >
-                            {product.published ? 'Archive' : 'Publish'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {!list.loading && !list.error && !items.length && (
-          <Empty title="No models match your search" detail="Clear a filter or add a model." />
-        )}
-      </div>
-      {total > pageSize && (
-        <div className="cr-pager">
-          <button
-            className="btn btn-small"
-            disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - pageSize))}
-          >
-            <ArrowLeft size={15} /> Previous
-          </button>
-          <span>
-            {offset + 1}–{Math.min(offset + pageSize, total)} of {total}
-          </span>
-          <button
-            className="btn btn-small"
-            disabled={offset + pageSize >= total}
-            onClick={() => setOffset(offset + pageSize)}
-          >
-            Next <ArrowRight size={15} />
-          </button>
-        </div>
-      )}
+      <p className="muted">A model goes live once all five photos are added and it is published.</p>
+      <CatalogueGrid
+        query={filters.toString()}
+        reloadKey={reloadKey}
+        onOpen={(id) => void open(id)}
+        onToggle={(row) => void quickToggle(row)}
+      />
       {editing && (
         <ProductEditor
           product={editing === 'new' ? null : editing}
           brands={list.data?.brands || []}
           onClose={() => setEditing(null)}
-          onSaved={list.reload}
+          onSaved={reload}
         />
       )}
       {importing && (
@@ -356,7 +216,7 @@ export function ProductsPage() {
           onClose={() => setImporting(false)}
           onDone={() => {
             setImporting(false);
-            list.reload();
+            reload();
           }}
         />
       )}

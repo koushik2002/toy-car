@@ -43,6 +43,8 @@
     "@fastify/multipart": "^10.1.6",
     "@fastify/rate-limit": "^10.3.0",
     "@fastify/swagger": "^9.9.2",
+    "ag-grid-community": "^37.0.0",
+    "ag-grid-react": "^37.0.0",
     "argon2": "^0.44.0",
     "bwip-js": "^4.11.4",
     "csv-parse": "^7.0.3",
@@ -52,8 +54,10 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.3.0",
+    "read-excel-file": "^9.3.32",
     "recharts": "^2.15.1",
-    "tsx": "^4.23.15"
+    "tsx": "^4.23.15",
+    "write-excel-file": "^4.1.23"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",

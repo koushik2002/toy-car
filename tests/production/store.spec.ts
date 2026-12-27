@@ -376,9 +376,58 @@ test.describe('control room (super admin)', () => {
     await dialog.getByRole('button', { name: /Commit|Import \d+|Add \d+/ }).click();
     await expect(dialog).toBeHidden();
     await page.getByLabel('Search products').fill(name);
-    const row = page.getByRole('row', { name: new RegExp(name) });
-    await expect(row).toBeVisible();
-    await expect(row).toContainText('Draft');
+    const nameCell = page.getByRole('gridcell', { name, exact: true });
+    await expect(nameCell).toBeVisible();
+    const rowId = await nameCell.locator('xpath=ancestor::*[@row-id][1]').getAttribute('row-id');
+    await expect(page.locator(`.ag-row[row-id="${rowId}"] [col-id="status"]`)).toHaveText('Draft');
+  });
+
+  test('edits a price in the Excel-style grid, reviews it and keeps it after reload', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/products');
+    await page.getByLabel('Search products').fill('Ferrari F40');
+    // Rows are addressed by their stable id: AG Grid may briefly redraw a row while saving.
+    await expect(page.locator('.ag-row[row-index="0"] [col-id="name"]').first()).toHaveText(
+      'Ferrari F40',
+    );
+    const firstRow = page.locator('.ag-row[row-index="0"]').first();
+    const rowId = await firstRow.getAttribute('row-id');
+    const cell = (column: string) =>
+      page.locator(`.ag-row[row-id="${rowId}"] [col-id="${column}"]`).first();
+    const price = cell('pricePaise');
+    const name = await cell('name').innerText();
+    const code = await cell('code').innerText();
+    // A selling price above MRP is refused and stays marked for fixing.
+    const current = Number((await price.innerText()).replace(/[^\d.]/g, ''));
+    await price.dblclick();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.type('999999');
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(price).toHaveClass(/cell-error/);
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible();
+    await page.getByRole('button', { name: 'Discard' }).click();
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeHidden();
+    await expect(price).not.toHaveClass(/cell-error/);
+    const next = `${Math.max(1, current - 1 - Math.floor(Math.random() * 20))}`;
+    await price.dblclick();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.type(next);
+    await page.keyboard.press('Enter');
+    await expect(price).toHaveClass(/cell-dirty/);
+    const bar = page.getByRole('region', { name: 'Unsaved changes' });
+    await expect(bar).toContainText('1 unsaved change');
+    await bar.getByRole('button', { name: 'Review' }).click();
+    const review = page.getByRole('dialog', { name: 'Review changes' });
+    await expect(review).toContainText(name);
+    await expect(review).toContainText(`₹${next}.00`);
+    await review.getByRole('button', { name: /^Save 1 change/ }).click();
+    await expect(bar).toBeHidden();
+    await page.reload();
+    await page.getByLabel('Search products').fill(code);
+    await expect(cell('pricePaise')).toHaveText(`₹${Number(next).toLocaleString('en-IN')}`);
   });
 
   test('adjusts stock and sees it in the movement log', async ({ page }) => {

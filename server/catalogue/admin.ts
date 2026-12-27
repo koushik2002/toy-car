@@ -82,7 +82,7 @@ async function tx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
     client.release();
   }
 }
-async function audit(
+export async function audit(
   client: PoolClient,
   request: FastifyRequest,
   action: string,
@@ -406,7 +406,7 @@ export async function registerAdminCatalogueRoutes(
         const values = entries.map(([, value]) => value);
         const setters = entries.map(([key], index) => `${fields[key]}=$${index + 2}`);
         await client.query(
-          `UPDATE catalogue_products SET ${setters.join(',')},updated_at=now() WHERE id=$1`,
+          `UPDATE catalogue_products SET ${setters.join(',')},version=version+1,updated_at=now() WHERE id=$1`,
           [request.params.id, ...values],
         );
         if (request.body.name?.trim())

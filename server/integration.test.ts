@@ -2596,6 +2596,161 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toBe(2);
   });
 
+  it('saves Excel-style grid edits row by row with version checks, audit and SKU aliases', async () => {
+    const password = 'catalogue grid password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { owner: randomUUID(), admin: randomUUID(), seller: randomUUID() };
+    const emails = {
+      owner: `grid-owner-${randomUUID()}@example.com`,
+      admin: `grid-admin-${randomUUID()}@example.com`,
+      seller: `grid-seller-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Grid Owner',$2,$7,'super_admin',now()),($3,'Grid Admin',$4,$7,'admin',now()),
+             ($5,'Grid Seller',$6,$7,'seller',now())`,
+      [ids.owner, emails.owner, ids.admin, emails.admin, ids.seller, emails.seller, hash],
+    );
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const owner = await headersFor(emails.owner);
+    const admin = await headersFor(emails.admin);
+    const seller = await headersFor(emails.seller);
+    const tag = randomUUID().slice(0, 8);
+    const products = [randomUUID(), randomUUID(), randomUUID()];
+    for (const [index, id] of products.entries())
+      await pool.query(
+        `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available)
+         VALUES($1,$2,$3,'Acme','Grid',10000,12000,4)`,
+        [id, `GRID-${tag}-${index}`, `Grid Car ${tag} ${index}`],
+      );
+
+    const category = await app.inject({
+      method: 'POST',
+      url: '/api/admin/categories',
+      headers: admin,
+      payload: { name: `Muscle ${tag}` },
+    });
+    expect(category.statusCode).toBe(201);
+    const categoryId = category.json().category.id as string;
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/admin/categories',
+          headers: admin,
+          payload: { name: ` muscle ${tag.toUpperCase()} ` },
+        })
+      ).statusCode,
+    ).toBe(409);
+
+    const grid = await app.inject({
+      method: 'GET',
+      url: `/api/admin/catalogue-grid?q=${tag}&sort=name&dir=asc`,
+      headers: admin,
+    });
+    expect(grid.statusCode).toBe(200);
+    const rows = grid.json().rows as { id: string; version: number; code: string }[];
+    expect(rows.map((row) => row.id)).toEqual(products);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/admin/catalogue-grid', headers: seller }))
+        .statusCode,
+    ).toBe(403);
+
+    const save = (body: Record<string, unknown>) =>
+      app.inject({
+        method: 'PATCH',
+        url: '/api/admin/catalogue-grid',
+        headers: admin,
+        payload: body,
+      });
+    const batchId = randomUUID();
+    const saved = await save({
+      batchId,
+      rows: [
+        {
+          id: products[0],
+          version: 1,
+          changes: { pricePaise: 9000, categoryId, offer: ' Diwali ' },
+        },
+        { id: products[1], version: 7, changes: { name: 'Stale edit' } },
+        { id: products[2], version: 1, changes: { pricePaise: 20000 } },
+        { id: products[2], version: 1, changes: { available: 99 } },
+      ],
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    const results = saved.json().results as {
+      id: string;
+      status: string;
+      errors?: object;
+      row?: { version: number };
+    }[];
+    expect(results.map((result) => result.status)).toEqual([
+      'ok',
+      'conflict',
+      'invalid',
+      'invalid',
+    ]);
+    expect(results[0].row).toMatchObject({
+      version: 2,
+      pricePaise: 9000,
+      categoryId,
+      offer: 'Diwali',
+    });
+    expect(results[1].row).toMatchObject({ version: 1, name: `Grid Car ${tag} 1` });
+    expect(results[2].errors).toHaveProperty('pricePaise');
+    expect(results[3].errors).toHaveProperty('available');
+    const audits = await pool.query<{ field: string }>(
+      `SELECT metadata->>'field' AS field FROM identity_audit_log
+        WHERE action='product.cell_updated' AND metadata->>'batchId'=$1 ORDER BY metadata->>'field'`,
+      [batchId],
+    );
+    expect(audits.rows.map((row) => row.field)).toEqual(['categoryId', 'offer', 'pricePaise']);
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [products[2]]))
+        .rows[0].available,
+    ).toBe(4);
+    const filtered = await app.inject({
+      method: 'GET',
+      url: `/api/admin/catalogue-grid?categoryId=${categoryId}`,
+      headers: admin,
+    });
+    expect((filtered.json().rows as { id: string }[]).map((row) => row.id)).toEqual([products[0]]);
+
+    // Only the super admin may change a SKU; the old one keeps scanning.
+    const oldSku = `GRID-${tag}-0`;
+    const newSku = `grid-${tag}-renamed`;
+    const rename = (headers: Record<string, string>, sku: string, version: number) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/products/${products[0]}/sku`,
+        headers,
+        payload: { sku, version },
+      });
+    expect((await rename(admin, newSku, 2)).statusCode).toBe(403);
+    expect((await rename(owner, newSku, 1)).statusCode).toBe(409);
+    expect((await rename(owner, `GRID-${tag}-1`, 2)).json().error.code).toBe('SKU_CONFLICT');
+    const renamed = await rename(owner, newSku, 2);
+    expect(renamed.statusCode, renamed.body).toBe(200);
+    expect(renamed.json().row).toMatchObject({ sku: newSku.toUpperCase(), version: 3 });
+    for (const code of [oldSku, newSku])
+      expect(
+        (await app.inject({ method: 'GET', url: `/api/codes/${code}`, headers: seller })).json()
+          .product.id,
+      ).toBe(products[0]);
+  });
+
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',
