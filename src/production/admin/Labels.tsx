@@ -1,107 +1,148 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import bwipjs from 'bwip-js/browser';
-import { Minus, Plus, Printer, ScanBarcode, Search, TestTube2, Trash2 } from 'lucide-react';
-import { money, request } from '../api';
-import { Empty, useUI } from '../ui';
-import type { AdminProduct } from './Products';
-import { PageHeading } from './shared';
+import {
+  Barcode as BarcodeIcon,
+  Copy,
+  Image as ImageIcon,
+  Minus,
+  Plus,
+  Printer,
+  RectangleHorizontal,
+  Save,
+  ScanBarcode,
+  Star,
+  TestTube2,
+  Trash2,
+  Type,
+} from 'lucide-react';
+import { money, mutate, request, send } from '../api';
+import { Empty, ErrorPanel, PageLoading, useUI } from '../ui';
+import { useResource } from '../useResource';
+import { PageHeading, useRole } from './shared';
 
-type LabelProduct = {
+export type LabelField =
+  | 'custom'
+  | 'code'
+  | 'name'
+  | 'brandScale'
+  | 'brand'
+  | 'scale'
+  | 'sticker'
+  | 'mrp'
+  | 'shop'
+  | 'set';
+export type LabelElement = {
   id: string;
+  type: 'text' | 'barcode' | 'line' | 'box' | 'image';
+  field?: LabelField;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Custom text, or the words printed before a field ("MRP "). */
+  text?: string;
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
+  mono?: boolean;
+  align?: 'left' | 'center' | 'right';
+  border?: number;
+  image?: string;
+};
+export type LabelTemplate = {
+  id: string;
+  name: string;
+  widthMm: number;
+  heightMm: number;
+  elements: LabelElement[];
+  isDefault: boolean;
+  version: number;
+};
+export type LabelPiece = {
   code: string;
-  sku: string;
   name: string;
   brand: string;
   scale: string;
-  pricePaise: number;
+  stickerPricePaise: number | null;
   mrpPaise: number;
-  available: number;
-  serialTracking: boolean;
+  piecesTotal: number;
 };
-type Pick = { product: LabelProduct; copies: number; units: { id: string; code: string }[] | null };
 
-/** Label stock the shop can buy: thermal rolls (one label per page) and A4 sticker sheets. */
-const presets = {
-  'thermal-50x25': { name: 'Thermal roll · 50 × 25 mm', label: [50, 25], sheet: null },
-  'thermal-38x25': { name: 'Thermal roll · 38 × 25 mm', label: [38, 25], sheet: null },
-  'thermal-50x30': { name: 'Thermal roll · 50 × 30 mm', label: [50, 30], sheet: null },
-  'a4-24': {
-    name: 'A4 sheet · 24 labels (63.5 × 33.9 mm)',
-    label: [63.5, 33.9],
-    sheet: { columns: 3, rows: 8, top: 13.1, left: 7.2, gapX: 2.5, gapY: 0 },
-  },
-  'a4-65': {
-    name: 'A4 sheet · 65 labels (38.1 × 21.2 mm)',
-    label: [38.1, 21.2],
-    sheet: { columns: 5, rows: 13, top: 10.7, left: 4.7, gapX: 2.5, gapY: 0 },
-  },
-} as const;
-type PresetId = keyof typeof presets;
-type Fields = {
-  name: boolean;
-  brand: boolean;
-  price: boolean;
-  mrp: boolean;
-  code: boolean;
-  shop: boolean;
-};
-type Settings = { preset: PresetId; fields: Fields; startAt: number };
-const settingsKey = 'tinykars-label-settings';
-const defaults: Settings = {
-  preset: 'thermal-50x25',
-  fields: { name: true, brand: false, price: true, mrp: true, code: true, shop: false },
-  startAt: 1,
-};
-const fieldNames: Record<keyof Fields, string> = {
-  name: 'Model name',
-  brand: 'Brand and scale',
-  price: 'Price',
-  mrp: 'MRP (incl. of all taxes)',
-  code: 'Code under the barcode',
+const fieldNames: Record<LabelField, string> = {
+  code: 'SKU number',
+  name: 'Product name',
+  brandScale: 'Brand · scale',
+  brand: 'Brand',
+  scale: 'Scale',
+  sticker: 'Sticker price',
+  mrp: 'MRP',
   shop: 'Shop name',
+  set: 'Set of N',
+  custom: 'Your own text',
+};
+const samplePiece: LabelPiece = {
+  code: '1000123',
+  name: 'Ferrari F80',
+  brand: 'Bburago',
+  scale: '1:64',
+  stickerPricePaise: 89900,
+  mrpPaise: 99900,
+  piecesTotal: 1,
 };
 
-function loadSettings(): Settings {
-  try {
-    const saved = JSON.parse(localStorage.getItem(settingsKey) || 'null') as Settings | null;
-    if (saved && saved.preset in presets)
-      return { ...defaults, ...saved, fields: { ...defaults.fields, ...saved.fields } };
-  } catch {
-    // Fall back to the defaults below.
-  }
-  return defaults;
+/** What a text element prints for one piece. */
+export function fieldText(element: LabelElement, piece: LabelPiece): string {
+  const prefix = element.field === 'custom' ? '' : (element.text ?? '');
+  const value = (() => {
+    switch (element.field) {
+      case 'code':
+        return piece.code;
+      case 'name':
+        return piece.name;
+      case 'brandScale':
+        return [piece.brand, piece.scale].filter(Boolean).join(' · ');
+      case 'brand':
+        return piece.brand;
+      case 'scale':
+        return piece.scale;
+      case 'sticker':
+        return piece.stickerPricePaise === null ? '' : money(piece.stickerPricePaise);
+      case 'mrp':
+        return money(piece.mrpPaise);
+      case 'shop':
+        return 'TINY KARS';
+      case 'set':
+        return piece.piecesTotal > 1 ? `Set of ${piece.piecesTotal}` : '';
+      default:
+        return element.text ?? '';
+    }
+  })();
+  return value ? `${prefix}${value}` : '';
 }
 
-const fromAdmin = (product: AdminProduct): LabelProduct => ({
-  id: product.id,
-  code: product.code ?? product.sku,
-  sku: product.sku,
-  name: product.name,
-  brand: product.brand,
-  scale: product.scale,
-  pricePaise: product.pricePaise,
-  mrpPaise: product.mrpPaise,
-  available: product.available,
-  serialTracking: product.serialTracking,
-});
-
-/** Code 128 barcode drawn in the browser, sized in millimetres for the label. */
-function Barcode({ code, heightMm }: { code: string; heightMm: number }) {
+/** Code 128 barcode drawn in the browser, stretched to its box so it prints at the set size. */
+function BarcodeBox({ code }: { code: string }) {
   const svg = useMemo(() => {
     try {
-      // Stretched evenly to the label width: every bar keeps its proportion, so it still scans.
+      // Stretched evenly: every bar keeps its proportion, so it still scans.
       return bwipjs
-        .toSVG({ bcid: 'code128', text: code, scale: 2, height: heightMm, paddingwidth: 0 })
+        .toSVG({ bcid: 'code128', text: code, scale: 2, height: 10, paddingwidth: 0 })
         .replace('<svg ', '<svg preserveAspectRatio="none" ');
     } catch {
       return '';
     }
-  }, [code, heightMm]);
+  }, [code]);
   return (
     <span
       className="label-barcode"
-      style={{ height: `${heightMm}mm` }}
       role="img"
       aria-label={`Barcode ${code}`}
       // The SVG comes from the barcode library for our own short code, not from user HTML.
@@ -110,194 +151,277 @@ function Barcode({ code, heightMm }: { code: string; heightMm: number }) {
   );
 }
 
-function Label({
-  product,
-  code,
-  fields,
-  size,
+/** One label at its real size in millimetres: the same drawing on screen and on paper. */
+export function LabelView({
+  template,
+  piece,
   test = false,
+  selected,
+  onPointerDown,
 }: {
-  product: LabelProduct;
-  code: string;
-  fields: Fields;
-  size: readonly [number, number];
+  template: Pick<LabelTemplate, 'widthMm' | 'heightMm' | 'elements'>;
+  piece: LabelPiece;
   test?: boolean;
+  selected?: string | null;
+  onPointerDown?: (
+    event: ReactPointerEvent,
+    element: LabelElement,
+    mode: 'move' | 'resize',
+  ) => void;
 }) {
-  const [width, height] = size;
-  const small = height < 24 || width < 40;
-  const textRows =
-    (fields.name ? 1 : 0) +
-    (fields.brand ? 1 : 0) +
-    (fields.price || fields.mrp ? 1 : 0) +
-    (fields.shop ? 1 : 0);
-  // The barcode gets whatever height the chosen text leaves, never less than 7 mm.
-  const barHeight = Math.max(
-    7,
-    Math.min(16, height - 4 - textRows * (small ? 2.8 : 3.4) - (fields.code ? 3 : 0)),
-  );
   return (
     <div
-      className={`label ${small ? 'label-small' : ''} ${test ? 'label-test' : ''}`}
-      style={{ width: `${width}mm`, height: `${height}mm` }}
+      className={`label ${test ? 'label-test' : ''}`}
+      style={{ width: `${template.widthMm}mm`, height: `${template.heightMm}mm` }}
     >
-      {fields.shop && <span className="label-shop">TINY KARS</span>}
-      {fields.name && <span className="label-name">{product.name}</span>}
-      {fields.brand && (
-        <span className="label-meta">
-          {[product.brand, product.scale].filter(Boolean).join(' · ')}
-        </span>
-      )}
-      <Barcode code={code} heightMm={barHeight} />
-      {fields.code && <span className="label-code">{code}</span>}
-      {(fields.price || fields.mrp) && (
-        <span className="label-price">
-          {fields.price && <b>{money(product.pricePaise)}</b>}
-          {fields.mrp && <span>MRP {money(product.mrpPaise)} incl. of all taxes</span>}
-        </span>
-      )}
+      {template.elements.map((element) => {
+        const style = {
+          left: `${element.x}mm`,
+          top: `${element.y}mm`,
+          width: `${element.w}mm`,
+          height: `${element.h}mm`,
+        };
+        const editing = Boolean(onPointerDown);
+        let body: React.ReactNode = null;
+        if (element.type === 'barcode') body = <BarcodeBox code={piece.code} />;
+        else if (element.type === 'image' && element.image)
+          body = <img src={element.image} alt="" className="label-image" />;
+        else if (element.type === 'line') body = <span className="label-line" />;
+        else if (element.type === 'text') {
+          const text = fieldText(element, piece);
+          body = (
+            <span
+              className="label-text"
+              style={{
+                fontSize: `${element.fontSize ?? 7}pt`,
+                fontWeight: element.bold ? 700 : 400,
+                fontStyle: element.italic ? 'italic' : 'normal',
+                fontFamily: element.mono ? "'Courier New', monospace" : undefined,
+                justifyContent:
+                  element.align === 'left'
+                    ? 'flex-start'
+                    : element.align === 'right'
+                      ? 'flex-end'
+                      : 'center',
+                textAlign: element.align ?? 'center',
+              }}
+            >
+              {text || (editing ? `[${fieldNames[element.field ?? 'custom']}]` : '')}
+            </span>
+          );
+        }
+        return (
+          <div
+            key={element.id}
+            className={`label-el label-el-${element.type} ${selected === element.id ? 'label-el-selected' : ''}`}
+            style={{
+              ...style,
+              ...(element.type === 'box'
+                ? { border: `${element.border ?? 0.3}mm solid #000` }
+                : {}),
+            }}
+            onPointerDown={editing ? (event) => onPointerDown!(event, element, 'move') : undefined}
+          >
+            {body}
+            {editing && selected === element.id && (
+              <span
+                className="label-resize"
+                aria-hidden="true"
+                onPointerDown={(event) => {
+                  event.stopPropagation();
+                  onPointerDown!(event, element, 'resize');
+                }}
+              />
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
 
-/** Designs and prints barcode labels for models and for each numbered unit. */
+/** Label stock the shop can buy: thermal rolls (one label per page) and A4 sticker sheets. */
+type Paper = {
+  mode: 'roll' | 'sheet';
+  columns: number;
+  rows: number;
+  top: number;
+  left: number;
+  gapX: number;
+  gapY: number;
+  startAt: number;
+};
+const sheetPresets: Record<string, Omit<Paper, 'mode' | 'startAt'> & { name: string }> = {
+  'a4-24': {
+    name: 'A4 · 24 labels (63.5 × 33.9 mm)',
+    columns: 3,
+    rows: 8,
+    top: 13.1,
+    left: 7.2,
+    gapX: 2.5,
+    gapY: 0,
+  },
+  'a4-40': {
+    name: 'A4 · 40 labels (52.5 × 29.7 mm)',
+    columns: 4,
+    rows: 10,
+    top: 0,
+    left: 0,
+    gapX: 0,
+    gapY: 0,
+  },
+  'a4-65': {
+    name: 'A4 · 65 labels (38.1 × 21.2 mm)',
+    columns: 5,
+    rows: 13,
+    top: 10.7,
+    left: 4.7,
+    gapX: 2.5,
+    gapY: 0,
+  },
+};
+const paperKey = 'tinykars-label-paper';
+const defaultPaper: Paper = { mode: 'roll', ...sheetPresets['a4-24'], startAt: 1 };
+function loadPaper(): Paper {
+  try {
+    const saved = JSON.parse(localStorage.getItem(paperKey) || 'null') as Partial<Paper> | null;
+    if (saved && (saved.mode === 'roll' || saved.mode === 'sheet'))
+      return { ...defaultPaper, ...saved, startAt: 1 };
+  } catch {
+    // Fall back to the defaults.
+  }
+  return defaultPaper;
+}
+
 export function LabelsPage() {
-  const ui = useUI();
+  const { superAdmin } = useRole();
+  const [tab, setTab] = useState<'print' | 'design'>('print');
+  // Kept here so the chosen design survives the list reloading after a save or copy.
+  const [designId, setDesignId] = useState('');
+  const templates = useResource<{ items: LabelTemplate[] }>('/admin/label-templates');
+  return (
+    <>
+      <PageHeading title="LABELS." />
+      <div className="collection-tabs" role="tablist" aria-label="Label views">
+        <button
+          role="tab"
+          aria-selected={tab === 'print'}
+          className={tab === 'print' ? 'active' : ''}
+          onClick={() => setTab('print')}
+        >
+          Print labels
+        </button>
+        {superAdmin && (
+          <button
+            role="tab"
+            aria-selected={tab === 'design'}
+            className={tab === 'design' ? 'active' : ''}
+            onClick={() => setTab('design')}
+          >
+            Design labels
+          </button>
+        )}
+      </div>
+      {templates.error ? (
+        <ErrorPanel error={templates.error} retry={templates.reload} />
+      ) : !templates.data ? (
+        <PageLoading label="Loading label designs…" />
+      ) : tab === 'print' ? (
+        <PrintLabels templates={templates.data.items} />
+      ) : (
+        <DesignLabels
+          templates={templates.data.items}
+          reload={templates.reload}
+          currentId={designId}
+          setCurrentId={setDesignId}
+        />
+      )}
+    </>
+  );
+}
+
+function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
   const [params] = useSearchParams();
-  const [settings, setSettings] = useState<Settings>(loadSettings);
-  const [q, setQ] = useState('');
-  const [results, setResults] = useState<AdminProduct[]>([]);
-  const [picks, setPicks] = useState<Pick[]>([]);
+  const [templateId, setTemplateId] = useState(
+    () => templates.find((template) => template.isDefault)?.id ?? templates[0]?.id ?? '',
+  );
+  const template = templates.find((item) => item.id === templateId) ?? templates[0];
+  const [pieces, setPieces] = useState<(LabelPiece & { copies: number })[]>([]);
   const [scan, setScan] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [paper, setPaper] = useState<Paper>(loadPaper);
   const [printing, setPrinting] = useState<'labels' | 'test' | null>(null);
   const scanRef = useRef<HTMLInputElement>(null);
-  const preset = presets[settings.preset];
+  useEffect(() => localStorage.setItem(paperKey, JSON.stringify(paper)), [paper]);
 
-  useEffect(() => localStorage.setItem(settingsKey, JSON.stringify(settings)), [settings]);
-  useEffect(() => {
-    const id = setTimeout(() => {
-      void request<{ items: AdminProduct[] }>(
-        `/admin/products?limit=12${q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ''}`,
-      ).then(
-        (result) => setResults(result.items),
-        () => setResults([]),
-      );
-    }, 250);
-    return () => clearTimeout(id);
-  }, [q]);
-  // Rows selected in the catalogue grid arrive as ?products=id,id.
-  useEffect(() => {
-    const ids = (params.get('products') || '').split(',').filter(Boolean).slice(0, 200);
-    if (!ids.length) return;
-    void Promise.all(
-      ids.map((id) =>
-        request<{ product: AdminProduct }>(`/admin/products/${id}`).then(
-          (result) => fromAdmin(result.product),
-          () => null,
-        ),
-      ),
-    ).then((products) =>
-      setPicks(
-        products
-          .filter((product): product is LabelProduct => product !== null)
-          .map((product) => ({ product, copies: 1, units: null })),
-      ),
-    );
-  }, [params]);
-
-  function add(product: LabelProduct) {
-    setPicks((current) =>
-      current.some((pick) => pick.product.id === product.id)
-        ? current.map((pick) =>
-            pick.product.id === product.id && !pick.units
-              ? { ...pick, copies: pick.copies + 1 }
-              : pick,
-          )
-        : [...current, { product, copies: 1, units: null }],
-    );
-  }
-  async function scanned() {
-    const code = scan.trim();
-    if (!code) return;
-    setScan('');
+  async function addCodes(query: string) {
     try {
-      const found = await request<
-        | { found: false }
-        | {
-            found: true;
-            product: LabelProduct & { image: string | null };
-            unit: { id: string; code: string } | null;
-          }
-      >(`/codes/${encodeURIComponent(code)}`);
-      if (!found.found)
-        return setFeedback({ ok: false, text: `No product or unit has the code “${code}”.` });
-      const product = { ...found.product, brand: found.product.brand, scale: found.product.scale };
-      if (found.unit) {
-        const unit = found.unit;
-        setPicks((current) => {
-          const existing = current.find((pick) => pick.product.id === product.id);
-          if (!existing) return [...current, { product, copies: 0, units: [unit] }];
-          if (existing.units?.some((item) => item.id === unit.id)) return current;
-          return current.map((pick) =>
-            pick.product.id === product.id
-              ? { ...pick, units: [...(pick.units ?? []), unit] }
-              : pick,
-          );
-        });
-        setFeedback({ ok: true, text: `Unit ${unit.code} of ${product.name} added.` });
-      } else {
-        add(product);
-        setFeedback({ ok: true, text: `${product.name} added.` });
-      }
-    } catch {
-      setFeedback({
-        ok: false,
-        text: `“${code}” was not checked: connection problem. Scan again.`,
+      const result = await request<{ items: LabelPiece[]; unknown: string[] }>(
+        `/admin/label-pieces?${query}`,
+      );
+      setPieces((current) => {
+        const have = new Set(current.map((piece) => piece.code));
+        return [
+          ...current,
+          ...result.items
+            .filter((piece) => !have.has(piece.code))
+            .map((p) => ({ ...p, copies: 1 })),
+        ];
       });
-    } finally {
-      scanRef.current?.focus();
+      setFeedback(
+        result.unknown.length
+          ? { ok: false, text: `Not found: ${result.unknown.join(', ')}` }
+          : {
+              ok: true,
+              text: `${result.items.length} label${result.items.length === 1 ? '' : 's'} added.`,
+            },
+      );
+    } catch (reason) {
+      setFeedback({ ok: false, text: (reason as Error).message });
     }
   }
-  async function loadUnits(pick: Pick) {
-    await ui.run(async () => {
-      const result = await request<{ units: { id: string; code: string; state: string }[] }>(
-        `/admin/products/${pick.product.id}/units`,
-      );
-      const units = result.units.filter((unit) => unit.state === 'available');
-      setPicks((current) =>
-        current.map((item) =>
-          item.product.id === pick.product.id ? { ...item, units, copies: 0 } : item,
-        ),
-      );
-    });
-  }
-  const setCopies = (id: string, copies: number) =>
-    setPicks((current) =>
-      current.map((pick) =>
-        pick.product.id === id ? { ...pick, copies: Math.max(0, Math.min(500, copies)) } : pick,
-      ),
-    );
-
-  const labels = picks.flatMap((pick) => [
-    ...Array.from({ length: pick.copies }, (_, index) => ({
-      key: `${pick.product.id}-${index}`,
-      product: pick.product,
-      code: pick.product.code,
-    })),
-    ...(pick.units ?? []).map((unit) => ({ key: unit.id, product: pick.product, code: unit.code })),
-  ]);
-  const sheet = preset.sheet;
-  const perSheet = sheet ? sheet.columns * sheet.rows : 1;
-  const blanks = sheet ? Math.min(Math.max(0, settings.startAt - 1), perSheet - 1) : 0;
-
-  // The browser prints exactly the chosen label size: one label per page on a roll printer,
-  // the sticker layout on A4.
+  // SKUs ticked on the stock sheet or a stock in arrive as ?codes=, models from the grid as ?products=.
   useEffect(() => {
-    if (!printing) return;
+    const codes = params.get('codes');
+    const products = params.get('products');
+    if (!codes && !products) return;
+    const query = new URLSearchParams();
+    if (codes) query.set('codes', codes);
+    if (products) query.set('products', products);
+    void addCodes(query.toString());
+  }, [params]);
+
+  function scanned() {
+    const codes = scan
+      .split(/[\s,]+/)
+      .map((code) => code.trim())
+      .filter(Boolean);
+    setScan('');
+    if (codes.length) void addCodes(`codes=${encodeURIComponent(codes.join(','))}`);
+    scanRef.current?.focus();
+  }
+
+  const labels = pieces.flatMap((piece) =>
+    Array.from({ length: piece.copies }, (_, index) => ({ key: `${piece.code}-${index}`, piece })),
+  );
+  const perSheet = paper.columns * paper.rows;
+  const blanks =
+    paper.mode === 'sheet' ? Math.min(Math.max(0, paper.startAt - 1), perSheet - 1) : 0;
+  const printable =
+    printing === 'test' ? [{ key: 'test', piece: labels[0]?.piece ?? samplePiece }] : labels;
+  const sequence = [...Array.from({ length: blanks }, () => null), ...printable];
+  const sheets: (typeof sequence)[] = [];
+  for (let at = 0; at < sequence.length; at += perSheet)
+    sheets.push(sequence.slice(at, at + perSheet));
+
+  // The browser prints exactly the label size on a roll printer, or an A4 page of stickers.
+  useEffect(() => {
+    if (!printing || !template) return;
     const style = document.createElement('style');
-    style.textContent = sheet
-      ? '@page { size: 210mm 297mm; margin: 0 }'
-      : `@page { size: ${preset.label[0]}mm ${preset.label[1]}mm; margin: 0 }`;
+    style.textContent =
+      paper.mode === 'sheet'
+        ? '@page { size: 210mm 297mm; margin: 0 }'
+        : `@page { size: ${template.widthMm}mm ${template.heightMm}mm; margin: 0 }`;
     document.head.appendChild(style);
     const done = () => setPrinting(null);
     window.addEventListener('afterprint', done, { once: true });
@@ -307,330 +431,854 @@ export function LabelsPage() {
       window.removeEventListener('afterprint', done);
       style.remove();
     };
-  }, [printing, preset, sheet]);
+  }, [printing, paper.mode, template]);
 
-  const printable: { key: string; product: LabelProduct; code: string }[] =
-    printing === 'test'
-      ? [
-          {
-            key: 'test',
-            product: labels[0]?.product ?? sampleProduct,
-            code: labels[0]?.code ?? '1000001',
-          },
-        ]
-      : labels;
-  // Skipped positions on a partly used A4 sheet come first, as empty cells.
-  const sequence = [...Array.from({ length: blanks }, () => null), ...printable];
-
+  if (!template)
+    return (
+      <Empty
+        title="No label design yet"
+        detail="The super admin can create one under Design labels."
+      />
+    );
+  const previewScale = Math.min(2, 80 / template.widthMm, 60 / template.heightMm);
+  const setNumber = (key: keyof Paper, value: string) =>
+    setPaper((current) => ({ ...current, [key]: Number(value) || 0 }));
   return (
-    <>
-      <PageHeading title="LABELS, READY TO STICK." />
-      <div className="label-designer">
-        <section className="panel">
-          <h2>1 · WHAT TO PRINT</h2>
-          <label htmlFor="label-scan">Scan to add</label>
-          <span className="search-input">
-            <ScanBarcode size={17} />
-            <input
-              id="label-scan"
-              ref={scanRef}
-              autoComplete="off"
-              placeholder="Scan a product or unit label"
-              value={scan}
-              onChange={(event) => setScan(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  void scanned();
-                }
-              }}
-            />
-          </span>
-          {feedback && (
-            <p
-              className={`pos-feedback ${feedback.ok ? 'ok' : 'bad'}`}
-              role={feedback.ok ? 'status' : 'alert'}
-            >
-              {feedback.text}
-            </p>
-          )}
-          <span className="search-input">
-            <Search size={17} />
-            <input
-              aria-label="Search products for labels"
-              placeholder="Or search name or code"
-              value={q}
-              onChange={(event) => setQ(event.target.value)}
-            />
-          </span>
-          {q.trim() && (
-            <div className="cr-list">
-              {results.map((product) => (
-                <div className="cr-list-row" key={product.id}>
-                  <span>
-                    <b>{product.name}</b>
-                    <small>
-                      {product.code ?? product.sku} · {product.available} in stock
-                    </small>
-                  </span>
-                  <button className="btn btn-small" onClick={() => add(fromAdmin(product))}>
-                    <Plus size={14} /> Add
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          {picks.length ? (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Model</th>
-                    <th>Labels</th>
-                    <th>
-                      <span className="sr-only">Actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {picks.map((pick) => (
-                    <tr key={pick.product.id}>
-                      <td>
-                        <b>{pick.product.name}</b>
-                        <small>
-                          {pick.product.code} · {pick.product.available} in stock
-                        </small>
-                        {pick.units && pick.units.length > 0 && (
-                          <small>
-                            {pick.units.length} unit label{pick.units.length > 1 ? 's' : ''}
-                          </small>
-                        )}
-                      </td>
-                      <td>
-                        <span className="pos-qty">
-                          <button
-                            type="button"
-                            aria-label={`Fewer labels for ${pick.product.name}`}
-                            onClick={() => setCopies(pick.product.id, pick.copies - 1)}
-                          >
-                            <Minus size={14} />
-                          </button>
-                          <input
-                            type="number"
-                            min={0}
-                            max={500}
-                            aria-label={`Labels for ${pick.product.name}`}
-                            value={pick.copies}
-                            onChange={(event) =>
-                              setCopies(pick.product.id, Number(event.target.value))
-                            }
-                          />
-                          <button
-                            type="button"
-                            aria-label={`More labels for ${pick.product.name}`}
-                            onClick={() => setCopies(pick.product.id, pick.copies + 1)}
-                          >
-                            <Plus size={14} />
-                          </button>
-                        </span>
-                      </td>
-                      <td>
-                        <span className="table-actions">
-                          <button
-                            type="button"
-                            className="btn btn-small"
-                            onClick={() => setCopies(pick.product.id, pick.product.available)}
-                          >
-                            One per item in stock
-                          </button>
-                          {pick.product.serialTracking && (
-                            <button
-                              type="button"
-                              className="btn btn-small"
-                              onClick={() => void loadUnits(pick)}
-                            >
-                              One per numbered unit
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            aria-label={`Remove ${pick.product.name}`}
-                            onClick={() =>
-                              setPicks((current) =>
-                                current.filter((item) => item.product.id !== pick.product.id),
-                              )
-                            }
-                          >
-                            <Trash2 size={15} />
-                          </button>
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <Empty
-              title="No labels yet"
-              detail="Scan a label, search, or select rows in Products and choose Print labels."
-            />
-          )}
-        </section>
-        <section className="panel">
-          <h2>2 · LABEL STOCK AND LAYOUT</h2>
-          <label>
-            Label size
-            <select
-              value={settings.preset}
-              onChange={(event) =>
-                setSettings({ ...settings, preset: event.target.value as PresetId })
-              }
-            >
-              {Object.entries(presets).map(([id, item]) => (
-                <option key={id} value={id}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {sheet && (
-            <label>
-              Start at label number (for a partly used sheet)
-              <input
-                type="number"
-                min={1}
-                max={perSheet}
-                value={settings.startAt}
-                onChange={(event) =>
-                  setSettings({
-                    ...settings,
-                    startAt: Math.max(1, Math.min(perSheet, Number(event.target.value))),
-                  })
-                }
-              />
-            </label>
-          )}
-          <fieldset className="label-fields">
-            <legend>Show on the label</legend>
-            {(Object.keys(fieldNames) as (keyof Fields)[]).map((field) => (
-              <label className="check-row" key={field}>
-                <input
-                  type="checkbox"
-                  checked={settings.fields[field]}
-                  onChange={(event) =>
-                    setSettings({
-                      ...settings,
-                      fields: { ...settings.fields, [field]: event.target.checked },
-                    })
-                  }
-                />
-                {fieldNames[field]}
-              </label>
-            ))}
-          </fieldset>
-          <p className="muted">
-            Prints through your normal printer dialog. For a thermal printer choose the same label
-            size in its settings, scale 100% and no margins. Print one test label and scan it before
-            a batch.
-          </p>
-          <div className="cr-editor-actions">
-            <button type="button" className="btn" onClick={() => setPrinting('test')}>
-              <TestTube2 size={15} /> Print a test label
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!labels.length}
-              onClick={() => setPrinting('labels')}
-            >
-              <Printer size={15} /> Print {labels.length} label{labels.length === 1 ? '' : 's'}
-            </button>
-          </div>
-        </section>
-      </div>
+    <div className="label-print-layout">
       <section className="panel">
-        <h2>3 · PREVIEW (ACTUAL SIZE)</h2>
-        {labels.length ? (
-          <div className="label-preview" aria-label="Label preview">
-            {labels.slice(0, 24).map((item) => (
-              <Label
-                key={item.key}
-                product={item.product}
-                code={item.code}
-                fields={settings.fields}
-                size={preset.label}
-              />
-            ))}
-            {labels.length > 24 && <p className="muted">…and {labels.length - 24} more.</p>}
+        <h2>WHAT TO PRINT</h2>
+        <div className="search-input">
+          <ScanBarcode size={17} />
+          <input
+            ref={scanRef}
+            aria-label="Scan or type SKUs"
+            placeholder="Scan a label, or type SKUs (1000123, 1000124)"
+            value={scan}
+            onChange={(event) => setScan(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                scanned();
+              }
+            }}
+          />
+        </div>
+        <p className="muted small-print">
+          Tick pieces on the Stock sheet and press Print labels, or scan them here. Scanning a
+          model&rsquo;s code adds every piece of it in stock.
+        </p>
+        {feedback && (
+          <p className={feedback.ok ? 'form-success' : 'form-error'} role="status">
+            {feedback.text}
+          </p>
+        )}
+        {pieces.length ? (
+          <div className="table-wrap">
+            <table className="sheet">
+              <thead>
+                <tr>
+                  <th>SKU</th>
+                  <th>Product</th>
+                  <th>Sticker</th>
+                  <th>Copies</th>
+                  <th>
+                    <span className="sr-only">Remove</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {pieces.map((piece) => (
+                  <tr key={piece.code}>
+                    <td>
+                      <b className="mono">{piece.code}</b>
+                    </td>
+                    <td>{piece.name}</td>
+                    <td>
+                      {piece.stickerPricePaise === null ? '—' : money(piece.stickerPricePaise)}
+                    </td>
+                    <td>
+                      <span className="label-copies">
+                        <button
+                          className="icon-btn"
+                          aria-label={`One copy fewer of ${piece.code}`}
+                          onClick={() =>
+                            setPieces((current) =>
+                              current.map((item) =>
+                                item.code === piece.code
+                                  ? { ...item, copies: Math.max(1, item.copies - 1) }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          <Minus size={14} />
+                        </button>
+                        {piece.copies}
+                        <button
+                          className="icon-btn"
+                          aria-label={`One more copy of ${piece.code}`}
+                          onClick={() =>
+                            setPieces((current) =>
+                              current.map((item) =>
+                                item.code === piece.code
+                                  ? { ...item, copies: Math.min(50, item.copies + 1) }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          <Plus size={14} />
+                        </button>
+                      </span>
+                    </td>
+                    <td>
+                      <button
+                        className="icon-btn"
+                        aria-label={`Remove ${piece.code}`}
+                        onClick={() =>
+                          setPieces((current) => current.filter((item) => item.code !== piece.code))
+                        }
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : (
-          <Empty title="Nothing to preview" detail="Add models above to see their labels." />
+          <Empty title="Nothing to print yet" detail="Scan or type the SKUs to label." />
         )}
       </section>
-      {printing && (
-        <div
-          className={`label-print ${sheet ? 'label-print-sheet' : 'label-print-roll'}`}
-          aria-hidden="true"
-        >
-          {sheet
-            ? Array.from({ length: Math.ceil(sequence.length / perSheet) }, (_, page) => (
-                <div
-                  className="label-page"
-                  key={page}
-                  style={{
-                    paddingTop: `${sheet.top}mm`,
-                    paddingLeft: `${sheet.left}mm`,
-                    gridTemplateColumns: `repeat(${sheet.columns}, ${preset.label[0]}mm)`,
-                    gridAutoRows: `${preset.label[1]}mm`,
-                    columnGap: `${sheet.gapX}mm`,
-                    rowGap: `${sheet.gapY}mm`,
-                  }}
-                >
-                  {sequence
-                    .slice(page * perSheet, (page + 1) * perSheet)
-                    .map((item, index) =>
-                      item ? (
-                        <Label
-                          key={`${item.key}-${index}`}
-                          product={item.product}
-                          code={item.code}
-                          fields={settings.fields}
-                          size={preset.label}
-                          test={printing === 'test'}
-                        />
-                      ) : (
-                        <span key={`blank-${index}`} />
-                      ),
-                    )}
-                </div>
-              ))
-            : printable.map((item) => (
-                <Label
-                  key={item.key}
-                  product={item.product}
-                  code={item.code}
-                  fields={settings.fields}
-                  size={preset.label}
-                  test={printing === 'test'}
+      <section className="panel">
+        <h2>HOW TO PRINT</h2>
+        <label>
+          Label design
+          <select value={template.id} onChange={(event) => setTemplateId(event.target.value)}>
+            {templates.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name} ({item.widthMm} × {item.heightMm} mm)
+                {item.isDefault ? ' · default' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Paper
+          <select
+            value={paper.mode}
+            onChange={(event) =>
+              setPaper((current) => ({ ...current, mode: event.target.value as Paper['mode'] }))
+            }
+          >
+            <option value="roll">Label printer roll (one label per page)</option>
+            <option value="sheet">A4 sticker sheet</option>
+          </select>
+        </label>
+        {paper.mode === 'sheet' && (
+          <div className="label-sheet-settings">
+            <label className="label-sheet-preset">
+              Sheet layout
+              <select
+                value=""
+                onChange={(event) => {
+                  const preset = sheetPresets[event.target.value];
+                  if (preset) {
+                    setPaper((current) => ({
+                      ...current,
+                      columns: preset.columns,
+                      rows: preset.rows,
+                      top: preset.top,
+                      left: preset.left,
+                      gapX: preset.gapX,
+                      gapY: preset.gapY,
+                    }));
+                  }
+                }}
+              >
+                <option value="">Choose a common sheet…</option>
+                {Object.entries(sheetPresets).map(([id, preset]) => (
+                  <option key={id} value={id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {(
+              [
+                ['columns', 'Across'],
+                ['rows', 'Down'],
+                ['top', 'Top margin mm'],
+                ['left', 'Left margin mm'],
+                ['gapX', 'Gap across mm'],
+                ['gapY', 'Gap down mm'],
+                ['startAt', 'Start at label no.'],
+              ] as [keyof Paper, string][]
+            ).map(([key, label]) => (
+              <label key={key}>
+                {label}
+                <input
+                  inputMode="decimal"
+                  value={String(paper[key])}
+                  onChange={(event) => setNumber(key, event.target.value)}
                 />
-              ))}
+              </label>
+            ))}
+          </div>
+        )}
+        <div className="label-preview" aria-label="Label preview">
+          {/* Enlarged (up to twice the real size) so small print can be checked first. */}
+          <div
+            style={{
+              width: `${template.widthMm * previewScale}mm`,
+              height: `${template.heightMm * previewScale}mm`,
+            }}
+          >
+            <div style={{ transform: `scale(${previewScale})`, transformOrigin: 'top left' }}>
+              <LabelView template={template} piece={labels[0]?.piece ?? samplePiece} />
+            </div>
+          </div>
         </div>
-      )}
-    </>
+        <p className="muted">
+          {labels.length} label{labels.length === 1 ? '' : 's'} · {template.widthMm} ×{' '}
+          {template.heightMm} mm
+          {paper.mode === 'sheet' && labels.length
+            ? ` · ${sheets.length} sheet${sheets.length === 1 ? '' : 's'}`
+            : ''}
+        </p>
+        <div className="cr-actions">
+          <button className="btn" onClick={() => setPrinting('test')}>
+            <TestTube2 size={16} /> Print one test label
+          </button>
+          <button
+            className="btn btn-primary"
+            disabled={!labels.length}
+            onClick={() => setPrinting('labels')}
+          >
+            <Printer size={16} /> Print {labels.length || ''} label{labels.length === 1 ? '' : 's'}
+          </button>
+        </div>
+      </section>
+      {printing &&
+        createPortal(
+          <div
+            className={`label-print ${paper.mode === 'sheet' ? 'label-print-sheet' : 'label-print-roll'}`}
+          >
+            {paper.mode === 'sheet'
+              ? sheets.map((page, pageIndex) => (
+                  <div className="label-page" key={pageIndex}>
+                    {page.map((item, index) =>
+                      item ? (
+                        <div
+                          key={item.key}
+                          className="label-slot"
+                          style={{
+                            left: `${paper.left + (index % paper.columns) * (template.widthMm + paper.gapX)}mm`,
+                            top: `${paper.top + Math.floor(index / paper.columns) * (template.heightMm + paper.gapY)}mm`,
+                          }}
+                        >
+                          <LabelView
+                            template={template}
+                            piece={item.piece}
+                            test={printing === 'test'}
+                          />
+                        </div>
+                      ) : null,
+                    )}
+                  </div>
+                ))
+              : printable.map((item) => (
+                  <LabelView
+                    key={item.key}
+                    template={template}
+                    piece={item.piece}
+                    test={printing === 'test'}
+                  />
+                ))}
+          </div>,
+          // Printed straight from the page body, so nothing else on the page takes up paper.
+          document.body,
+        )}
+    </div>
   );
 }
 
-const sampleProduct: LabelProduct = {
-  id: 'sample',
-  code: '1000001',
-  sku: 'SAMPLE',
-  name: 'Test label · scan me',
-  brand: 'Tiny Kars',
-  scale: '1:64',
-  pricePaise: 99900,
-  mrpPaise: 129900,
-  available: 0,
-  serialTracking: false,
-};
+let elementCounter = 0;
+const elementId = (type: string) => `${type}${Date.now().toString(36)}${++elementCounter}`;
+const sizePresets: [string, number, number][] = [
+  ['50 × 25 mm roll', 50, 25],
+  ['38 × 25 mm roll', 38, 25],
+  ['50 × 30 mm roll', 50, 30],
+  ['63.5 × 33.9 mm (A4, 24)', 63.5, 33.9],
+  ['52.5 × 29.7 mm (A4, 40)', 52.5, 29.7],
+  ['38.1 × 21.2 mm (A4, 65)', 38.1, 21.2],
+];
+const round = (value: number) => Math.round(value * 10) / 10;
+const snap = (value: number) => Math.round(value * 2) / 2;
+
+/** Shrinks a logo to at most 400 px so a design stays small enough to save. */
+function logoDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!/^image\/(png|jpeg)$/.test(file.type)) return reject(new Error('Use a PNG or JPG logo.'));
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 400 / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      const data = canvas.toDataURL('image/png');
+      if (data.length > 190000)
+        reject(new Error('This logo is too detailed. Use a simpler image.'));
+      else resolve(data);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('This image could not be opened.'));
+    };
+    img.src = url;
+  });
+}
+
+function DesignLabels({
+  templates,
+  reload,
+  currentId,
+  setCurrentId,
+}: {
+  templates: LabelTemplate[];
+  reload: () => void;
+  currentId: string;
+  setCurrentId: (id: string) => void;
+}) {
+  const ui = useUI();
+  const { csrfToken } = useRole();
+  const saved = templates.find((template) => template.id === currentId) ?? templates[0];
+  const [draft, setDraft] = useState<LabelTemplate | null>(saved ?? null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const logoRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    setDraft(saved ?? null);
+    setSelected(null);
+  }, [saved]);
+  const dirty = Boolean(draft && saved && JSON.stringify(draft) !== JSON.stringify(saved));
+  // Show the label large enough to work on: about 560 px wide on screen (1 mm = 96/25.4 px).
+  const zoom = draft ? Math.min(8, 560 / ((draft.widthMm * 96) / 25.4)) : 3;
+  const element = draft?.elements.find((item) => item.id === selected) ?? null;
+
+  const change = (patch: Partial<LabelTemplate>) =>
+    setDraft((current) => (current ? { ...current, ...patch } : current));
+  const changeElement = (id: string, patch: Partial<LabelElement>) =>
+    setDraft((current) =>
+      current
+        ? {
+            ...current,
+            elements: current.elements.map((item) =>
+              item.id === id ? { ...item, ...patch } : item,
+            ),
+          }
+        : current,
+    );
+  function add(next: Omit<LabelElement, 'id'>) {
+    if (!draft) return;
+    if (draft.elements.length >= 40) return ui.toast('A label can hold up to 40 things.', true);
+    const id = elementId(next.type);
+    change({ elements: [...draft.elements, { ...next, id }] });
+    setSelected(id);
+  }
+  const addText = (field: LabelField) =>
+    add({
+      type: 'text',
+      field,
+      x: 1,
+      y: 1,
+      w: Math.min(30, (draft?.widthMm ?? 40) - 2),
+      h: 4,
+      fontSize: field === 'sticker' ? 10 : 7,
+      bold: field !== 'brandScale',
+      align: 'center',
+      ...(field === 'custom' ? { text: 'Text' } : {}),
+      ...(field === 'mrp' ? { text: 'MRP ' } : {}),
+      ...(field === 'code' ? { mono: true } : {}),
+    });
+
+  /** Drags move an element or resize it from its corner, in 0.5 mm steps, inside the label. */
+  function startDrag(event: ReactPointerEvent, target: LabelElement, mode: 'move' | 'resize') {
+    if (!draft) return;
+    event.preventDefault();
+    setSelected(target.id);
+    const pxPerMm = (96 / 25.4) * zoom;
+    const start = { x: event.clientX, y: event.clientY };
+    const origin = { ...target };
+    const limits = { w: draft.widthMm, h: draft.heightMm };
+    const move = (moveEvent: PointerEvent) => {
+      const dx = (moveEvent.clientX - start.x) / pxPerMm;
+      const dy = (moveEvent.clientY - start.y) / pxPerMm;
+      if (mode === 'move')
+        changeElement(target.id, {
+          x: Math.min(Math.max(0, snap(origin.x + dx)), round(limits.w - origin.w)),
+          y: Math.min(Math.max(0, snap(origin.y + dy)), round(limits.h - origin.h)),
+        });
+      else
+        changeElement(target.id, {
+          w: Math.min(Math.max(0.5, snap(origin.w + dx)), round(limits.w - origin.x)),
+          h: Math.min(Math.max(0.5, snap(origin.h + dy)), round(limits.h - origin.y)),
+        });
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+  // Arrow keys nudge the selected element; Delete removes it.
+  useEffect(() => {
+    if (!element) return;
+    function key(event: KeyboardEvent) {
+      const tag = (event.target as HTMLElement).tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      const step = event.shiftKey ? 2 : 0.5;
+      const moves: Record<string, [number, number]> = {
+        ArrowLeft: [-step, 0],
+        ArrowRight: [step, 0],
+        ArrowUp: [0, -step],
+        ArrowDown: [0, step],
+      };
+      if (moves[event.key]) {
+        event.preventDefault();
+        const [dx, dy] = moves[event.key];
+        changeElement(element!.id, {
+          x: Math.max(0, round(element!.x + dx)),
+          y: Math.max(0, round(element!.y + dy)),
+        });
+      } else if (event.key === 'Delete' || event.key === 'Backspace') {
+        event.preventDefault();
+        change({ elements: draft!.elements.filter((item) => item.id !== element!.id) });
+        setSelected(null);
+      }
+    }
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  });
+
+  async function save() {
+    if (!draft) return;
+    setBusy(true);
+    const body = {
+      name: draft.name.trim() || 'Label',
+      widthMm: draft.widthMm,
+      heightMm: draft.heightMm,
+      elements: draft.elements,
+      version: draft.version,
+    };
+    const ok = await ui.run(
+      () => send('PUT', `/admin/label-templates/${draft.id}`, body, csrfToken),
+      `“${body.name}” saved. Every laptop now prints this design.`,
+    );
+    setBusy(false);
+    if (ok) reload();
+  }
+  async function create(copyOf?: LabelTemplate) {
+    setBusy(true);
+    try {
+      const { template } = await mutate<{ template: LabelTemplate }>(
+        '/admin/label-templates',
+        copyOf
+          ? {
+              name: `${copyOf.name} copy`.slice(0, 60),
+              widthMm: copyOf.widthMm,
+              heightMm: copyOf.heightMm,
+              elements: copyOf.elements,
+            }
+          : {
+              name: 'New label',
+              widthMm: 50,
+              heightMm: 25,
+              elements: [
+                { id: 'barcode', type: 'barcode', field: 'code', x: 4, y: 3, w: 42, h: 12 },
+              ],
+            },
+        csrfToken,
+      );
+      setCurrentId(template.id);
+      reload();
+    } catch (reason) {
+      ui.toast((reason as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function makeDefault() {
+    if (!draft) return;
+    if (
+      await ui.run(
+        () => mutate(`/admin/label-templates/${draft.id}/default`, {}, csrfToken),
+        `“${draft.name}” is now the default design.`,
+      )
+    )
+      reload();
+  }
+  async function remove() {
+    if (!draft) return;
+    if (
+      await ui.run(
+        () => send('DELETE', `/admin/label-templates/${draft.id}`, undefined, csrfToken),
+        `“${draft.name}” deleted.`,
+      )
+    ) {
+      setCurrentId(templates.find((template) => template.id !== draft.id)?.id ?? '');
+      reload();
+    }
+  }
+
+  if (!draft)
+    return (
+      <Empty title="No label designs yet" detail="Create the first one.">
+        <button className="btn btn-primary" onClick={() => void create()}>
+          <Plus size={16} /> New design
+        </button>
+      </Empty>
+    );
+  return (
+    <div className="label-design-layout">
+      <aside className="panel label-design-list">
+        <h2>DESIGNS</h2>
+        <ul>
+          {templates.map((template) => (
+            <li key={template.id}>
+              <button
+                className={template.id === draft.id ? 'active' : ''}
+                onClick={() => {
+                  if (dirty && !window.confirm('Leave this design without saving your changes?'))
+                    return;
+                  setCurrentId(template.id);
+                }}
+              >
+                {template.name}
+                <small>
+                  {template.widthMm} × {template.heightMm} mm
+                  {template.isDefault ? ' · default' : ''}
+                </small>
+              </button>
+            </li>
+          ))}
+        </ul>
+        <div className="cr-actions">
+          <button className="btn btn-small" disabled={busy} onClick={() => void create()}>
+            <Plus size={14} /> New
+          </button>
+          <button className="btn btn-small" disabled={busy} onClick={() => void create(draft)}>
+            <Copy size={14} /> Copy
+          </button>
+        </div>
+        <div className="cr-actions">
+          {!draft.isDefault && (
+            <button className="btn btn-small" onClick={() => void makeDefault()}>
+              <Star size={14} /> Make default
+            </button>
+          )}
+          {!draft.isDefault && (
+            <button className="btn btn-small" onClick={() => void remove()}>
+              <Trash2 size={14} /> Delete
+            </button>
+          )}
+        </div>
+      </aside>
+      <section className="panel label-design-canvas">
+        <div className="label-design-top">
+          <label>
+            Design name
+            <input
+              value={draft.name}
+              maxLength={60}
+              onChange={(event) => change({ name: event.target.value })}
+            />
+          </label>
+          <label>
+            Width mm
+            <input
+              inputMode="decimal"
+              value={draft.widthMm}
+              onChange={(event) =>
+                change({ widthMm: Math.min(300, Math.max(10, Number(event.target.value) || 10)) })
+              }
+            />
+          </label>
+          <label>
+            Height mm
+            <input
+              inputMode="decimal"
+              value={draft.heightMm}
+              onChange={(event) =>
+                change({ heightMm: Math.min(300, Math.max(10, Number(event.target.value) || 10)) })
+              }
+            />
+          </label>
+          <label>
+            Common sizes
+            <select
+              value=""
+              onChange={(event) => {
+                const preset = sizePresets.find(([name]) => name === event.target.value);
+                if (preset) change({ widthMm: preset[1], heightMm: preset[2] });
+              }}
+            >
+              <option value="">Choose…</option>
+              {sizePresets.map(([name]) => (
+                <option key={name}>{name}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="label-design-tools" role="toolbar" aria-label="Add to the label">
+          <button
+            className="btn btn-small"
+            onClick={() =>
+              add({
+                type: 'barcode',
+                field: 'code',
+                x: 2,
+                y: 2,
+                w: Math.min(40, draft.widthMm - 4),
+                h: 10,
+              })
+            }
+          >
+            <BarcodeIcon size={14} /> Barcode
+          </button>
+          <select
+            aria-label="Add a text field"
+            value=""
+            onChange={(event) => event.target.value && addText(event.target.value as LabelField)}
+          >
+            <option value="">+ Text…</option>
+            {(Object.keys(fieldNames) as LabelField[]).map((field) => (
+              <option key={field} value={field}>
+                {fieldNames[field]}
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn btn-small"
+            onClick={() =>
+              add({ type: 'line', x: 1, y: draft.heightMm / 2, w: draft.widthMm - 2, h: 0.3 })
+            }
+          >
+            <Minus size={14} /> Line
+          </button>
+          <button
+            className="btn btn-small"
+            onClick={() =>
+              add({
+                type: 'box',
+                x: 0.5,
+                y: 0.5,
+                w: draft.widthMm - 1,
+                h: draft.heightMm - 1,
+                border: 0.3,
+              })
+            }
+          >
+            <RectangleHorizontal size={14} /> Box
+          </button>
+          <button className="btn btn-small" onClick={() => logoRef.current?.click()}>
+            <ImageIcon size={14} /> Logo
+          </button>
+          <input
+            ref={logoRef}
+            type="file"
+            accept="image/png,image/jpeg"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (!file) return;
+              void logoDataUrl(file).then(
+                (image) => add({ type: 'image', x: 1, y: 1, w: 10, h: 10, image }),
+                (reason: Error) => ui.toast(reason.message, true),
+              );
+            }}
+          />
+        </div>
+        <div
+          className="label-design-stage"
+          ref={canvasRef}
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) setSelected(null);
+          }}
+        >
+          <div
+            className="label-design-zoom"
+            style={{
+              width: `${draft.widthMm * zoom}mm`,
+              height: `${draft.heightMm * zoom}mm`,
+            }}
+          >
+            <div style={{ transform: `scale(${zoom})`, transformOrigin: 'top left' }}>
+              <LabelView
+                template={draft}
+                piece={samplePiece}
+                selected={selected}
+                onPointerDown={startDrag}
+              />
+            </div>
+          </div>
+        </div>
+        <p className="muted small-print">
+          Drag to move, drag the corner to resize, arrow keys to nudge (Shift for bigger steps),
+          Delete to remove. Shown with a sample car.
+        </p>
+        <div className="cr-actions">
+          <button className="btn btn-primary" disabled={!dirty || busy} onClick={() => void save()}>
+            <Save size={16} /> {dirty ? 'Save design' : 'Saved'}
+          </button>
+          {dirty && (
+            <button className="btn" onClick={() => setDraft(saved)}>
+              Undo changes
+            </button>
+          )}
+        </div>
+      </section>
+      <aside className="panel label-design-props">
+        <h2>
+          {element
+            ? element.type === 'text'
+              ? fieldNames[element.field ?? 'custom']
+              : element.type.toUpperCase()
+            : 'SELECT SOMETHING'}
+        </h2>
+        {element ? (
+          <>
+            <div className="label-prop-grid">
+              {(['x', 'y', 'w', 'h'] as const).map((key) => (
+                <label key={key}>
+                  {{ x: 'Left mm', y: 'Top mm', w: 'Width mm', h: 'Height mm' }[key]}
+                  <input
+                    inputMode="decimal"
+                    value={element[key]}
+                    onChange={(event) =>
+                      changeElement(element.id, {
+                        [key]: Math.min(
+                          300,
+                          Math.max(
+                            key === 'w' || key === 'h' ? 0.2 : 0,
+                            Number(event.target.value) || 0,
+                          ),
+                        ),
+                      })
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+            {element.type === 'text' && (
+              <>
+                <label>
+                  Shows
+                  <select
+                    value={element.field ?? 'custom'}
+                    onChange={(event) =>
+                      changeElement(element.id, { field: event.target.value as LabelField })
+                    }
+                  >
+                    {(Object.keys(fieldNames) as LabelField[]).map((field) => (
+                      <option key={field} value={field}>
+                        {fieldNames[field]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  {element.field === 'custom' ? 'Text' : 'Words before it'}
+                  <input
+                    value={element.text ?? ''}
+                    maxLength={120}
+                    onChange={(event) => changeElement(element.id, { text: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Font size (pt)
+                  <input
+                    inputMode="decimal"
+                    value={element.fontSize ?? 7}
+                    onChange={(event) =>
+                      changeElement(element.id, {
+                        fontSize: Math.min(72, Math.max(4, Number(event.target.value) || 7)),
+                      })
+                    }
+                  />
+                </label>
+                <div className="label-prop-toggles">
+                  {(['bold', 'italic', 'mono'] as const).map((key) => (
+                    <label key={key} className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(element[key])}
+                        onChange={(event) =>
+                          changeElement(element.id, { [key]: event.target.checked })
+                        }
+                      />
+                      {{ bold: 'Bold', italic: 'Italic', mono: 'Typewriter' }[key]}
+                    </label>
+                  ))}
+                </div>
+                <label>
+                  Align
+                  <select
+                    value={element.align ?? 'center'}
+                    onChange={(event) =>
+                      changeElement(element.id, {
+                        align: event.target.value as LabelElement['align'],
+                      })
+                    }
+                  >
+                    <option value="left">Left</option>
+                    <option value="center">Centre</option>
+                    <option value="right">Right</option>
+                  </select>
+                </label>
+              </>
+            )}
+            {element.type === 'box' && (
+              <label>
+                Border mm
+                <input
+                  inputMode="decimal"
+                  value={element.border ?? 0.3}
+                  onChange={(event) =>
+                    changeElement(element.id, {
+                      border: Math.min(3, Math.max(0, Number(event.target.value) || 0)),
+                    })
+                  }
+                />
+              </label>
+            )}
+            <button
+              className="btn btn-small"
+              onClick={() => {
+                change({ elements: draft.elements.filter((item) => item.id !== element.id) });
+                setSelected(null);
+              }}
+            >
+              <Trash2 size={14} /> Remove
+            </button>
+          </>
+        ) : (
+          <p className="muted">
+            Click something on the label to change its size, text or font. Add more with the buttons
+            above the label.
+          </p>
+        )}
+        <div className="label-type-legend">
+          <Type size={14} /> Text fields fill in from each piece when printing.
+        </div>
+      </aside>
+    </div>
+  );
+}

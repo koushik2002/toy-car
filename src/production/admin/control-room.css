@@ -1069,98 +1069,59 @@
 }
 
 /* Label designer: labels are drawn at their real size in millimetres. */
-.label-designer {
-  display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-}
-.label-designer .panel {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.label-designer .search-input {
-  max-width: none;
-  width: 100%;
-}
-.label-fields {
-  margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  display: grid;
-  gap: 6px;
-}
-.label-preview {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 16px;
-  background: #e9ebee;
-  border-radius: 4px;
-}
 .label {
+  position: relative;
   box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 0.4mm;
-  padding: 1.2mm 1.5mm;
   overflow: hidden;
   background: #fff;
   color: #000;
   font-family: Arial, Helvetica, sans-serif;
-  font-size: 2.6mm;
   line-height: 1.1;
-  text-align: center;
+}
+.label-preview {
+  display: flex;
+  justify-content: center;
+  padding: 24px;
+  margin: 16px 0 8px;
+  background: #e9ebee;
+  border-radius: 4px;
 }
 .label-preview .label {
   box-shadow: 0 0 0 1px #c8ccd2;
 }
-.label-small {
-  font-size: 2.1mm;
+.label-el {
+  position: absolute;
+  box-sizing: border-box;
 }
-.label-name {
-  font-weight: 700;
-  max-width: 100%;
+.label-text {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.label-meta,
-.label-shop {
-  font-size: 0.85em;
-}
-.label-shop {
-  letter-spacing: 0.3mm;
-  font-weight: 700;
+  overflow-wrap: anywhere;
 }
 .label-barcode {
   display: block;
-  width: 92%;
-  flex: none;
+  width: 100%;
+  height: 100%;
 }
 .label-barcode svg {
   display: block;
   width: 100%;
   height: 100%;
 }
-.label-code {
-  font-family: 'Courier New', monospace;
-  font-weight: 700;
-  letter-spacing: 0.2mm;
+.label-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
-.label-price {
-  display: flex;
-  gap: 1.5mm;
-  align-items: baseline;
-  justify-content: center;
-  flex-wrap: wrap;
-}
-.label-price span {
-  font-size: 0.8em;
+.label-line {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #000;
 }
 .label-test {
   outline: 0.3mm solid #000;
@@ -1170,31 +1131,162 @@
   display: none;
 }
 @media print {
-  body:has(.label-print) * {
-    visibility: hidden;
+  body:has(> .label-print) > *:not(.label-print) {
+    display: none !important;
   }
-  body:has(.label-print) .label-print,
-  body:has(.label-print) .label-print * {
-    visibility: visible;
+  body:has(> .label-print) {
+    margin: 0;
+    padding: 0;
+    background: #fff;
   }
   .label-print {
     display: block;
-    position: absolute;
-    inset: 0 auto auto 0;
   }
-  .label-print-roll .label {
+  /* The shop's invoice print rule hides everything else; labels are shown here instead. */
+  .label-print,
+  .label-print * {
+    visibility: visible !important;
+  }
+  .label-print-roll .label:not(:last-child),
+  .label-page:not(:last-child) {
     break-after: page;
   }
   .label-page {
+    position: relative;
     box-sizing: border-box;
-    display: grid;
     width: 210mm;
     height: 297mm;
-    break-after: page;
+    overflow: hidden;
+  }
+  .label-slot {
+    position: absolute;
+  }
+}
+
+/* Label printing and the drag-and-drop designer. */
+.label-print-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.label-print-layout .panel > label {
+  display: block;
+  margin-bottom: 12px;
+}
+.label-sheet-settings {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.label-sheet-preset {
+  grid-column: 1 / -1;
+}
+.label-copies {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.small-print {
+  font-size: 13px;
+}
+.label-design-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 260px;
+  gap: 16px;
+  align-items: start;
+}
+.label-design-list ul {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+.label-design-list li button {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.label-design-list li button.active {
+  border-color: var(--yellow);
+}
+.label-design-list li small {
+  display: block;
+  color: var(--muted);
+}
+.label-design-top {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr 1.5fr;
+  gap: 10px;
+}
+.label-design-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+.label-design-stage {
+  overflow: auto;
+  padding: 24px;
+  background: #e9ebee;
+  border-radius: 4px;
+}
+.label-design-zoom {
+  margin: 0 auto;
+  box-shadow: 0 0 0 1px #c8ccd2;
+}
+.label-design-stage .label-el {
+  cursor: move;
+  outline: 0.05mm dashed rgba(0, 0, 0, 0.25);
+}
+.label-design-stage .label-el-selected {
+  outline: 0.12mm solid #ef3340;
+}
+.label-resize {
+  position: absolute;
+  right: -0.6mm;
+  bottom: -0.6mm;
+  width: 1.4mm;
+  height: 1.4mm;
+  background: #ef3340;
+  cursor: nwse-resize;
+}
+.label-prop-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.label-design-props > label {
+  display: block;
+  margin-bottom: 10px;
+}
+.label-prop-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.label-type-legend {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+@media (max-width: 1200px) {
+  .label-design-layout {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 1000px) {
-  .label-designer {
+  .label-print-layout {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1464,4 +1556,14 @@
   .stock-sheet-edit {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+.label-design-layout input,
+.label-design-layout select,
+.label-sheet-settings input {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.label-design-tools select {
+  width: auto;
 }

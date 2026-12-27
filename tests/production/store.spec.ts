@@ -464,8 +464,8 @@ test.describe('control room (super admin)', () => {
     await expect(page.getByRole('heading', { name: /NOT CONNECTED YET/ })).toBeVisible();
 
     await page.goto('/admin/labels');
-    await page.getByLabel('Search products for labels').fill('Blue Sports');
-    await page.getByRole('button', { name: /^Add$/ }).first().click();
+    // Only the super admin designs labels; everyone else prints with the saved designs.
+    await expect(page.getByRole('tab', { name: 'Design labels' })).toHaveCount(0);
     // The barcode is drawn in the browser at the label's real size and has visible bars.
     const label = page.getByLabel('Label preview').getByRole('img').first();
     await expect(label).toBeVisible();
@@ -813,6 +813,40 @@ test.describe('purchases', () => {
     await expect(page.locator('.stock-sheet-bar')).toContainText('3 pieces');
     await page.getByLabel('Tick every row on this page').check();
     await expect(page.getByRole('link', { name: 'Print 3 labels' })).toBeVisible();
+  });
+});
+
+test.describe('label designer', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('designs a label by adding, dragging and saving, then prints with it', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const name = `E2E tag ${unique()}`;
+    await page.goto('/admin/labels');
+    await page.getByRole('tab', { name: 'Design labels' }).click();
+    await page.getByRole('button', { name: 'Copy' }).click();
+    await expect(page.getByLabel('Design name')).toHaveValue(/copy$/);
+    await page.getByLabel('Design name').fill(name);
+    await page.getByLabel('Add a text field').selectOption('custom');
+    await page.getByLabel('Text', { exact: true }).fill('COLLECTOR GRADE');
+    const added = page.locator('.label-design-stage .label-el-selected');
+    await expect(added).toContainText('COLLECTOR GRADE');
+    // Dragging moves it in 0.5 mm steps; the position boxes follow.
+    const before = Number(await page.getByLabel('Left mm').inputValue());
+    const box = (await added.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.getByLabel('Left mm')).not.toHaveValue(String(before));
+    await page.getByRole('button', { name: 'Save design' }).click();
+    await expect(page.getByRole('button', { name: 'Saved' })).toBeVisible();
+    await page.getByRole('tab', { name: 'Print labels' }).click();
+    const option = page.getByLabel('Label design').locator('option', { hasText: name });
+    await page.getByLabel('Label design').selectOption((await option.getAttribute('value'))!);
+    await expect(page.getByLabel('Label preview')).toContainText('COLLECTOR GRADE');
   });
 });
 

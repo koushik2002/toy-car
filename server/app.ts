@@ -21,6 +21,7 @@ import { registerBillingDraftRoutes } from './billing/drafts.js';
 import { registerEventRoutes } from './events/routes.js';
 import { registerPurchaseRoutes } from './purchases/routes.js';
 import { registerStockSheetRoutes } from './catalogue/stock-sheet.js';
+import { registerLabelRoutes } from './catalogue/labels.js';
 import { registerBillingRoutes } from './billing/routes.js';
 import { registerStorefrontRoutes } from './commerce/storefront.js';
 import { registerOperationsRoutes } from './commerce/operations.js';
@@ -223,6 +224,7 @@ export async function createApp(
   await registerEventRoutes(app, pool, identity);
   await registerPurchaseRoutes(app, pool, identity);
   await registerStockSheetRoutes(app, pool, identity);
+  await registerLabelRoutes(app, pool, identity);
   await registerRazorpayWebhook(app, pool, config, dependencies.razorpayTransport);
   return app;
 }

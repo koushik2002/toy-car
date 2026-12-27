@@ -36,6 +36,7 @@ const migrations = [
   new URL('./events/002_event_announcement.sql', import.meta.url),
   new URL('./purchases/002_stock_in.sql', import.meta.url),
   new URL('./catalogue/008_stock_sheet.sql', import.meta.url),
+  new URL('./catalogue/009_label_templates.sql', import.meta.url),
 ];
 
 export async function migrate(pool: pg.Pool) {

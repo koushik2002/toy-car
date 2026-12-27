@@ -3565,6 +3565,164 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toBe(1);
   });
 
+  it('keeps label designs on the server for the super admin and prints one label per piece', async () => {
+    const password = 'label password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), owner: randomUUID() };
+    const emails = {
+      admin: `label-admin-${randomUUID()}@example.com`,
+      owner: `label-owner-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Label Admin',$2,$5,'admin',now()),($3,'Label Owner',$4,$5,'super_admin',now())`,
+      [ids.admin, emails.admin, ids.owner, emails.owner, hash],
+    );
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const owner = await headersFor(emails.owner);
+    const call = (
+      headers: Record<string, string>,
+      method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+      url: string,
+      payload?: Record<string, unknown>,
+    ) => app.inject({ method, url, headers, ...(payload ? { payload } : {}) });
+
+    // A starting design ships with the shop and is the default.
+    const listed = (await call(admin, 'GET', '/api/admin/label-templates')).json().items as {
+      id: string;
+      isDefault: boolean;
+      elements: { type: string }[];
+    }[];
+    const standard = listed.find((template) => template.isDefault)!;
+    expect(standard.elements.map((element) => element.type)).toContain('barcode');
+
+    const design = {
+      name: 'Price tag 38 × 25',
+      widthMm: 38,
+      heightMm: 25,
+      elements: [
+        { id: 'bar', type: 'barcode', field: 'code', x: 2, y: 2, w: 34, h: 10 },
+        {
+          id: 'mrp',
+          type: 'text',
+          field: 'mrp',
+          text: 'MRP ',
+          x: 1,
+          y: 13,
+          w: 36,
+          h: 4,
+          fontSize: 8,
+          bold: true,
+          align: 'center',
+        },
+        {
+          id: 'logo',
+          type: 'image',
+          x: 1,
+          y: 18,
+          w: 6,
+          h: 6,
+          image: 'data:image/png;base64,iVBORw0KGgo=',
+        },
+      ],
+    };
+    expect((await call(admin, 'POST', '/api/admin/label-templates', design)).statusCode).toBe(403);
+    const bad = await call(owner, 'POST', '/api/admin/label-templates', {
+      ...design,
+      elements: [{ id: 'x', type: 'image', x: 0, y: 0, w: 5, h: 5, image: 'javascript:alert(1)' }],
+    });
+    expect(bad.statusCode).toBe(400);
+    const created = await call(owner, 'POST', '/api/admin/label-templates', design);
+    expect(created.statusCode, created.body).toBe(201);
+    const template = created.json().template as { id: string; version: number };
+    const saved = await call(owner, 'PUT', `/api/admin/label-templates/${template.id}`, {
+      ...design,
+      name: 'Price tag',
+      version: template.version,
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    // A save from a stale copy (another laptop) is refused rather than overwriting.
+    expect(
+      (
+        await call(owner, 'PUT', `/api/admin/label-templates/${template.id}`, {
+          ...design,
+          version: template.version,
+        })
+      ).json().error.code,
+    ).toBe('LABEL_TEMPLATE_CHANGED');
+    expect(
+      (await call(owner, 'POST', `/api/admin/label-templates/${template.id}/default`)).statusCode,
+    ).toBe(200);
+    const after = (await call(admin, 'GET', '/api/admin/label-templates')).json().items as {
+      id: string;
+      isDefault: boolean;
+    }[];
+    expect(after.filter((item) => item.isDefault).map((item) => item.id)).toEqual([template.id]);
+    expect(
+      (await call(owner, 'DELETE', `/api/admin/label-templates/${template.id}`)).json().error.code,
+    ).toBe('LABEL_TEMPLATE_DEFAULT');
+    await call(owner, 'POST', `/api/admin/label-templates/${standard.id}/default`);
+    expect(
+      (await call(admin, 'DELETE', `/api/admin/label-templates/${template.id}`)).statusCode,
+    ).toBe(403);
+    expect(
+      (await call(owner, 'DELETE', `/api/admin/label-templates/${template.id}`)).statusCode,
+    ).toBe(204);
+
+    // One label per piece: a SKU prints its piece, a model prints every piece of it in stock.
+    const name = `Label Car ${randomUUID().slice(0, 8)}`;
+    const stocked = await call(admin, 'POST', '/api/admin/stock-in', {
+      supplierName: `Label Supplier ${randomUUID().slice(0, 6)}`,
+      rows: [
+        { name, brand: 'Acme', purchasePricePaise: 10000, stickerPricePaise: 19900 },
+        {
+          name,
+          brand: 'Acme',
+          purchasePricePaise: 10000,
+          stickerPricePaise: 24900,
+          piecesInSet: 6,
+        },
+      ],
+    });
+    const pieces = stocked.json().receipt.pieces as { code: string; productId: string }[];
+    const one = await call(admin, 'GET', `/api/admin/label-pieces?codes=${pieces[1].code},9999999`);
+    expect(one.json()).toEqual({
+      items: [
+        expect.objectContaining({
+          code: pieces[1].code,
+          name,
+          stickerPricePaise: 24900,
+          piecesTotal: 6,
+        }),
+      ],
+      unknown: ['9999999'],
+    });
+    const model = await call(
+      admin,
+      'GET',
+      `/api/admin/label-pieces?products=${pieces[0].productId}`,
+    );
+    expect(
+      model
+        .json()
+        .items.map((item: { code: string }) => item.code)
+        .sort(),
+    ).toEqual(pieces.map((piece) => piece.code).sort());
+  });
+
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {
     const password = 'bill edit password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });
