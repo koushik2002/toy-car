@@ -769,37 +769,39 @@ test.describe('events', () => {
 test.describe('purchases', () => {
   test.use({ storageState: authFile('admin') });
 
-  test('records a supplier purchase pasted from Excel and adds it to stock', async ({
+  test('stocks in a delivery from an Excel sheet and gives every piece its own SKU', async ({
     page,
   }, testInfo) => {
     test.skip(testInfo.project.name === 'mobile', desktopOnly);
-    const product = await findProduct(page, 'Datsun 510');
-    const before = (
-      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
-        product: { code: string; available: number };
-      }
-    ).product;
+    const brand = `E2E Brand ${unique()}`;
+    const { default: writeXlsxFile } = await import('write-excel-file/node');
+    // The shop's own sheet layout: one row per piece, with a quantity column for repeats.
+    const buffer = await writeXlsxFile([
+      ['SKU', 'PRODUCT NAME', 'SCALE', 'PRODUCT BRAND', 'COST PRICE', 'STICKER PRICE', 'QTY'].map(
+        (value) => ({ value }),
+      ),
+      ['', 'Nissan Skyline GT-R', '1:64', brand, 1389, 1399, 2].map((value) => ({ value })),
+      ['', 'Porsche 911 GT3 R', '1:64', brand, 3990, 4000, 1].map((value) => ({ value })),
+    ]).toBuffer();
     await page.goto('/admin/purchases/new');
-    await page.getByRole('button', { name: /^New$/ }).click();
-    const supplier = page.getByRole('dialog', { name: 'New supplier' });
-    await supplier.getByLabel('Supplier name').fill(`E2E Supplier ${unique()}`);
-    await supplier.getByRole('button', { name: 'Add supplier' }).click();
-    await expect(supplier).toBeHidden();
-    await page.getByRole('button', { name: 'Paste from Excel' }).click();
-    const paste = page.getByRole('dialog', { name: 'Paste items from Excel' });
-    await paste.getByLabel('Rows').fill(`code\tqty\tcost\n${before.code}\t3\t99.50`);
-    await paste.getByRole('button', { name: 'Add rows' }).click();
-    await expect(page.getByLabel('Quantity of Datsun 510')).toHaveValue('3');
-    await expect(page.getByLabel('Unit cost of Datsun 510')).toHaveValue('99.50');
-    await page.getByRole('button', { name: 'Save to stock' }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Add 3 to stock' }).click();
-    await expect(page.getByText('In stock', { exact: true })).toBeVisible();
-    const after = (
-      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
-        product: { available: number };
-      }
-    ).product;
-    expect(after.available).toBe(before.available + 3);
+    await page.getByLabel('Supplier invoice file').setInputFiles({
+      name: 'delivery.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer,
+    });
+    await expect(page.getByText('3 pieces read from the sheet')).toBeVisible();
+    await expect(page.getByLabel('Row 2 product name')).toHaveValue('Nissan Skyline GT-R');
+    await expect(page.getByLabel('Row 3 sticker price')).toHaveValue('4000');
+    await page.getByLabel('Supplier', { exact: true }).fill(`E2E Supplier ${unique()}`);
+    await page.getByRole('button', { name: 'Save and give SKUs' }).click();
+    await expect(page.getByRole('heading', { name: /^PR-/ })).toBeVisible();
+    const skus = page.locator('table.sheet tbody tr td:first-child');
+    await expect(skus).toHaveCount(3);
+    for (const text of await skus.allInnerTexts()) expect(text.trim()).toMatch(/^[1-9]\d{6}$/);
+    await expect(page.getByRole('link', { name: 'Print labels' })).toHaveAttribute(
+      'href',
+      /\/admin\/labels\?codes=\d{7},\d{7},\d{7}$/,
+    );
   });
 });
 

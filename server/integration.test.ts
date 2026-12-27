@@ -3150,7 +3150,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(audit.rows[0].n).toBe(8);
   });
 
-  it('posts supplier purchases into stock with moving-average cost, reverses and edits them', async () => {
+  it('stocks in supplier deliveries piece by piece with their own SKUs and prices', async () => {
     const password = 'purchase password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });
     const ids = { admin: randomUUID(), seller: randomUUID() };
@@ -3163,13 +3163,13 @@ suite('production catalogue and identity against PostgreSQL', () => {
        VALUES($1,'Buy Admin',$2,$5,'admin',now()),($3,'Buy Seller',$4,$5,'seller',now())`,
       [ids.admin, emails.admin, ids.seller, emails.seller, hash],
     );
-    const bulk = randomUUID();
-    const numbered = randomUUID();
+    // An older model counted only by quantity, with 2 on the shelf.
+    const older = randomUUID();
+    const brand = `Acme ${randomUUID().slice(0, 6)}`;
     await pool.query(
-      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,serial_tracking)
-       VALUES($1,$2,'Bought Bulk Car','Acme','Buying',30000,30000,0,false),
-             ($3,$4,'Bought Numbered Car','Acme','Buying',90000,90000,0,true)`,
-      [bulk, `BUY-${randomUUID()}`, numbered, `BUY-${randomUUID()}`],
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,serial_tracking,published_at)
+       VALUES($1,$2,'Older Car',$3,$3,30000,30000,2,false,now())`,
+      [older, `BUY-${randomUUID()}`, brand],
     );
     const headersFor = async (email: string) => {
       const login = await app.inject({
@@ -3186,129 +3186,202 @@ suite('production catalogue and identity against PostgreSQL', () => {
     };
     const admin = await headersFor(emails.admin);
     const seller = await headersFor(emails.seller);
-    const call = (
-      method: 'GET' | 'POST' | 'PUT' | 'DELETE',
-      url: string,
-      payload?: Record<string, unknown>,
-    ) => app.inject({ method, url, headers: admin, ...(payload ? { payload } : {}) });
-    const stock = async (id: string) =>
-      (
-        await pool.query<{ available: number; avg_cost_paise: number | null }>(
-          'SELECT available,avg_cost_paise FROM catalogue_products WHERE id=$1',
-          [id],
-        )
-      ).rows[0];
+    const call = (method: 'GET' | 'POST', url: string, payload?: Record<string, unknown>) =>
+      app.inject({ method, url, headers: admin, ...(payload ? { payload } : {}) });
+    const supplierName = `Diecast Traders ${randomUUID().slice(0, 6)}`;
+    const piece = (name: string, purchase: number, sticker: number, piecesInSet = 1) => ({
+      name,
+      brand,
+      scale: '1:64',
+      purchasePricePaise: purchase,
+      stickerPricePaise: sticker,
+      piecesInSet,
+    });
 
-    const supplier = await call('POST', '/api/admin/suppliers', {
-      name: `Diecast Traders ${randomUUID().slice(0, 6)}`,
-    });
-    expect(supplier.statusCode).toBe(201);
-    const supplierId = supplier.json().supplier.id as string;
-    expect(
-      (await call('POST', '/api/admin/suppliers', { name: supplier.json().supplier.name }))
-        .statusCode,
-    ).toBe(409);
-    expect(
-      (await app.inject({ method: 'GET', url: '/api/admin/purchases', headers: seller }))
-        .statusCode,
-    ).toBe(403);
-
-    // A draft is editable; posting adds stock, creates numbered units and sets the cost.
-    const draft = await call('POST', '/api/admin/purchases', {
-      supplierId,
-      supplierInvoiceNo: 'DT-881',
-      lines: [
-        { productId: bulk, quantity: 12, unitCostPaise: 10000 },
-        { productId: numbered, quantity: 2, unitCostPaise: 50000 },
-      ],
-    });
-    expect(draft.statusCode, draft.body).toBe(201);
-    const first = draft.json().receipt as { id: string; version: number; receiptNumber: string };
-    expect(first.receiptNumber).toMatch(/^PR-\d{4}-\d{5}$/);
-    const edited = await call('PUT', `/api/admin/purchases/${first.id}`, {
-      supplierId,
-      version: first.version,
-      lines: [
-        { productId: bulk, quantity: 10, unitCostPaise: 10000 },
-        { productId: numbered, quantity: 2, unitCostPaise: 50000 },
-      ],
-    });
-    expect(edited.json().receipt).toMatchObject({ units: 12, totalCostPaise: 200000 });
-    const posted = await call('POST', `/api/admin/purchases/${first.id}/post`, {
-      version: edited.json().receipt.version,
-    });
-    expect(posted.statusCode, posted.body).toBe(200);
-    expect(posted.json().receipt.status).toBe('posted');
-    expect(await stock(bulk)).toEqual({ available: 10, avg_cost_paise: 10000 });
-    expect(await stock(numbered)).toEqual({ available: 2, avg_cost_paise: 50000 });
-    const units = await pool.query<{ code: string }>(
-      'SELECT code FROM inventory_units WHERE purchase_receipt_id=$1',
-      [first.id],
-    );
-    expect(units.rows.map((row) => row.code).every((code) => /^[1-9]\d{6}$/.test(code))).toBe(true);
-    expect(units.rowCount).toBe(2);
-    // Posted purchases never change in place.
     expect(
       (
-        await call('PUT', `/api/admin/purchases/${first.id}`, {
-          supplierId,
-          lines: [{ productId: bulk, quantity: 1, unitCostPaise: 1 }],
+        await app.inject({
+          method: 'POST',
+          url: '/api/admin/stock-in',
+          headers: seller,
+          payload: { supplierName, rows: [piece('Ferrari F80', 75254, 99900)] },
         })
       ).statusCode,
-    ).toBe(409);
+    ).toBe(403);
+    expect(
+      (
+        await call('POST', '/api/admin/stock-in', {
+          supplierName,
+          rows: [{ name: 'No brand', purchasePricePaise: 1, stickerPricePaise: 1 }],
+        })
+      ).json().error.code,
+    ).toBe('STOCK_IN_ROW');
+
+    // Two F80s at different sticker prices, a set of 6, and two more of the older model.
+    const saved = await call('POST', '/api/admin/stock-in', {
+      supplierName,
+      supplierInvoiceNo: '7536',
+      supplierInvoiceDate: '2026-12-11',
+      shippingPaise: 35000,
+      rows: [
+        piece('Ferrari F80', 75254, 99900),
+        piece('Ferrari F80', 75254, 89900),
+        piece('BMW Edition Set', 306684, 399900, 6),
+        { productId: older, purchasePricePaise: 12000, stickerPricePaise: 25000 },
+        { productId: older, purchasePricePaise: 12000, stickerPricePaise: 28000 },
+      ],
+    });
+    expect(saved.statusCode, saved.body).toBe(201);
+    const receipt = saved.json().receipt as {
+      id: string;
+      receiptNumber: string;
+      status: string;
+      units: number;
+      totalCostPaise: number;
+      pieces: {
+        code: string;
+        name: string;
+        purchasePricePaise: number;
+        stickerPricePaise: number;
+        piecesTotal: number;
+        piecesLeft: number;
+        state: string;
+      }[];
+    };
+    expect(receipt).toMatchObject({
+      status: 'posted',
+      units: 5,
+      totalCostPaise: 75254 * 2 + 306684 + 24000,
+    });
+    expect(receipt.receiptNumber).toMatch(/^PR-\d{4}-\d{5}$/);
+    expect(receipt.pieces).toHaveLength(5);
+    expect(receipt.pieces.every((p) => /^[1-9]\d{6}$/.test(p.code))).toBe(true);
+    expect(new Set(receipt.pieces.map((p) => p.code)).size).toBe(5);
+    expect(receipt.pieces.find((p) => p.name === 'BMW Edition Set')).toMatchObject({
+      piecesTotal: 6,
+      piecesLeft: 6,
+      purchasePricePaise: 306684,
+      stickerPricePaise: 399900,
+      state: 'available',
+    });
+    // Every scanned SKU resolves to its own piece.
+    const code = receipt.pieces[0].code;
+    const resolved = (await call('GET', `/api/codes/${code}`)).json();
+    expect(resolved.found).toBe(true);
+
+    // New models are created once, hidden from the website, at the lowest sticker price.
+    const f80 = await pool.query<{
+      id: string;
+      price_paise: number;
+      available: number;
+      published_at: Date | null;
+      serial_tracking: boolean;
+    }>(
+      'SELECT id,price_paise,available,published_at,serial_tracking FROM catalogue_products WHERE name=$1 AND brand=$2',
+      ['Ferrari F80', brand],
+    );
+    expect(f80.rows).toHaveLength(1);
+    expect(f80.rows[0]).toMatchObject({
+      price_paise: 89900,
+      available: 2,
+      published_at: null,
+      serial_tracking: true,
+    });
+    // The older model's 2 shelf pieces got SKUs too; it now counts 4 pieces.
+    const olderNow = await pool.query<{
+      available: number;
+      serial_tracking: boolean;
+      price_paise: number;
+    }>('SELECT available,serial_tracking,price_paise FROM catalogue_products WHERE id=$1', [older]);
+    expect(olderNow.rows[0]).toEqual({ available: 4, serial_tracking: true, price_paise: 25000 });
+    expect(
+      (await pool.query('SELECT 1 FROM inventory_units WHERE product_id=$1', [older])).rowCount,
+    ).toBe(4);
+    // A second delivery of the same model by name adds to it rather than duplicating it.
+    const again = await call('POST', '/api/admin/stock-in', {
+      supplierName,
+      rows: [piece('Ferrari F80', 70000, 85000)],
+    });
+    expect(again.statusCode, again.body).toBe(201);
+    expect(
+      (
+        await pool.query('SELECT price_paise,available FROM catalogue_products WHERE id=$1', [
+          f80.rows[0].id,
+        ])
+      ).rows[0],
+    ).toEqual({ price_paise: 85000, available: 3 });
+    // Selling the cheapest piece moves the website price to the next lowest.
+    // Selling the cheapest piece moves the website price to the next lowest.
+    await pool.query("UPDATE inventory_units SET state='sold' WHERE purchase_receipt_id=$1", [
+      again.json().receipt.id,
+    ]);
+    await pool.query('UPDATE catalogue_products SET available=available-1 WHERE id=$1', [
+      f80.rows[0].id,
+    ]);
+
+    expect(
+      (await pool.query('SELECT price_paise FROM catalogue_products WHERE id=$1', [f80.rows[0].id]))
+        .rows[0].price_paise,
+    ).toBe(89900);
+
+    // The supplier's invoice is kept privately with the purchase; the type comes from its bytes.
+    const boundary = 'tinykarsboundary';
+    const upload = (name: string, bytes: Buffer, headers = admin) =>
+      app.inject({
+        method: 'PUT',
+        url: `/api/admin/purchases/${receipt.id}/attachment`,
+        headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: Buffer.concat([
+          Buffer.from(
+            `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: application/pdf\r\n\r\n`,
+          ),
+          bytes,
+          Buffer.from(`\r\n--${boundary}--\r\n`),
+        ]),
+      });
+    const pdf = Buffer.from('%PDF-1.4\n% invoice 7536\n');
+    expect((await upload('invoice.pdf', pdf, seller)).statusCode).toBe(403);
+    expect(
+      (await upload('fake.pdf', Buffer.from('<html>not a pdf</html>'))).json().error.code,
+    ).toBe('INVALID_FILE');
+    const attached = await upload('Sales_7536.pdf', pdf);
+    expect(attached.statusCode, attached.body).toBe(201);
+    const download = await call('GET', `/api/admin/purchases/${receipt.id}/attachment`);
+    expect(download.headers['content-type']).toBe('application/pdf');
+    expect(download.headers['content-disposition']).toContain('Sales_7536.pdf');
+    expect(download.rawPayload.equals(pdf)).toBe(true);
+    const listed = (await call('GET', '/api/admin/purchases'))
+      .json()
+      .items.find((row: { id: string }) => row.id === receipt.id);
+    expect(listed).toMatchObject({
+      attachment: { fileName: 'Sales_7536.pdf' },
+      shippingPaise: 35000,
+    });
     await expect(
-      pool.query('UPDATE purchase_receipt_lines SET quantity=1 WHERE receipt_id=$1', [first.id]),
+      pool.query('UPDATE purchase_receipt_lines SET quantity=1 WHERE receipt_id=$1', [receipt.id]),
     ).rejects.toThrow('immutable');
 
-    // A dearer second purchase moves the average; reversing it restores the first cost.
-    const second = await call('POST', '/api/admin/purchases', {
-      supplierId,
-      lines: [{ productId: bulk, quantity: 10, unitCostPaise: 20000 }],
+    // Undo takes the pieces back out; refused once any piece from it is sold.
+    const undone = await call('POST', `/api/admin/purchases/${receipt.id}/reverse`, {
+      reason: 'Wrong supplier invoice',
     });
-    await call('POST', `/api/admin/purchases/${second.json().receipt.id}/post`, {
-      version: second.json().receipt.version,
+    expect(undone.statusCode, undone.body).toBe(200);
+    expect(undone.json().receipt.status).toBe('reversed');
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [f80.rows[0].id]))
+        .rows[0].available,
+    ).toBe(0);
+    const third = await call('POST', '/api/admin/stock-in', {
+      supplierName,
+      rows: [piece('Ferrari F80', 70000, 85000)],
     });
-    expect(await stock(bulk)).toEqual({ available: 20, avg_cost_paise: 15000 });
-    const reversed = await call(
-      'POST',
-      `/api/admin/purchases/${second.json().receipt.id}/reverse`,
-      {
-        reason: 'Wrong supplier invoice',
-      },
-    );
-    expect(reversed.json().receipt.status).toBe('reversed');
-    expect(await stock(bulk)).toEqual({ available: 10, avg_cost_paise: 10000 });
-
-    // "Edit" of a posted purchase reverses it and opens a copy that replaces it.
-    const copy = await call('POST', `/api/admin/purchases/${first.id}/edit`, {
-      reason: 'Quantity miscounted',
-    });
-    expect(copy.statusCode, copy.body).toBe(201);
-    expect(copy.json().receipt).toMatchObject({
-      status: 'draft',
-      replacesNumber: first.receiptNumber,
-      units: 12,
-    });
-    expect(await stock(bulk)).toMatchObject({ available: 0 });
-    expect(await stock(numbered)).toMatchObject({ available: 0 });
-    const original = (await call('GET', `/api/admin/purchases/${first.id}`)).json().receipt;
-    expect(original).toMatchObject({
-      status: 'reversed',
-      replacedByNumber: copy.json().receipt.receiptNumber,
-    });
-
-    // Stock that was already sold cannot be "un-purchased".
-    await call('POST', `/api/admin/purchases/${copy.json().receipt.id}/post`, {
-      version: copy.json().receipt.version,
-    });
-    await pool.query('UPDATE catalogue_products SET available=3 WHERE id=$1', [bulk]);
-    const refused = await call('POST', `/api/admin/purchases/${copy.json().receipt.id}/reverse`, {
+    await pool.query("UPDATE inventory_units SET state='sold' WHERE purchase_receipt_id=$1", [
+      third.json().receipt.id,
+    ]);
+    const refused = await call('POST', `/api/admin/purchases/${third.json().receipt.id}/reverse`, {
       reason: 'Too late',
     });
     expect(refused.json().error.code).toBe('PURCHASE_STOCK_SOLD');
-    expect(
-      (await call('DELETE', `/api/admin/purchases/${copy.json().receipt.id}`)).statusCode,
-    ).toBe(409);
   });
 
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {

@@ -2,21 +2,28 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
-  ClipboardPaste,
+  Copy,
   Download,
-  PackagePlus,
+  FileUp,
+  Paperclip,
   Plus,
-  ScanBarcode,
+  Printer,
   Search,
   Trash2,
+  Undo2,
 } from 'lucide-react';
-import { dateTime, money, mutate, request, send } from '../api';
+import { apiBase, dateTime, money, mutate, request } from '../api';
 import { Badge, Empty, ErrorPanel, Modal, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
-import type { AdminProduct } from './Products';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import {
+  pdfLines,
+  purchasePricePerPiece,
+  readInvoice,
+  type InvoiceItem,
+  type ReadInvoice,
+} from './invoiceReader';
 
-type Supplier = { id: string; name: string; gstin: string; phone: string; email: string };
 type ReceiptSummary = {
   id: string;
   receiptNumber: string;
@@ -24,41 +31,38 @@ type ReceiptSummary = {
   supplierInvoiceNo: string;
   supplierInvoiceDate: string | null;
   status: 'draft' | 'posted' | 'reversed';
-  replacesNumber: string | null;
-  replacedByNumber: string | null;
   units: number;
   totalCostPaise: number;
   createdAt: string;
-  postedAt: string | null;
   reverseReason: string;
-  version: number;
+  shippingPaise: number;
+  attachment: { fileName: string } | null;
 };
-type ReceiptLine = {
-  productId: string;
-  code: string;
-  sku: string;
-  name: string;
-  serialTracking: boolean;
-  quantity: number;
-  unitCostPaise: number;
-};
-type Receipt = ReceiptSummary & { supplierId: string; note: string; lines: ReceiptLine[] };
-type EditLine = {
-  key: string;
-  productId: string;
+type Piece = {
   code: string;
   name: string;
-  quantity: string;
-  cost: string;
+  brand: string;
+  scale: string;
+  purchasePricePaise: number | null;
+  stickerPricePaise: number | null;
+  piecesTotal: number;
+  piecesLeft: number;
+  state: 'available' | 'reserved' | 'sold' | 'quarantine' | 'at_event';
 };
+type Receipt = ReceiptSummary & { note: string; pieces: Piece[] };
 
-const statusWords = { draft: 'Draft', posted: 'In stock', reversed: 'Reversed' } as const;
+const statusWords = { draft: 'Draft', posted: 'In stock', reversed: 'Undone' } as const;
 const statusBadge = { draft: 'pending', posted: 'live', reversed: 'draft' } as const;
-let lineCounter = 0;
-const lineKey = () => `line-${++lineCounter}`;
+const pieceWords: Record<Piece['state'], string> = {
+  available: 'In stock',
+  reserved: 'Ordered online',
+  sold: 'Sold',
+  quarantine: 'Removed',
+  at_event: 'At event',
+};
+const rupees = (paise: number | null) => (paise === null ? '' : (paise / 100).toFixed(2));
 
 export function PurchasesPage() {
-  const [status, setStatus] = useState('');
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   useEffect(() => {
@@ -66,21 +70,21 @@ export function PurchasesPage() {
     return () => clearTimeout(id);
   }, [q]);
   const query = new URLSearchParams();
-  if (status) query.set('status', status);
   if (search) query.set('q', search);
   const list = useResource<{ items: ReceiptSummary[] }>(`/admin/purchases?${query}`);
 
   async function exportList() {
     const { default: writeXlsxFile } = await import('write-excel-file/browser');
     const header = [
-      'Receipt',
+      'Stock in',
       'Supplier',
       'Supplier invoice',
       'Invoice date',
       'Status',
-      'Items',
-      'Cost ₹',
-      'Created',
+      'Pieces',
+      'Purchase total ₹',
+      'Invoice file',
+      'Saved',
     ].map((value) => ({ value, fontWeight: 'bold' as const }));
     await writeXlsxFile(
       [
@@ -94,45 +98,36 @@ export function PurchasesPage() {
             statusWords[row.status],
             row.units,
             row.totalCostPaise / 100,
+            row.attachment?.fileName ?? '',
             new Date(row.createdAt).toLocaleDateString('en-IN'),
           ].map((value) => ({ value })),
         ),
       ],
       { stickyRowsCount: 1 },
-    ).toFile(`tiny-kars-purchases-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    ).toFile(`tiny-kars-stock-in-${new Date().toISOString().slice(0, 10)}.xlsx`);
   }
 
   return (
     <>
-      <PageHeading title="PURCHASES.">
+      <PageHeading title="STOCK IN.">
         <Link className="btn btn-primary btn-small" to="/admin/purchases/new">
-          <Plus size={15} /> New purchase
+          <Plus size={15} /> Stock in
         </Link>
       </PageHeading>
       <p className="muted">
-        Record what you buy from suppliers. Saving a purchase to stock adds the items to the store
-        and updates each model&rsquo;s average cost. Costs are only visible to admins.
+        Every delivery from a supplier. Upload the supplier&rsquo;s invoice, check the prices, and
+        each piece gets its own 7-digit SKU to print on its label.
       </p>
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />
           <input
-            aria-label="Search purchases"
-            placeholder="Receipt, supplier or supplier invoice"
+            aria-label="Search stock in"
+            placeholder="Stock in number, supplier or supplier invoice"
             value={q}
             onChange={(event) => setQ(event.target.value)}
           />
         </div>
-        <select
-          aria-label="Filter purchases"
-          value={status}
-          onChange={(event) => setStatus(event.target.value)}
-        >
-          <option value="">All purchases</option>
-          <option value="draft">Drafts</option>
-          <option value="posted">In stock</option>
-          <option value="reversed">Reversed</option>
-        </select>
         <button
           className="btn btn-small"
           onClick={() => void exportList()}
@@ -144,20 +139,20 @@ export function PurchasesPage() {
       {list.error ? (
         <ErrorPanel error={list.error} retry={list.reload} />
       ) : !list.data ? (
-        <PageLoading label="Loading purchases…" />
+        <PageLoading label="Loading stock in…" />
       ) : list.data.items.length ? (
         <div className="panel table-panel">
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Receipt</th>
+                  <th>Stock in</th>
                   <th>Supplier</th>
                   <th>Supplier invoice</th>
-                  <th>Status</th>
-                  <th>Items</th>
-                  <th>Cost</th>
-                  <th>Created</th>
+                  <th>Pieces</th>
+                  <th>Purchase total</th>
+                  <th>Invoice file</th>
+                  <th>Saved</th>
                 </tr>
               </thead>
               <tbody>
@@ -167,18 +162,20 @@ export function PurchasesPage() {
                       <Link to={`/admin/purchases/${row.id}`}>
                         <b>{row.receiptNumber}</b>
                       </Link>
-                      {row.replacesNumber && <small>Replaces {row.replacesNumber}</small>}
+                      {row.status !== 'posted' && (
+                        <small>
+                          <Badge status={statusBadge[row.status]} label={statusWords[row.status]} />
+                        </small>
+                      )}
                     </td>
                     <td>{row.supplierName}</td>
                     <td>
                       {row.supplierInvoiceNo || '—'}
                       {row.supplierInvoiceDate && <small>{row.supplierInvoiceDate}</small>}
                     </td>
-                    <td>
-                      <Badge status={statusBadge[row.status]} label={statusWords[row.status]} />
-                    </td>
                     <td>{row.units}</td>
                     <td>{money(row.totalCostPaise)}</td>
+                    <td>{row.attachment ? <Paperclip size={15} aria-label="Attached" /> : '—'}</td>
                     <td>{dateTime(row.createdAt)}</td>
                   </tr>
                 ))}
@@ -187,7 +184,7 @@ export function PurchasesPage() {
           </div>
         </div>
       ) : (
-        <Empty title="No purchases yet" detail="Record a supplier delivery to add its stock." />
+        <Empty title="No stock in yet" detail="Upload a supplier invoice to add its pieces." />
       )}
     </>
   );
@@ -195,714 +192,730 @@ export function PurchasesPage() {
 
 export function PurchaseEditorPage() {
   const { id = 'new' } = useParams();
-  const isNew = id === 'new';
+  return id === 'new' ? <StockInPage /> : <PurchaseDetailPage id={id} />;
+}
+
+/** One row per physical piece, as on the shop's own sheet. */
+type Row = {
+  key: string;
+  /** The invoice line the piece came from, so its purchase price follows shipping and GST. */
+  line: number | null;
+  name: string;
+  brand: string;
+  scale: string;
+  pieces: string;
+  /** Typed by hand; when blank the price worked out from the invoice is used. */
+  purchase: string;
+  sticker: string;
+};
+let rowCounter = 0;
+const rowKey = () => `row-${++rowCounter}`;
+const blankRow = (): Row => ({
+  key: rowKey(),
+  line: null,
+  name: '',
+  brand: '',
+  scale: '',
+  pieces: '1',
+  purchase: '',
+  sticker: '',
+});
+
+const knownBrands = [
+  'Hot Wheels',
+  'Hotwheels',
+  'Majorette',
+  'Mini GT',
+  'Bburago',
+  'Burago',
+  'Matchbox',
+  'Maisto',
+  'Jada',
+  'Tomica',
+  'Kaido House',
+  'Pop Race',
+  'Poprace',
+  'Inno64',
+  'Greenlight',
+  'Tarmac',
+  'Para64',
+  'Para 64',
+];
+function brandOf(text: string) {
+  const found = knownBrands.find((brand) => text.toLowerCase().includes(brand.toLowerCase()));
+  if (!found) return '';
+  return (
+    { hotwheels: 'Hot Wheels', burago: 'Bburago', poprace: 'Pop Race', 'para 64': 'Para64' }[
+      found.toLowerCase()
+    ] ?? found
+  );
+}
+/** "58019N - 1:64 MCLAREN F1 2 PACK PREMI / 2075" → "MCLAREN F1 2 PACK PREMI". */
+function cleanName(description: string) {
+  return (
+    description
+      .replace(/^[A-Z0-9]{3,}(?:\s[A-Z]{1,2})?\s*-\s*/i, '')
+      .replace(/\b1\s*:\s*\d{1,3}\b\s*-?\s*/, '')
+      .replace(/\s*\/\s*\d+(?:\.\d+)?\s*$/, '')
+      .trim() || description
+  );
+}
+
+/** The shop's own sheet layout: one row per piece, any column order. */
+async function excelRows(file: File): Promise<Row[]> {
+  const { readSheet } = await import('read-excel-file/browser');
+  const sheet: unknown[][] = await readSheet(file);
+  const text = (value: unknown) =>
+    value === null || value === undefined ? '' : String(value).trim();
+  const headerIndex = sheet.findIndex((cells) =>
+    cells.some((cell) => /name|description|item/i.test(text(cell))),
+  );
+  if (headerIndex < 0) throw new Error('Put a heading row with a “Product name” column first.');
+  const headings = sheet[headerIndex].map((cell) => text(cell).toLowerCase());
+  const column = (...patterns: RegExp[]) => {
+    for (const pattern of patterns) {
+      const index = headings.findIndex((heading) => pattern.test(heading));
+      if (index >= 0) return index;
+    }
+    return -1;
+  };
+  const at = {
+    name: column(/product name/, /^name$/, /description|item|model/),
+    brand: column(/product brand/, /^brand$/, /brand(?!.*vehicle)/),
+    scale: column(/scale/),
+    cost: column(/cost price/, /purchase price/, /cost|purchase/),
+    sticker: column(/sticker/, /mrp|selling price/, /^price$/),
+    quantity: column(/^qty|quantity/),
+    pieces: column(/pieces|set of/),
+  };
+  const rows: Row[] = [];
+  for (const cells of sheet.slice(headerIndex + 1)) {
+    const get = (index: number) => (index >= 0 ? text(cells[index]) : '');
+    const name = get(at.name);
+    if (!name) continue;
+    const count = Math.min(Math.max(Number(get(at.quantity)) || 1, 1), 500);
+    for (let n = 0; n < count; n += 1)
+      rows.push({
+        key: rowKey(),
+        line: null,
+        name,
+        brand: get(at.brand) || brandOf(name),
+        scale: get(at.scale),
+        pieces: get(at.pieces) || '1',
+        purchase: get(at.cost),
+        sticker: get(at.sticker),
+      });
+  }
+  return rows.slice(0, 500);
+}
+
+function StockInPage() {
   const navigate = useNavigate();
   const ui = useUI();
   const { csrfToken } = useRole();
-  const suppliers = useResource<{ items: Supplier[] }>('/admin/suppliers');
-  const [receipt, setReceipt] = useState<Receipt | null>(null);
-  const [loadError, setLoadError] = useState<Error | null>(null);
-  const [supplierId, setSupplierId] = useState('');
+  const [file, setFile] = useState<File | null>(null);
+  const [reading, setReading] = useState(false);
+  const [invoice, setInvoice] = useState<ReadInvoice | null>(null);
+  const [supplierName, setSupplierName] = useState('');
   const [invoiceNo, setInvoiceNo] = useState('');
   const [invoiceDate, setInvoiceDate] = useState('');
-  const [note, setNote] = useState('');
-  const [lines, setLines] = useState<EditLine[]>([]);
-  const [scan, setScan] = useState('');
-  const [q, setQ] = useState('');
-  const [results, setResults] = useState<AdminProduct[]>([]);
+  const [shipping, setShipping] = useState('');
+  const [rows, setRows] = useState<Row[]>([blankRow()]);
+  const [brandForAll, setBrandForAll] = useState('');
+  const [margin, setMargin] = useState('10');
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [dialog, setDialog] = useState<'supplier' | 'paste' | 'post' | 'edit' | 'reverse' | null>(
-    null,
-  );
 
-  useEffect(() => {
-    if (isNew) return;
-    void request<{ receipt: Receipt }>(`/admin/purchases/${id}`).then(
-      ({ receipt: loaded }) => {
-        setReceipt(loaded);
-        setSupplierId(loaded.supplierId);
-        setInvoiceNo(loaded.supplierInvoiceNo);
-        setInvoiceDate(loaded.supplierInvoiceDate ?? '');
-        setNote(loaded.note);
-        setLines(
-          loaded.lines.map((line) => ({
-            key: lineKey(),
-            productId: line.productId,
-            code: line.code,
-            name: line.name,
-            quantity: String(line.quantity),
-            cost: (line.unitCostPaise / 100).toFixed(2),
-          })),
-        );
-      },
-      (reason: Error) => setLoadError(reason),
-    );
-  }, [id, isNew]);
-  useEffect(() => {
-    const term = q.trim();
-    if (!term) return setResults([]);
-    const timer = setTimeout(() => {
-      void request<{ items: AdminProduct[] }>(
-        `/admin/products?limit=8&q=${encodeURIComponent(term)}`,
-      ).then(
-        (result) => setResults(result.items),
-        () => setResults([]),
-      );
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [q]);
-
-  const editable = isNew || receipt?.status === 'draft';
-  const total = useMemo(
+  // Shipping and GST are shared only over the invoice lines that still have a piece.
+  const keptItems = useMemo(() => {
+    if (!invoice) return [] as InvoiceItem[];
+    const used = new Set(rows.map((row) => row.line).filter((line) => line !== null));
+    return invoice.items.filter((_, index) => used.has(index));
+  }, [invoice, rows]);
+  const invoiceForPrices = useMemo(
     () =>
-      lines.reduce((sum, line) => sum + rupeesToPaise(line.cost) * (Number(line.quantity) || 0), 0),
-    [lines],
+      invoice && {
+        ...invoice,
+        shippingPaise: shipping.trim() ? rupeesToPaise(shipping) : 0,
+      },
+    [invoice, shipping],
   );
-  const units = lines.reduce((sum, line) => sum + (Number(line.quantity) || 0), 0);
-
-  function addLine(
-    product: { id: string; code: string; name: string },
-    quantity = 1,
-    cost?: number,
-  ) {
-    setLines((current) => {
-      const existing = current.find((line) => line.productId === product.id);
-      if (existing)
-        return current.map((line) =>
-          line.key === existing.key
-            ? {
-                ...line,
-                quantity: String((Number(line.quantity) || 0) + quantity),
-                ...(cost !== undefined ? { cost: (cost / 100).toFixed(2) } : {}),
-              }
-            : line,
-        );
-      return [
-        ...current,
-        {
-          key: lineKey(),
-          productId: product.id,
-          code: product.code,
-          name: product.name,
-          quantity: String(quantity),
-          cost: cost !== undefined ? (cost / 100).toFixed(2) : '',
-        },
-      ];
-    });
+  function purchaseOf(row: Row): number | null {
+    if (row.purchase.trim()) return rupeesToPaise(row.purchase);
+    if (row.line === null || !invoice || !invoiceForPrices) return null;
+    return purchasePricePerPiece(invoice.items[row.line], keptItems, invoiceForPrices);
   }
-  const resolve = (code: string) =>
-    request<
-      { found: false } | { found: true; product: { id: string; code: string; name: string } }
-    >(`/codes/${encodeURIComponent(code)}`);
-  async function scanned() {
-    const code = scan.trim();
-    if (!code) return;
-    setScan('');
+  const totalPurchase = rows.reduce((sum, row) => sum + (purchaseOf(row) ?? 0), 0);
+
+  async function chooseFile(chosen: File | null) {
+    setMessage(null);
+    setFile(chosen);
+    if (!chosen) return;
+    const name = chosen.name.toLowerCase();
+    setReading(true);
     try {
-      const found = await resolve(code);
-      if (!found.found) return setMessage({ ok: false, text: `No model has the code “${code}”.` });
-      addLine(found.product);
-      setMessage({ ok: true, text: `${found.product.name} added.` });
-    } catch {
-      setMessage({ ok: false, text: `“${code}” was not checked: connection problem.` });
-    }
-  }
-  /** Rows pasted from Excel: code, quantity, unit cost in ₹ (tab or comma separated). */
-  async function pasteRows(text: string) {
-    const rows = text
-      .split(/\r?\n/)
-      .map((line) => line.split(/\t|,/).map((cell) => cell.trim()))
-      .filter((cells) => cells[0]);
-    let added = 0;
-    const problems: string[] = [];
-    for (const [code, quantity, cost] of rows) {
-      if (/^(code|sku|item)$/i.test(code)) continue;
-      try {
-        const found = await resolve(code);
-        const qty = Number(quantity || 1);
-        if (!found.found) problems.push(`${code}: not found`);
-        else if (!Number.isInteger(qty) || qty < 1)
-          problems.push(`${code}: quantity “${quantity}”`);
-        else {
-          addLine(found.product, qty, cost ? rupeesToPaise(cost) : undefined);
-          added += 1;
+      if (name.endsWith('.pdf')) {
+        const read = readInvoice(await pdfLines(await chosen.arrayBuffer()));
+        if (!read.items.length) {
+          setInvoice(null);
+          setMessage({
+            ok: false,
+            text: 'This PDF could not be read (it may be a scan or photo). It will still be attached: type the pieces below.',
+          });
+          return;
         }
-      } catch {
-        problems.push(`${code}: connection problem`);
+        setInvoice(read);
+        setSupplierName(read.supplierName);
+        setInvoiceNo(read.invoiceNo);
+        setInvoiceDate(read.invoiceDate);
+        setShipping(read.shippingPaise ? rupees(read.shippingPaise) : '');
+        setRows(
+          read.items.flatMap((item, line) =>
+            Array.from({ length: item.quantity }, () => ({
+              key: rowKey(),
+              line,
+              name: cleanName(item.description),
+              brand: brandOf(item.description),
+              scale: item.scale,
+              pieces: String(item.piecesInSet),
+              purchase: '',
+              sticker: '',
+            })),
+          ),
+        );
+        const pieces = read.items.reduce((sum, item) => sum + item.quantity, 0);
+        setMessage({
+          ok: true,
+          text: `Read ${read.items.length} line${read.items.length === 1 ? '' : 's'} (${pieces} piece${pieces === 1 ? '' : 's'}). Check every row, delete anything that is not stock (like a display box), and type the sticker prices.`,
+        });
+      } else if (name.endsWith('.xlsx')) {
+        const read = await excelRows(chosen);
+        setInvoice(null);
+        if (!read.length) throw new Error('No rows with a product name were found.');
+        setRows(read);
+        setMessage({
+          ok: true,
+          text: `${read.length} pieces read from the sheet. Check them below.`,
+        });
+      } else if (/\.(jpe?g|png)$/.test(name)) {
+        setInvoice(null);
+        setMessage({
+          ok: true,
+          text: 'Photos cannot be read automatically. The photo will be attached: type the pieces below.',
+        });
+      } else {
+        setFile(null);
+        setMessage({ ok: false, text: 'Choose a PDF, an Excel (.xlsx) file or a JPG/PNG photo.' });
       }
+    } catch (reason) {
+      setMessage({ ok: false, text: `This file could not be read: ${(reason as Error).message}` });
+    } finally {
+      setReading(false);
     }
-    setDialog(null);
-    setMessage({
-      ok: !problems.length,
-      text: `${added} row${added === 1 ? '' : 's'} added.${problems.length ? ` Not added: ${problems.slice(0, 5).join('; ')}${problems.length > 5 ? '…' : ''}` : ''}`,
-    });
   }
 
-  function payload() {
-    return {
-      supplierId,
-      supplierInvoiceNo: invoiceNo.trim(),
-      supplierInvoiceDate: invoiceDate || null,
-      note: note.trim(),
-      lines: lines.map((line) => ({
-        productId: line.productId,
-        quantity: Number(line.quantity),
-        unitCostPaise: rupeesToPaise(line.cost),
-      })),
-      ...(receipt ? { version: receipt.version } : {}),
-    };
-  }
-  function check() {
-    if (!supplierId) return 'Choose the supplier.';
-    if (!lines.length) return 'Add at least one model.';
-    const bad = lines.find(
-      (line) =>
-        !Number.isInteger(Number(line.quantity)) || Number(line.quantity) < 1 || line.cost === '',
+  const update = (key: string, change: Partial<Row>) =>
+    setRows((current) => current.map((row) => (row.key === key ? { ...row, ...change } : row)));
+  function fillBrands() {
+    if (!brandForAll.trim()) return;
+    setRows((current) =>
+      current.map((row) => (row.brand.trim() ? row : { ...row, brand: brandForAll.trim() })),
     );
-    return bad ? `Give ${bad.name} a whole quantity and a unit cost.` : '';
   }
-  async function save(thenPost = false) {
+  function fillStickers() {
+    const add = rupeesToPaise(margin);
+    setRows((current) =>
+      current.map((row) => {
+        const purchase = purchaseOf(row);
+        return row.sticker.trim() || purchase === null
+          ? row
+          : { ...row, sticker: rupees(purchase + add) };
+      }),
+    );
+  }
+
+  function check() {
+    if (supplierName.trim().length < 2) return 'Type the supplier’s name.';
+    if (!rows.length) return 'Add at least one piece.';
+    for (const [index, row] of rows.entries()) {
+      const at = `Row ${index + 1}`;
+      if (!row.name.trim() || !row.brand.trim()) return `${at}: type the product name and brand.`;
+      const pieces = Number(row.pieces);
+      if (!Number.isInteger(pieces) || pieces < 1 || pieces > 100)
+        return `${at}: pieces in set must be a whole number from 1 to 100.`;
+      if (purchaseOf(row) === null || Number.isNaN(purchaseOf(row)))
+        return `${at}: type the purchase price.`;
+      if (!row.sticker.trim() || Number.isNaN(rupeesToPaise(row.sticker)))
+        return `${at}: type the sticker price.`;
+    }
+    return '';
+  }
+  async function save() {
     const problem = check();
     if (problem) return setMessage({ ok: false, text: problem });
     setBusy(true);
     try {
-      let saved: Receipt;
-      if (isNew)
-        saved = (await mutate<{ receipt: Receipt }>('/admin/purchases', payload(), csrfToken))
-          .receipt;
-      else
-        saved = (
-          await send<{ receipt: Receipt }>('PUT', `/admin/purchases/${id}`, payload(), csrfToken)
-        ).receipt;
-      if (thenPost)
-        saved = (
-          await mutate<{ receipt: Receipt }>(
-            `/admin/purchases/${saved.id}/post`,
-            { version: saved.version },
-            csrfToken,
-          )
-        ).receipt;
-      ui.toast(
-        thenPost
-          ? `${saved.receiptNumber} saved. Stock added to the store.`
-          : `${saved.receiptNumber} saved as a draft.`,
-      );
-      setReceipt(saved);
-      setDialog(null);
-      if (isNew) navigate(`/admin/purchases/${saved.id}`, { replace: true });
-    } catch (reason) {
-      setMessage({ ok: false, text: (reason as Error).message });
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function withReason(action: 'edit' | 'reverse', reason: string) {
-    setBusy(true);
-    try {
-      const result = await mutate<{ receipt: Receipt }>(
-        `/admin/purchases/${id}/${action}`,
-        { reason },
+      const { receipt } = await mutate<{ receipt: Receipt }>(
+        '/admin/stock-in',
+        {
+          supplierName: supplierName.trim(),
+          supplierInvoiceNo: invoiceNo.trim(),
+          supplierInvoiceDate: invoiceDate || null,
+          shippingPaise: shipping.trim() ? rupeesToPaise(shipping) : 0,
+          rows: rows.map((row) => ({
+            name: row.name.trim(),
+            brand: row.brand.trim(),
+            scale: row.scale.trim(),
+            piecesInSet: Number(row.pieces),
+            purchasePricePaise: purchaseOf(row)!,
+            stickerPricePaise: rupeesToPaise(row.sticker),
+          })),
+        },
         csrfToken,
       );
-      setDialog(null);
-      if (action === 'edit') {
-        ui.toast(
-          `Stock from ${receipt?.receiptNumber} taken back out. Edit the copy and save it to stock.`,
-        );
-        navigate(`/admin/purchases/${result.receipt.id}`);
-      } else {
-        ui.toast(`${receipt?.receiptNumber} reversed. Its stock was taken back out.`);
-        setReceipt(result.receipt);
+      if (file) {
+        const data = new FormData();
+        data.append('file', file);
+        try {
+          await request(`/admin/purchases/${receipt.id}/attachment`, {
+            method: 'PUT',
+            headers: { 'X-CSRF-Token': csrfToken || '' },
+            body: data,
+          });
+        } catch (reason) {
+          ui.toast(
+            `Stock saved, but the invoice file was not attached: ${(reason as Error).message}`,
+            true,
+          );
+        }
       }
+      ui.toast(`${receipt.receiptNumber} saved. ${receipt.pieces.length} pieces got their SKUs.`);
+      navigate(`/admin/purchases/${receipt.id}`, { replace: true });
     } catch (reason) {
       setMessage({ ok: false, text: (reason as Error).message });
     } finally {
       setBusy(false);
     }
   }
-  async function remove() {
-    if (
-      await ui.run(
-        () => send('DELETE', `/admin/purchases/${id}`, undefined, csrfToken),
-        'Draft deleted.',
-      )
-    )
-      navigate('/admin/purchases');
-  }
-
-  if (loadError) return <ErrorPanel error={loadError} retry={() => window.location.reload()} />;
-  if (!isNew && !receipt) return <PageLoading label="Opening the purchase…" />;
 
   return (
     <>
       <Link className="back-link" to="/admin/purchases">
-        <ArrowLeft size={15} /> All purchases
+        <ArrowLeft size={15} /> All stock in
       </Link>
-      <PageHeading title={isNew ? 'NEW PURCHASE.' : receipt!.receiptNumber}>
-        {receipt && (
-          <Badge status={statusBadge[receipt.status]} label={statusWords[receipt.status]} />
-        )}
-      </PageHeading>
-      {receipt?.replacesNumber && <p className="muted">Replaces {receipt.replacesNumber}.</p>}
-      {receipt?.status === 'reversed' && (
-        <p className="muted">
-          Reversed{receipt.reverseReason ? `: ${receipt.reverseReason}` : ''}.
-          {receipt.replacedByNumber ? ` Replaced by ${receipt.replacedByNumber}.` : ''}
-        </p>
-      )}
-      <div className="panel">
-        <div className="billing-field-grid">
+      <PageHeading title="STOCK IN." />
+      <div className="panel stock-in-upload">
+        <label className="stock-in-file">
+          <FileUp size={22} />
+          <span>
+            <b>{file ? file.name : 'Upload the supplier’s invoice'}</b>
+            <small>PDF invoice, your Excel sheet, or a photo · up to 5 MB</small>
+          </span>
+          <input
+            type="file"
+            accept=".pdf,.xlsx,.jpg,.jpeg,.png"
+            aria-label="Supplier invoice file"
+            onChange={(event) => void chooseFile(event.target.files?.[0] ?? null)}
+          />
+        </label>
+        {reading && <p className="muted">Reading the invoice…</p>}
+        <div className="stock-in-details">
           <label>
             Supplier
-            <span className="purchase-supplier">
-              <select
-                value={supplierId}
-                disabled={!editable}
-                onChange={(event) => setSupplierId(event.target.value)}
-                required
-              >
-                <option value="">Choose a supplier…</option>
-                {suppliers.data?.items.map((supplier) => (
-                  <option key={supplier.id} value={supplier.id}>
-                    {supplier.name}
-                  </option>
-                ))}
-              </select>
-              {editable && (
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => setDialog('supplier')}
-                >
-                  <Plus size={14} /> New
-                </button>
-              )}
-            </span>
-          </label>
-          <label>
-            Supplier invoice number
             <input
-              value={invoiceNo}
-              maxLength={60}
-              disabled={!editable}
-              onChange={(e) => setInvoiceNo(e.target.value)}
+              value={supplierName}
+              onChange={(event) => setSupplierName(event.target.value)}
+              maxLength={120}
             />
           </label>
           <label>
-            Supplier invoice date
+            Supplier invoice no.
+            <input
+              value={invoiceNo}
+              onChange={(event) => setInvoiceNo(event.target.value)}
+              maxLength={60}
+            />
+          </label>
+          <label>
+            Invoice date
             <input
               type="date"
               value={invoiceDate}
-              disabled={!editable}
-              onChange={(e) => setInvoiceDate(e.target.value)}
+              onChange={(event) => setInvoiceDate(event.target.value)}
             />
           </label>
           <label>
-            Note
+            Shipping ₹
             <input
-              value={note}
-              maxLength={500}
-              disabled={!editable}
-              onChange={(e) => setNote(e.target.value)}
+              inputMode="decimal"
+              value={shipping}
+              onChange={(event) => setShipping(event.target.value)}
+              placeholder="0"
             />
           </label>
         </div>
       </div>
-      <div className="panel">
-        <h2>ITEMS</h2>
-        {editable && (
-          <div className="purchase-add">
-            <span className="search-input">
-              <ScanBarcode size={17} />
-              <input
-                aria-label="Scan a model to add"
-                placeholder="Scan a label"
-                value={scan}
-                onChange={(event) => setScan(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    void scanned();
-                  }
-                }}
-              />
-            </span>
-            <span className="search-input">
-              <Search size={17} />
-              <input
-                aria-label="Search a model to add"
-                placeholder="Or search name or code"
-                value={q}
-                onChange={(event) => setQ(event.target.value)}
-              />
-            </span>
-            <button type="button" className="btn btn-small" onClick={() => setDialog('paste')}>
-              <ClipboardPaste size={15} /> Paste from Excel
-            </button>
-          </div>
-        )}
-        {editable && q.trim() && results.length > 0 && (
-          <div className="cr-list">
-            {results.map((product) => (
-              <div className="cr-list-row" key={product.id}>
-                <span>
-                  <b>{product.name}</b>
-                  <small>{product.code ?? product.sku}</small>
-                </span>
-                <button
-                  className="btn btn-small"
-                  onClick={() => {
-                    addLine({
-                      id: product.id,
-                      code: product.code ?? product.sku,
-                      name: product.name,
-                    });
-                    setQ('');
-                  }}
-                >
-                  <Plus size={14} /> Add
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        {message && (
-          <p
-            className={`pos-feedback ${message.ok ? 'ok' : 'bad'}`}
-            role={message.ok ? 'status' : 'alert'}
-          >
-            {message.text}
-          </p>
-        )}
-        {lines.length ? (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Code</th>
-                  <th>Model</th>
-                  <th>Quantity</th>
-                  <th>Unit cost ₹</th>
-                  <th>Line cost</th>
-                  {editable && (
-                    <th>
-                      <span className="sr-only">Remove</span>
-                    </th>
-                  )}
-                </tr>
-              </thead>
-              <tbody>
-                {lines.map((line) => (
-                  <tr key={line.key}>
-                    <td>{line.code}</td>
-                    <td>{line.name}</td>
-                    <td>
-                      <input
-                        className="purchase-number"
-                        type="number"
-                        min={1}
-                        aria-label={`Quantity of ${line.name}`}
-                        value={line.quantity}
-                        disabled={!editable}
-                        onChange={(event) =>
-                          setLines((current) =>
-                            current.map((item) =>
-                              item.key === line.key
-                                ? { ...item, quantity: event.target.value }
-                                : item,
-                            ),
-                          )
-                        }
-                      />
-                    </td>
-                    <td>
-                      <input
-                        className="purchase-number"
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        aria-label={`Unit cost of ${line.name}`}
-                        value={line.cost}
-                        disabled={!editable}
-                        onChange={(event) =>
-                          setLines((current) =>
-                            current.map((item) =>
-                              item.key === line.key ? { ...item, cost: event.target.value } : item,
-                            ),
-                          )
-                        }
-                      />
-                    </td>
-                    <td>{money(rupeesToPaise(line.cost) * (Number(line.quantity) || 0))}</td>
-                    {editable && (
-                      <td>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Remove ${line.name}`}
-                          onClick={() =>
-                            setLines((current) => current.filter((item) => item.key !== line.key))
-                          }
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-              <tfoot>
-                <tr>
-                  <td colSpan={2}>
-                    <b>Total</b>
-                  </td>
-                  <td>
-                    <b>{units}</b>
-                  </td>
-                  <td />
-                  <td>
-                    <b>{money(total)}</b>
-                  </td>
-                  {editable && <td />}
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-        ) : (
-          <Empty title="No items yet" detail="Scan, search, or paste rows from Excel." />
-        )}
-      </div>
-      <div className="cr-editor-actions purchase-actions">
-        {editable ? (
-          <>
-            {!isNew && (
-              <button type="button" className="btn" onClick={() => void remove()} disabled={busy}>
-                <Trash2 size={15} /> Delete draft
+
+      {message && (
+        <p className={message.ok ? 'form-success' : 'form-error'} role="status">
+          {message.text}
+        </p>
+      )}
+
+      <div className="panel table-panel">
+        <div className="stock-in-tools">
+          <label>
+            Brand for blank rows
+            <span>
+              <input value={brandForAll} onChange={(event) => setBrandForAll(event.target.value)} />
+              <button type="button" className="btn btn-small" onClick={fillBrands}>
+                Fill
               </button>
-            )}
-            <button type="button" className="btn" onClick={() => void save(false)} disabled={busy}>
-              Save draft
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => {
-                const problem = check();
-                if (problem) setMessage({ ok: false, text: problem });
-                else setDialog('post');
-              }}
-            >
-              <PackagePlus size={15} /> Save to stock
-            </button>
-          </>
-        ) : receipt?.status === 'posted' ? (
-          <>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setDialog('reverse')}
-              disabled={busy}
-            >
-              Reverse
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setDialog('edit')}
-              disabled={busy}
-            >
-              Edit
-            </button>
-          </>
-        ) : null}
-      </div>
-      {dialog === 'post' && (
-        <Modal title="Add this purchase to stock?" onClose={() => setDialog(null)}>
+            </span>
+          </label>
+          <label>
+            Sticker price = purchase price + ₹
+            <span>
+              <input
+                inputMode="decimal"
+                value={margin}
+                onChange={(event) => setMargin(event.target.value)}
+              />
+              <button type="button" className="btn btn-small" onClick={fillStickers}>
+                Fill blank sticker prices
+              </button>
+            </span>
+          </label>
+        </div>
+        <div className="table-wrap">
+          <table className="sheet">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Product name</th>
+                <th>Brand</th>
+                <th>Scale</th>
+                <th>Pieces in set</th>
+                <th>Purchase price ₹</th>
+                <th>Sticker price ₹</th>
+                <th>Margin ₹</th>
+                <th>
+                  <span className="sr-only">Row actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, index) => {
+                const purchase = purchaseOf(row);
+                const sticker = row.sticker.trim() ? rupeesToPaise(row.sticker) : null;
+                return (
+                  <tr key={row.key}>
+                    <td>{index + 1}</td>
+                    <td>
+                      <input
+                        aria-label={`Row ${index + 1} product name`}
+                        value={row.name}
+                        maxLength={200}
+                        onChange={(event) => update(row.key, { name: event.target.value })}
+                      />
+                    </td>
+                    <td>
+                      <input
+                        aria-label={`Row ${index + 1} brand`}
+                        value={row.brand}
+                        maxLength={100}
+                        onChange={(event) => update(row.key, { brand: event.target.value })}
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="sheet-narrow"
+                        aria-label={`Row ${index + 1} scale`}
+                        value={row.scale}
+                        maxLength={20}
+                        onChange={(event) => update(row.key, { scale: event.target.value })}
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="sheet-narrow"
+                        aria-label={`Row ${index + 1} pieces in set`}
+                        inputMode="numeric"
+                        value={row.pieces}
+                        onChange={(event) => update(row.key, { pieces: event.target.value })}
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="sheet-money"
+                        aria-label={`Row ${index + 1} purchase price`}
+                        inputMode="decimal"
+                        value={row.purchase}
+                        placeholder={row.purchase ? '' : rupees(purchase)}
+                        onChange={(event) => update(row.key, { purchase: event.target.value })}
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="sheet-money"
+                        aria-label={`Row ${index + 1} sticker price`}
+                        inputMode="decimal"
+                        value={row.sticker}
+                        onChange={(event) => update(row.key, { sticker: event.target.value })}
+                      />
+                    </td>
+                    <td
+                      className={
+                        sticker !== null && purchase !== null && sticker < purchase
+                          ? 'sheet-loss'
+                          : ''
+                      }
+                    >
+                      {sticker !== null && purchase !== null ? rupees(sticker - purchase) : ''}
+                    </td>
+                    <td className="sheet-actions">
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Copy row ${index + 1}`}
+                        title="Copy this row (one more piece)"
+                        onClick={() =>
+                          setRows((current) => [
+                            ...current.slice(0, index + 1),
+                            { ...row, key: rowKey() },
+                            ...current.slice(index + 1),
+                          ])
+                        }
+                      >
+                        <Copy size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Delete row ${index + 1}`}
+                        onClick={() =>
+                          setRows((current) => current.filter((item) => item.key !== row.key))
+                        }
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div className="stock-in-footer">
+          <button
+            type="button"
+            className="btn btn-small"
+            onClick={() => setRows((r) => [...r, blankRow()])}
+          >
+            <Plus size={15} /> Add row
+          </button>
           <p>
-            {units} item{units === 1 ? '' : 's'} go into the store and on sale online. Average costs
-            are updated. After this, changes are made by reversing or editing the purchase.
+            <b>{rows.length}</b> piece{rows.length === 1 ? '' : 's'} · purchase total{' '}
+            <b>{money(totalPurchase)}</b>
+            {invoice?.invoiceTotalPaise != null && (
+              <> · invoice total {money(invoice.invoiceTotalPaise)}</>
+            )}
           </p>
-          <div className="cr-editor-actions">
-            <button type="button" className="btn" onClick={() => setDialog(null)}>
-              Not yet
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => void save(true)}
-            >
-              Add {units} to stock
-            </button>
-          </div>
-        </Modal>
-      )}
-      {(dialog === 'edit' || dialog === 'reverse') && (
-        <ReasonModal
-          title={
-            dialog === 'edit'
-              ? `Edit ${receipt?.receiptNumber}`
-              : `Reverse ${receipt?.receiptNumber}`
-          }
-          detail={
-            dialog === 'edit'
-              ? 'Its stock is taken back out and an editable copy opens. Save the copy to stock when it is right.'
-              : 'Its stock is taken back out of the store. This is refused if those items were already sold.'
-          }
-          action={dialog === 'edit' ? 'Take stock out and edit' : 'Reverse purchase'}
-          busy={busy}
-          onClose={() => setDialog(null)}
-          onSubmit={(reason) => void withReason(dialog, reason)}
-        />
-      )}
-      {dialog === 'supplier' && (
-        <SupplierModal
-          onClose={() => setDialog(null)}
-          onSaved={(supplier) => {
-            suppliers.reload();
-            setSupplierId(supplier.id);
-            setDialog(null);
-          }}
-        />
-      )}
-      {dialog === 'paste' && (
-        <PasteModal onClose={() => setDialog(null)} onPaste={(text) => void pasteRows(text)} />
-      )}
+        </div>
+        <p className="muted stock-in-hint">
+          Purchase price is worked out from the invoice: the price after the supplier&rsquo;s
+          discount, plus GST, plus a share of shipping by value. Type over it to change it.
+        </p>
+      </div>
+      <div className="cr-editor-actions">
+        <Link className="btn" to="/admin/purchases">
+          Cancel
+        </Link>
+        <button className="btn btn-primary" disabled={busy || reading} onClick={() => void save()}>
+          Save and give SKUs
+        </button>
+      </div>
     </>
   );
 }
 
-function ReasonModal({
-  title,
-  detail,
-  action,
-  busy,
-  onClose,
-  onSubmit,
-}: {
-  title: string;
-  detail: string;
-  action: string;
-  busy: boolean;
-  onClose: () => void;
-  onSubmit: (reason: string) => void;
-}) {
-  return (
-    <Modal title={title} onClose={onClose}>
-      <form
-        onSubmit={(event: FormEvent<HTMLFormElement>) => {
-          event.preventDefault();
-          onSubmit(String(new FormData(event.currentTarget).get('reason') || '').trim());
-        }}
-      >
-        <p className="muted">{detail}</p>
-        <label>
-          Reason
-          <input name="reason" required minLength={3} maxLength={500} />
-        </label>
-        <div className="cr-editor-actions">
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn btn-primary" disabled={busy}>
-            {action}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-function SupplierModal({
-  onClose,
-  onSaved,
-}: {
-  onClose: () => void;
-  onSaved: (supplier: Supplier) => void;
-}) {
+function PurchaseDetailPage({ id }: { id: string }) {
   const ui = useUI();
   const { csrfToken } = useRole();
-  return (
-    <Modal title="New supplier" onClose={onClose}>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          const data = new FormData(event.currentTarget);
-          void ui.run(async () => {
-            const result = await mutate<{ supplier: Supplier }>(
-              '/admin/suppliers',
-              {
-                name: String(data.get('name') || '').trim(),
-                gstin: String(data.get('gstin') || '').trim(),
-                phone: String(data.get('phone') || '').trim(),
-              },
-              csrfToken,
-            );
-            onSaved(result.supplier);
-          }, 'Supplier added.');
-        }}
-      >
-        <label>
-          Supplier name
-          <input name="name" required minLength={2} maxLength={120} />
-        </label>
-        <label>
-          GSTIN (optional)
-          <input name="gstin" maxLength={15} />
-        </label>
-        <label>
-          Phone (optional)
-          <input name="phone" maxLength={30} />
-        </label>
-        <div className="cr-editor-actions">
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn btn-primary">Add supplier</button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  const [undoing, setUndoing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void request<{ receipt: Receipt }>(`/admin/purchases/${id}`).then(
+      (result) => setReceipt(result.receipt),
+      (reason: Error) => setLoadError(reason),
+    );
+  }, [id]);
 
-function PasteModal({
-  onClose,
-  onPaste,
-}: {
-  onClose: () => void;
-  onPaste: (text: string) => void;
-}) {
-  const [text, setText] = useState('');
+  async function downloadFile() {
+    const response = await fetch(`${apiBase}/admin/purchases/${id}/attachment`, {
+      credentials: 'include',
+    });
+    if (!response.ok) return ui.toast('The invoice file could not be downloaded.', true);
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = receipt?.attachment?.fileName || 'invoice';
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+  async function undo(reason: string) {
+    setBusy(true);
+    try {
+      const result = await mutate<{ receipt: Receipt }>(
+        `/admin/purchases/${id}/reverse`,
+        { reason },
+        csrfToken,
+      );
+      setReceipt(result.receipt);
+      setUndoing(false);
+      ui.toast(`${result.receipt.receiptNumber} undone. Its pieces were taken out of stock.`);
+    } catch (reason) {
+      ui.toast((reason as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (loadError) return <ErrorPanel error={loadError} retry={() => window.location.reload()} />;
+  if (!receipt) return <PageLoading label="Opening the stock in…" />;
+  const codes = receipt.pieces.filter((piece) => piece.state !== 'quarantine').map((p) => p.code);
   return (
-    <Modal title="Paste items from Excel" onClose={onClose}>
-      <p className="muted">
-        Copy three columns from your sheet: <b>code</b> (or SKU), <b>quantity</b>,{' '}
-        <b>unit cost ₹</b>. A header row is skipped.
-      </p>
-      <label>
-        Rows
-        <textarea
-          rows={8}
-          value={text}
-          placeholder={'1000061\t12\t650\n1000033\t6\t1200'}
-          onChange={(event) => setText(event.target.value)}
-        />
-      </label>
-      <div className="cr-editor-actions">
-        <button type="button" className="btn" onClick={onClose}>
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={!text.trim()}
-          onClick={() => onPaste(text)}
-        >
-          Add rows
-        </button>
+    <>
+      <Link className="back-link" to="/admin/purchases">
+        <ArrowLeft size={15} /> All stock in
+      </Link>
+      <PageHeading title={receipt.receiptNumber}>
+        <Badge status={statusBadge[receipt.status]} label={statusWords[receipt.status]} />
+      </PageHeading>
+      <div className="panel stock-in-summary">
+        <dl>
+          <div>
+            <dt>Supplier</dt>
+            <dd>{receipt.supplierName}</dd>
+          </div>
+          <div>
+            <dt>Supplier invoice</dt>
+            <dd>
+              {receipt.supplierInvoiceNo || '—'}
+              {receipt.supplierInvoiceDate ? ` · ${receipt.supplierInvoiceDate}` : ''}
+            </dd>
+          </div>
+          <div>
+            <dt>Pieces</dt>
+            <dd>{receipt.units}</dd>
+          </div>
+          <div>
+            <dt>Purchase total</dt>
+            <dd>{money(receipt.totalCostPaise)}</dd>
+          </div>
+        </dl>
+        <div className="purchase-actions cr-actions">
+          {receipt.attachment && (
+            <button className="btn btn-small" onClick={() => void downloadFile()}>
+              <Paperclip size={15} /> {receipt.attachment.fileName}
+            </button>
+          )}
+          {codes.length > 0 && (
+            <Link
+              className="btn btn-primary btn-small"
+              to={`/admin/labels?codes=${codes.join(',')}`}
+            >
+              <Printer size={15} /> Print labels
+            </Link>
+          )}
+          {receipt.status === 'posted' && (
+            <button className="btn btn-small" onClick={() => setUndoing(true)}>
+              <Undo2 size={15} /> Undo this stock in
+            </button>
+          )}
+        </div>
+        {receipt.status === 'reversed' && (
+          <p className="muted">
+            Undone{receipt.reverseReason ? `: ${receipt.reverseReason}` : ''}.
+          </p>
+        )}
       </div>
-    </Modal>
+      {receipt.pieces.length ? (
+        <div className="panel table-panel">
+          <div className="table-wrap">
+            <table className="sheet">
+              <thead>
+                <tr>
+                  <th>SKU</th>
+                  <th>Product name</th>
+                  <th>Brand</th>
+                  <th>Pieces in set</th>
+                  <th>Purchase price</th>
+                  <th>Sticker price</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {receipt.pieces.map((piece) => (
+                  <tr key={piece.code}>
+                    <td>
+                      <b className="mono">{piece.code}</b>
+                    </td>
+                    <td>{piece.name}</td>
+                    <td>{piece.brand}</td>
+                    <td>
+                      {piece.piecesTotal > 1
+                        ? `${piece.piecesLeft} of ${piece.piecesTotal} left`
+                        : '1'}
+                    </td>
+                    <td>
+                      {piece.purchasePricePaise === null ? '—' : money(piece.purchasePricePaise)}
+                    </td>
+                    <td>
+                      {piece.stickerPricePaise === null ? '—' : money(piece.stickerPricePaise)}
+                    </td>
+                    <td>{pieceWords[piece.state]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <Empty
+          title="No SKUs on this purchase"
+          detail="It was recorded before every piece had its own SKU."
+        />
+      )}
+      {undoing && (
+        <Modal title="Undo this stock in?" onClose={() => setUndoing(false)}>
+          <form
+            onSubmit={(event: FormEvent<HTMLFormElement>) => {
+              event.preventDefault();
+              void undo(String(new FormData(event.currentTarget).get('reason') || '').trim());
+            }}
+          >
+            <p className="muted">
+              Takes all {receipt.units} pieces back out of stock and off the website. Only possible
+              while none of them is sold or at an event.
+            </p>
+            <label>
+              Reason
+              <input name="reason" required minLength={3} maxLength={500} />
+            </label>
+            <div className="cr-editor-actions">
+              <button type="button" className="btn" onClick={() => setUndoing(false)}>
+                Cancel
+              </button>
+              <button className="btn btn-primary" disabled={busy}>
+                Undo stock in
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </>
   );
 }

@@ -4,7 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { audit } from '../catalogue/admin.js';
-import { nextUnitCodes } from '../catalogue/series-codes.js';
+import { nextProductCode } from '../catalogue/series-codes.js';
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
@@ -24,42 +24,72 @@ const idParams = {
   properties: { id: { type: 'string', format: 'uuid' } },
 } as const;
 const managers = ['admin', 'super_admin'] as const;
-type Line = { productId: string; quantity: number; unitCostPaise: number };
-type ReceiptBody = {
-  supplierId: string;
+/** One row per physical piece, as on the client's own sheet. */
+type PieceRow = {
+  productId?: string;
+  name?: string;
+  brand?: string;
+  scale?: string;
+  purchasePricePaise: number;
+  stickerPricePaise: number;
+  piecesInSet?: number;
+};
+type StockInBody = {
+  supplierName: string;
   supplierInvoiceNo?: string;
   supplierInvoiceDate?: string | null;
+  shippingPaise?: number;
   note?: string;
-  lines: Line[];
-  version?: number;
+  rows: PieceRow[];
 };
-const receiptSchema = {
+const paise = { type: 'integer', minimum: 0, maximum: 100000000 } as const;
+const stockInSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['supplierId', 'lines'],
+  required: ['supplierName', 'rows'],
   properties: {
-    supplierId: { type: 'string', format: 'uuid' },
+    supplierName: { type: 'string', minLength: 2, maxLength: 120 },
     supplierInvoiceNo: { type: 'string', maxLength: 60 },
     supplierInvoiceDate: { anyOf: [{ type: 'string', format: 'date' }, { type: 'null' }] },
+    shippingPaise: paise,
     note: { type: 'string', maxLength: 500 },
-    version: { type: 'integer', minimum: 1 },
-    lines: {
+    rows: {
       type: 'array',
       minItems: 1,
       maxItems: 500,
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['productId', 'quantity', 'unitCostPaise'],
+        required: ['purchasePricePaise', 'stickerPricePaise'],
         properties: {
           productId: { type: 'string', format: 'uuid' },
-          quantity: { type: 'integer', minimum: 1, maximum: 10000 },
-          unitCostPaise: { type: 'integer', minimum: 0, maximum: 100000000 },
+          name: { type: 'string', maxLength: 200 },
+          brand: { type: 'string', maxLength: 100 },
+          scale: { type: 'string', maxLength: 20 },
+          purchasePricePaise: paise,
+          stickerPricePaise: paise,
+          piecesInSet: { type: 'integer', minimum: 1, maximum: 100 },
         },
       },
     },
   },
 } as const;
+const attachmentTypes: Record<string, string> = {
+  pdf: 'application/pdf',
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+/** The file type from its first bytes, never from the name the browser sent. */
+export function sniffAttachment(bytes: Buffer): keyof typeof attachmentTypes | null {
+  if (bytes.subarray(0, 5).toString('latin1') === '%PDF-') return 'pdf';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg';
+  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    return 'png';
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04)
+    return 'xlsx';
+  return null;
+}
 
 function day(value: unknown) {
   if (!(value instanceof Date)) return value ? String(value).slice(0, 10) : null;
@@ -88,6 +118,8 @@ function exposeReceipt(row: Record<string, unknown>) {
     reversedAt: row.reversed_at,
     reverseReason: row.reverse_reason,
     createdBy: row.created_by_name ?? null,
+    shippingPaise: Number(row.shipping_paise ?? 0),
+    attachment: row.attachment_name ? { fileName: row.attachment_name } : null,
   };
 }
 const receiptSelect = `SELECT r.*,s.name AS supplier_name,u.name AS created_by_name,
@@ -95,20 +127,11 @@ const receiptSelect = `SELECT r.*,s.name AS supplier_name,u.name AS created_by_n
     (SELECT n.receipt_number FROM purchase_receipts n WHERE n.replaces_id=r.id ORDER BY n.created_at DESC LIMIT 1) AS replaced_by_number,
     (SELECT count(*) FROM purchase_receipt_lines l WHERE l.receipt_id=r.id) AS line_count,
     (SELECT COALESCE(sum(quantity),0) FROM purchase_receipt_lines l WHERE l.receipt_id=r.id) AS units,
-    (SELECT COALESCE(sum(quantity::bigint*unit_cost_paise),0) FROM purchase_receipt_lines l WHERE l.receipt_id=r.id) AS total_cost
+    (SELECT COALESCE(sum(quantity::bigint*unit_cost_paise),0) FROM purchase_receipt_lines l WHERE l.receipt_id=r.id) AS total_cost,
+    (SELECT a.file_name FROM purchase_attachments a WHERE a.receipt_id=r.id) AS attachment_name
    FROM purchase_receipts r JOIN suppliers s ON s.id=r.supplier_id
    LEFT JOIN identity_users u ON u.id=r.created_by
    LEFT JOIN purchase_receipts prev ON prev.id=r.replaces_id`;
-
-async function writeLines(client: PoolClient, receiptId: string, lines: Line[]) {
-  await client.query('DELETE FROM purchase_receipt_lines WHERE receipt_id=$1', [receiptId]);
-  for (const [index, line] of lines.entries())
-    await client.query(
-      `INSERT INTO purchase_receipt_lines(id,receipt_id,product_id,quantity,unit_cost_paise,position)
-       VALUES($1,$2,$3,$4,$5,$6)`,
-      [randomUUID(), receiptId, line.productId, line.quantity, line.unitCostPaise, index + 1],
-    );
-}
 
 export async function registerPurchaseRoutes(
   app: FastifyInstance,
@@ -144,22 +167,26 @@ export async function registerPurchaseRoutes(
   const load = async (db: Pool | PoolClient, id: string) => {
     const receipt = await db.query(`${receiptSelect} WHERE r.id=$1`, [id]);
     if (!receipt.rowCount) return null;
-    const lines = await db.query(
-      `SELECT l.product_id,l.quantity,l.unit_cost_paise,p.code,p.sku,p.name,p.serial_tracking
-         FROM purchase_receipt_lines l JOIN catalogue_products p ON p.id=l.product_id
-        WHERE l.receipt_id=$1 ORDER BY l.position`,
+    const pieces = await db.query(
+      `SELECT u.code,u.product_id,p.name,p.brand,p.scale,u.purchase_price_paise,u.sticker_price_paise,
+              u.pieces_total,u.pieces_left,u.state,u.event_id
+         FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id
+        WHERE u.purchase_receipt_id=$1 ORDER BY u.code`,
       [id],
     );
     return {
       ...exposeReceipt(receipt.rows[0]),
-      lines: lines.rows.map((row) => ({
-        productId: row.product_id,
+      pieces: pieces.rows.map((row) => ({
         code: row.code,
-        sku: row.sku,
+        productId: row.product_id,
         name: row.name,
-        serialTracking: row.serial_tracking,
-        quantity: row.quantity,
-        unitCostPaise: row.unit_cost_paise,
+        brand: row.brand,
+        scale: row.scale,
+        purchasePricePaise: row.purchase_price_paise,
+        stickerPricePaise: row.sticker_price_paise,
+        piecesTotal: row.pieces_total,
+        piecesLeft: row.pieces_left,
+        state: row.event_id && row.state === 'available' ? 'at_event' : row.state,
       })),
     };
   };
@@ -267,215 +294,210 @@ export async function registerPurchaseRoutes(
     },
   );
 
-  app.post<{ Body: ReceiptBody }>(
-    '/api/admin/purchases',
-    { bodyLimit: 512 * 1024, schema: { tags: ['Purchases'], body: receiptSchema } },
+  /**
+   * Stock in: records what came from the supplier in one step. Every row is one piece and gets
+   * its own 7-digit SKU with its purchase and sticker price. Models not yet in the shop are
+   * created hidden from the website until someone adds a photo and publishes them.
+   */
+  app.post<{ Body: StockInBody }>(
+    '/api/admin/stock-in',
+    { bodyLimit: 512 * 1024, schema: { tags: ['Purchases'], body: stockInSchema } },
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
       if (!session) return reply;
       const b = request.body;
+      for (const [index, row] of b.rows.entries())
+        if (!row.productId && (!row.name?.trim() || !row.brand?.trim()))
+          return fail(
+            reply,
+            400,
+            'STOCK_IN_ROW',
+            `Row ${index + 1}: choose a model, or type the product name and brand of a new one.`,
+          );
       try {
         const id = await transaction(async (client) => {
+          const supplier = await client.query<{ id: string }>(
+            `INSERT INTO suppliers(id,name,created_by) VALUES($1,$2,$3)
+             ON CONFLICT (name_key) DO UPDATE SET active=true RETURNING id`,
+            [randomUUID(), b.supplierName.trim(), session.user.id],
+          );
           const id = randomUUID();
           const number = await client.query<{ value: string }>(
             `SELECT 'PR-' || to_char(now() AT TIME ZONE 'Asia/Kolkata','YYYY') || '-' ||
                lpad(nextval('purchase_receipt_number_seq')::text,5,'0') AS value`,
           );
+          const receiptNumber = number.rows[0].value;
           await client.query(
             `INSERT INTO purchase_receipts(id,receipt_number,supplier_id,supplier_invoice_no,
-               supplier_invoice_date,note,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+               supplier_invoice_date,note,shipping_paise,created_by)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
             [
               id,
-              number.rows[0].value,
-              b.supplierId,
+              receiptNumber,
+              supplier.rows[0].id,
               b.supplierInvoiceNo?.trim() ?? '',
               b.supplierInvoiceDate || null,
               b.note?.trim() ?? '',
+              b.shippingPaise ?? 0,
               session.user.id,
             ],
           );
-          await writeLines(client, id, b.lines);
-          return id;
-        });
-        return reply.code(201).send({ receipt: await load(pool, id) });
-      } catch (error) {
-        return handled(reply, error);
-      }
-    },
-  );
 
-  app.put<{ Params: { id: string }; Body: ReceiptBody }>(
-    '/api/admin/purchases/:id',
-    {
-      bodyLimit: 512 * 1024,
-      schema: { tags: ['Purchases'], params: idParams, body: receiptSchema },
-    },
-    async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
-      if (!session) return reply;
-      const b = request.body;
-      try {
-        await transaction(async (client) => {
-          const updated = await client.query(
-            `UPDATE purchase_receipts SET supplier_id=$3,supplier_invoice_no=$4,supplier_invoice_date=$5,
-               note=$6,version=version+1,updated_at=now()
-              WHERE id=$1 AND status='draft' AND ($2::int IS NULL OR version=$2)`,
-            [
-              request.params.id,
-              b.version ?? null,
-              b.supplierId,
-              b.supplierInvoiceNo?.trim() ?? '',
-              b.supplierInvoiceDate || null,
-              b.note?.trim() ?? '',
-            ],
-          );
-          if (!updated.rowCount)
-            throw new PurchaseFailure(
-              409,
-              'PURCHASE_CHANGED',
-              'Only a draft can be edited, and it was changed elsewhere or posted.',
-            );
-          await writeLines(client, request.params.id, b.lines);
-        });
-        return { receipt: await load(pool, request.params.id) };
-      } catch (error) {
-        return handled(reply, error);
-      }
-    },
-  );
+          // New models typed on several rows (same name and brand) become one model.
+          const created = new Map<string, string>();
+          const productOf: string[] = [];
+          for (const row of b.rows) {
+            if (row.productId) {
+              productOf.push(row.productId);
+              continue;
+            }
+            const name = row.name!.trim();
+            const brand = row.brand!.trim();
+            const key = `${name.toLowerCase()}\u001f${brand.toLowerCase()}`;
+            let productId = created.get(key);
+            if (!productId) {
+              // The same model from an earlier delivery (same name and brand) gets the new pieces.
+              const existing = await client.query<{ id: string }>(
+                `SELECT id FROM catalogue_products WHERE lower(btrim(name))=lower($1)
+                   AND lower(btrim(brand))=lower($2) ORDER BY created_at LIMIT 1`,
+                [name, brand],
+              );
+              productId = existing.rows[0]?.id;
+              if (productId) created.set(key, productId);
+            }
+            if (!productId) {
+              productId = randomUUID();
+              const sku = await nextProductCode(client, brand, brand);
+              await client.query(
+                `INSERT INTO catalogue_products(id,sku,name,brand,series,scale,price_paise,mrp_paise,serial_tracking)
+                 VALUES($1,$2,$3,$4,$4,$5,$6,$6,true)`,
+                [productId, sku, name, brand, row.scale?.trim() ?? '', row.stickerPricePaise],
+              );
+              await audit(client, request, 'product.created', session.user.id, productId, {
+                source: receiptNumber,
+              });
+              created.set(key, productId);
+            }
+            productOf.push(productId);
+          }
 
-  app.delete<{ Params: { id: string } }>(
-    '/api/admin/purchases/:id',
-    { schema: { tags: ['Purchases'], params: idParams } },
-    async (request, reply) => {
-      if (!(await requireIdentityRole(pool, request, reply, auth, [...managers]))) return reply;
-      const removed = await pool.query(
-        "DELETE FROM purchase_receipts WHERE id=$1 AND status='draft'",
-        [request.params.id],
-      );
-      if (!removed.rowCount)
-        return fail(reply, 409, 'PURCHASE_NOT_DRAFT', 'Only a draft can be deleted.');
-      return reply.code(204).send();
-    },
-  );
-
-  app.post<{ Params: { id: string }; Body: { version: number } }>(
-    '/api/admin/purchases/:id/post',
-    {
-      schema: {
-        tags: ['Purchases'],
-        params: idParams,
-        body: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['version'],
-          properties: { version: { type: 'integer', minimum: 1 } },
-        },
-      },
-    },
-    async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
-      if (!session) return reply;
-      try {
-        await transaction(async (client) => {
-          const receipt = await client.query<{
-            receipt_number: string;
-            version: number;
-            status: string;
-          }>('SELECT receipt_number,version,status FROM purchase_receipts WHERE id=$1 FOR UPDATE', [
-            request.params.id,
-          ]);
-          const row = receipt.rows[0];
-          if (!row) throw new PurchaseFailure(404, 'PURCHASE_NOT_FOUND', 'Purchase not found.');
-          if (row.status !== 'draft')
-            throw new PurchaseFailure(
-              409,
-              'PURCHASE_NOT_DRAFT',
-              'This purchase is already posted.',
-            );
-          if (row.version !== request.body.version)
-            throw new PurchaseFailure(
-              409,
-              'PURCHASE_CHANGED',
-              'This purchase was changed elsewhere. Reload it.',
-            );
-          const lines = await client.query<{
-            id: string;
-            product_id: string;
-            quantity: number;
-            unit_cost_paise: number;
-          }>(
-            'SELECT id,product_id,quantity,unit_cost_paise FROM purchase_receipt_lines WHERE receipt_id=$1 ORDER BY product_id,position',
-            [request.params.id],
-          );
-          if (!lines.rowCount)
-            throw new PurchaseFailure(400, 'PURCHASE_EMPTY', 'Add at least one model.');
           // Products are locked in one order, the same lock checkout and billing use.
-          for (const line of lines.rows) {
+          const byProduct = new Map<string, number[]>();
+          productOf.forEach((productId, index) =>
+            byProduct.set(productId, [...(byProduct.get(productId) ?? []), index]),
+          );
+          let position = 0;
+          for (const productId of [...byProduct.keys()].sort()) {
+            const indexes = byProduct.get(productId)!;
             const product = await client.query<{
+              name: string;
               available: number;
               avg_cost_paise: number | null;
               serial_tracking: boolean;
-              brand: string;
-              series: string;
+              price_paise: number;
               at_events: number;
             }>(
-              `SELECT available,avg_cost_paise,serial_tracking,brand,series,
+              `SELECT name,available,avg_cost_paise,serial_tracking,price_paise,
                  COALESCE((SELECT sum(quantity) FROM event_stock s WHERE s.product_id=p.id),0)::int AS at_events
                  FROM catalogue_products p WHERE id=$1 FOR UPDATE`,
-              [line.product_id],
+              [productId],
             );
             const p = product.rows[0];
+            if (!p)
+              throw new PurchaseFailure(
+                400,
+                'PURCHASE_REFERENCE',
+                'A chosen model no longer exists.',
+              );
+            if (!p.serial_tracking) {
+              // An older model counted only by quantity: its pieces on the shelf get SKUs too,
+              // so from now on every piece of it can be scanned, sold and traced.
+              if (p.at_events > 0)
+                throw new PurchaseFailure(
+                  409,
+                  'STOCK_AT_EVENT',
+                  `${p.name} still has pieces at an event. Bring them back before adding new stock of it.`,
+                );
+              for (let n = 0; n < p.available; n += 1)
+                await client.query(
+                  `INSERT INTO inventory_units(id,product_id,code,serial_code,purchase_price_paise,sticker_price_paise)
+                   SELECT $1,$2,c,c,$3,$4 FROM catalogue_next_scan_code() c`,
+                  [randomUUID(), productId, p.avg_cost_paise, p.price_paise],
+                );
+              await client.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [
+                productId,
+              ]);
+            }
+            for (const index of indexes) {
+              const row = b.rows[index];
+              const pieces = row.piecesInSet ?? 1;
+              await client.query(
+                `INSERT INTO inventory_units(id,product_id,code,serial_code,purchase_receipt_id,
+                   purchase_price_paise,sticker_price_paise,pieces_total,pieces_left)
+                 SELECT $1,$2,c,c,$3,$4,$5,$6,$6 FROM catalogue_next_scan_code() c`,
+                [
+                  randomUUID(),
+                  productId,
+                  id,
+                  row.purchasePricePaise,
+                  row.stickerPricePaise,
+                  pieces,
+                ],
+              );
+            }
+            // Purchase lines summarise the pieces per model and cost, for Tally and history.
+            const byCost = new Map<number, number>();
+            for (const index of indexes)
+              byCost.set(
+                b.rows[index].purchasePricePaise,
+                (byCost.get(b.rows[index].purchasePricePaise) ?? 0) + 1,
+              );
+            for (const [cost, quantity] of byCost) {
+              position += 1;
+              await client.query(
+                `INSERT INTO purchase_receipt_lines(id,receipt_id,product_id,quantity,unit_cost_paise,position)
+                 VALUES($1,$2,$3,$4,$5,$6)`,
+                [randomUUID(), id, productId, quantity, cost, position],
+              );
+            }
+            const count = indexes.length;
+            const spent = indexes.reduce((sum, index) => sum + b.rows[index].purchasePricePaise, 0);
             const onHand = p.available + p.at_events;
-            // Moving average over everything the shop owns; the first purchase sets the cost.
             const average =
               p.avg_cost_paise === null || onHand <= 0
-                ? line.unit_cost_paise
-                : Math.round(
-                    (p.avg_cost_paise * onHand + line.unit_cost_paise * line.quantity) /
-                      (onHand + line.quantity),
-                  );
+                ? Math.round(spent / count)
+                : Math.round((p.avg_cost_paise * onHand + spent) / (onHand + count));
             const updated = await client.query<{ available: number }>(
               `UPDATE catalogue_products SET available=available+$2,avg_cost_paise=$3,updated_at=now()
                 WHERE id=$1 RETURNING available`,
-              [line.product_id, line.quantity, average],
+              [productId, count, average],
             );
-            if (p.serial_tracking) {
-              const codes = await nextUnitCodes(
-                client,
-                p.brand,
-                p.series || p.brand,
-                line.quantity,
-              );
-              for (const code of codes)
-                await client.query(
-                  'INSERT INTO inventory_units(id,product_id,serial_code,purchase_receipt_id) VALUES($1,$2,$3,$4)',
-                  [randomUUID(), line.product_id, code, request.params.id],
-                );
-            }
             await client.query(
               `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
                VALUES($1,$2,$3,$4,$5,$6,$7)`,
               [
                 randomUUID(),
-                line.product_id,
-                line.quantity,
+                productId,
+                count,
                 updated.rows[0].available,
-                `Purchase ${row.receipt_number}`,
-                `purchase:${request.params.id}:${line.id}`,
+                `Stock in ${receiptNumber}`,
+                `purchase:${id}:${productId}`,
                 session.user.id,
               ],
             );
           }
+          // Saved last: from here on its lines are part of the stock history and never change.
           await client.query(
-            "UPDATE purchase_receipts SET status='posted',posted_at=now(),posted_by=$2,version=version+1 WHERE id=$1",
-            [request.params.id, session.user.id],
+            "UPDATE purchase_receipts SET status='posted',posted_at=now(),posted_by=$2 WHERE id=$1",
+            [id, session.user.id],
           );
-          await audit(client, request, 'purchase.posted', session.user.id, request.params.id, {
-            receiptNumber: row.receipt_number,
+          await audit(client, request, 'purchase.posted', session.user.id, id, {
+            receiptNumber,
+            pieces: b.rows.length,
           });
+          return id;
         });
-        return { receipt: await load(pool, request.params.id) };
+        return reply.code(201).send({ receipt: await load(pool, id) });
       } catch (error) {
         return handled(reply, error);
       }
@@ -529,9 +551,9 @@ export async function registerPurchaseRoutes(
         const units = await client.query(
           `UPDATE inventory_units SET state='quarantine'
             WHERE id IN (SELECT id FROM inventory_units WHERE purchase_receipt_id=$1 AND product_id=$2
-              AND state='available' AND event_id IS NULL FOR UPDATE)
+              AND state='available' AND event_id IS NULL ORDER BY code LIMIT $3 FOR UPDATE)
             RETURNING id`,
-          [id, line.product_id],
+          [id, line.product_id, line.quantity],
         );
         if (units.rowCount !== line.quantity)
           throw new PurchaseFailure(
@@ -609,50 +631,66 @@ export async function registerPurchaseRoutes(
     },
   );
 
-  app.post<{ Params: { id: string }; Body: { reason: string } }>(
-    '/api/admin/purchases/:id/edit',
-    { schema: { tags: ['Purchases'], params: idParams, body: reasonBody } },
+  /** The supplier's invoice kept with the purchase: PDF, photo or Excel, up to 5 MB. */
+  app.put<{ Params: { id: string } }>(
+    '/api/admin/purchases/:id/attachment',
+    { schema: { tags: ['Purchases'], params: idParams, consumes: ['multipart/form-data'] } },
     async (request, reply) => {
-      // "Edit" of a posted purchase: reverse it and open an editable copy that replaces it.
       const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
       if (!session) return reply;
+      const exists = await pool.query('SELECT 1 FROM purchase_receipts WHERE id=$1', [
+        request.params.id,
+      ]);
+      if (!exists.rowCount) return fail(reply, 404, 'PURCHASE_NOT_FOUND', 'Purchase not found.');
+      let bytes: Buffer;
+      let fileName: string;
       try {
-        const copyId = await transaction(async (client) => {
-          const number = await reverse(
-            client,
-            request.params.id,
-            `Edited: ${request.body.reason.trim()}`,
-            session.user.id,
-          );
-          const copyId = randomUUID();
-          const next = await client.query<{ value: string }>(
-            `SELECT 'PR-' || to_char(now() AT TIME ZONE 'Asia/Kolkata','YYYY') || '-' ||
-               lpad(nextval('purchase_receipt_number_seq')::text,5,'0') AS value`,
-          );
-          await client.query(
-            `INSERT INTO purchase_receipts(id,receipt_number,supplier_id,supplier_invoice_no,supplier_invoice_date,
-               note,replaces_id,created_by)
-             SELECT $2,$3,supplier_id,supplier_invoice_no,supplier_invoice_date,note,id,$4
-               FROM purchase_receipts WHERE id=$1`,
-            [request.params.id, copyId, next.rows[0].value, session.user.id],
-          );
-          await client.query(
-            `INSERT INTO purchase_receipt_lines(id,receipt_id,product_id,quantity,unit_cost_paise,position)
-             SELECT gen_random_uuid(),$2,product_id,quantity,unit_cost_paise,position
-               FROM purchase_receipt_lines WHERE receipt_id=$1`,
-            [request.params.id, copyId],
-          );
-          await audit(client, request, 'purchase.edited', session.user.id, request.params.id, {
-            receiptNumber: number,
-            replacement: next.rows[0].value,
-            reason: request.body.reason.trim(),
-          });
-          return copyId;
-        });
-        return reply.code(201).send({ receipt: await load(pool, copyId) });
-      } catch (error) {
-        return handled(reply, error);
+        const file = await request.file();
+        if (!file || file.fieldname !== 'file') throw new Error('no file');
+        bytes = await file.toBuffer();
+        fileName = (file.filename || 'invoice').replace(/[^\w .()-]/g, '_').slice(0, 200);
+      } catch {
+        return fail(reply, 400, 'INVALID_FILE', 'Attach one file under 5 MB.');
       }
+      const kind = sniffAttachment(bytes);
+      if (!kind || bytes.length > 5 * 1024 * 1024)
+        return fail(
+          reply,
+          400,
+          'INVALID_FILE',
+          'Attach the invoice as a PDF, JPG, PNG or Excel (.xlsx) file under 5 MB.',
+        );
+      await pool.query(
+        `INSERT INTO purchase_attachments(receipt_id,file_name,content_type,bytes,uploaded_by)
+         VALUES($1,$2,$3,$4,$5) ON CONFLICT (receipt_id) DO UPDATE SET file_name=excluded.file_name,
+           content_type=excluded.content_type,bytes=excluded.bytes,uploaded_by=excluded.uploaded_by,
+           uploaded_at=now()`,
+        [request.params.id, fileName || 'invoice', attachmentTypes[kind], bytes, session.user.id],
+      );
+      await audit(pool, request, 'purchase.attachment', session.user.id, request.params.id, {
+        fileName,
+      });
+      return reply.code(201).send({ attachment: { fileName, contentType: attachmentTypes[kind] } });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/admin/purchases/:id/attachment',
+    { schema: { tags: ['Purchases'], params: idParams } },
+    async (request, reply) => {
+      if (!(await requireIdentityRole(pool, request, reply, auth, [...managers]))) return reply;
+      const file = await pool.query<{ file_name: string; content_type: string; bytes: Buffer }>(
+        'SELECT file_name,content_type,bytes FROM purchase_attachments WHERE receipt_id=$1',
+        [request.params.id],
+      );
+      if (!file.rowCount) return fail(reply, 404, 'NO_ATTACHMENT', 'No invoice file is attached.');
+      const row = file.rows[0];
+      return reply
+        .header('Content-Type', row.content_type)
+        .header('Cache-Control', 'private, no-store')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Disposition', `attachment; filename="${row.file_name.replace(/"/g, '')}"`)
+        .send(row.bytes);
     },
   );
 }

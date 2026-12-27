@@ -83,7 +83,7 @@ async function tx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
   }
 }
 export async function audit(
-  client: PoolClient,
+  client: Pick<PoolClient, 'query'>,
   request: FastifyRequest,
   action: string,
   userId: string,
