@@ -390,6 +390,17 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+/* The legacy stylesheet turns .sync-kpis into a three-column grid on phones; four Tally status
+   buttons with a 130px minimum overflowed it, so they sit two by two instead. */
+@media (max-width: 640px) {
+  .sync-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sync-kpis > button {
+    min-width: 0;
+  }
+}
+
 @media (max-width: 520px) {
   .cr-kpi-grid,
   .cr-mini-stats {
@@ -417,4 +428,92 @@
 }
 .cr-needs ul li {
   list-style: disc;
+}
+
+/* Staff shell: a slim working frame instead of the shop's header and footer. */
+.staff-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  height: 56px;
+  padding: 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.staff-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.staff-brand img {
+  width: 32px;
+  height: 32px;
+  border-radius: 4px;
+  object-fit: cover;
+}
+.staff-brand b {
+  margin-right: 4px;
+}
+.staff-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.staff-user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: 13px;
+  line-height: 1.2;
+}
+.staff-user small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.staff-shell .admin-layout {
+  max-width: none;
+  padding: 20px 24px 48px;
+  min-height: calc(100vh - 56px);
+}
+/* One compact title line: staff need the work, not a banner. */
+.staff-shell .admin-page-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-right: 0;
+  margin-bottom: 18px;
+}
+.staff-shell .admin-page-heading > .eyebrow {
+  display: none;
+}
+.staff-shell .admin-page-heading h1 {
+  font-size: 26px;
+  line-height: 1.15;
+}
+.staff-shell .admin-heading-actions {
+  position: static;
+}
+@media (max-width: 640px) {
+  .staff-topbar {
+    padding: 0 12px;
+  }
+  .staff-brand span,
+  .staff-user {
+    display: none;
+  }
+  .staff-shell .admin-layout {
+    padding: 12px 12px 40px;
+  }
+  .staff-shell .admin-page-heading h1 {
+    font-size: 22px;
+  }
 }
