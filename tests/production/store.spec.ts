@@ -15,7 +15,7 @@ import {
 const desktopOnly = 'Moves a shared seeded order one way; covered once on desktop.';
 const browserProblems = new WeakMap<Page, string[]>();
 
-// The API rate-limits per shopper address and trusts the dev proxy's forwarded address. Each test
+// The API rate-limits per shopper address and trusts the one dev-proxy hop's forwarded address. Each test
 // acts as its own shopper so a full run is not throttled as if it were one very busy person.
 test.beforeEach(async ({ context, page }) => {
   const octet = () => Math.floor(Math.random() * 250) + 1;
@@ -354,36 +354,57 @@ test.describe('control room (super admin)', () => {
     await expect(dialog.locator('input[type="file"]')).toHaveCount(5);
   });
 
-  test('downloads the CSV template and imports a new draft model', async ({ page }) => {
+  test('edits a price in the Excel-style grid, reviews it and keeps it after reload', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
     await page.goto('/admin/products');
-    const download = page.waitForEvent('download');
-    await page.getByRole('button', { name: /Download template/ }).click();
-    expect((await download).suggestedFilename()).toMatch(/\.csv$/);
-
-    const suffix = unique();
-    const series = `E2E ${suffix}`;
-    const name = `E2E Roadster ${suffix}`;
-    await page.getByRole('button', { name: /Import CSV/ }).click();
-    const dialog = page.getByRole('dialog', { name: 'Import products from CSV' });
-    await dialog.locator('input[type="file"]').setInputFiles({
-      name: 'catalogue.csv',
-      mimeType: 'text/csv',
-      buffer: Buffer.from(
-        `name,brand,series,price,mrp,stock\n${name},Tiny Kars,${series},499,599,4\n`,
-      ),
-    });
-    await expect(dialog.getByText(name)).toBeVisible();
-    await dialog.getByRole('button', { name: /Commit|Import \d+|Add \d+/ }).click();
-    await expect(dialog).toBeHidden();
+    await page.getByLabel('Search products').fill('Ferrari F40');
+    // Rows are addressed by their stable id: AG Grid may briefly redraw a row while saving.
+    await expect(page.locator('.ag-row[row-index="0"] [col-id="name"]').first()).toHaveText(
+      'Ferrari F40',
+    );
+    const firstRow = page.locator('.ag-row[row-index="0"]').first();
+    const rowId = await firstRow.getAttribute('row-id');
+    const cell = (column: string) =>
+      page.locator(`.ag-row[row-id="${rowId}"] [col-id="${column}"]`).first();
+    const price = cell('pricePaise');
+    const name = await cell('name').innerText();
+    // A selling price above MRP is refused and stays marked for fixing.
+    const current = Number((await price.innerText()).replace(/[^\d.]/g, ''));
+    await price.dblclick();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.type('999999');
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(price).toHaveClass(/cell-error/);
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible();
+    await page.getByRole('button', { name: 'Discard' }).click();
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeHidden();
+    await expect(price).not.toHaveClass(/cell-error/);
+    const next = `${Math.max(1, current - 1 - Math.floor(Math.random() * 20))}`;
+    await price.dblclick();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.type(next);
+    await page.keyboard.press('Enter');
+    await expect(price).toHaveClass(/cell-dirty/);
+    const bar = page.getByRole('region', { name: 'Unsaved changes' });
+    await expect(bar).toContainText('1 unsaved change');
+    await bar.getByRole('button', { name: 'Review' }).click();
+    const review = page.getByRole('dialog', { name: 'Review changes' });
+    await expect(review).toContainText(name);
+    await expect(review).toContainText(`₹${next}.00`);
+    await review.getByRole('button', { name: /^Save 1 change/ }).click();
+    await expect(bar).toBeHidden();
+    await page.reload();
     await page.getByLabel('Search products').fill(name);
-    const row = page.getByRole('row', { name: new RegExp(name) });
-    await expect(row).toBeVisible();
-    await expect(row).toContainText('Draft');
+    await expect(cell('pricePaise')).toHaveText(`₹${Number(next).toLocaleString('en-IN')}`);
   });
 
   test('adjusts stock and sees it in the movement log', async ({ page }) => {
     const note = `E2E delivery ${unique()}`;
     await page.goto('/admin/inventory');
+    await page.getByRole('tab', { name: /Stock by model/ }).click();
     await page.getByLabel('Search inventory').fill('Blue Sports');
     const adjust = page.getByRole('button', { name: /^Adjust .* stock$/ }).first();
     await adjust.click();
@@ -414,20 +435,21 @@ test.describe('control room (super admin)', () => {
     await expect(page.getByRole('heading', { name: /NOT CONNECTED YET/ })).toBeVisible();
 
     await page.goto('/admin/labels');
-    await page.getByLabel('Search products for labels').fill('Blue Sports');
-    await page.getByRole('button', { name: /^Add$/ }).first().click();
+    // Only the super admin designs labels; everyone else prints with the saved designs.
+    await expect(page.getByRole('tab', { name: 'Design labels' })).toHaveCount(0);
+    // The barcode is drawn in the browser at the label's real size and has visible bars.
     const label = page.getByLabel('Label preview').getByRole('img').first();
     await expect(label).toBeVisible();
-    await expect
-      .poll(() => label.evaluate((image: HTMLImageElement) => image.naturalWidth))
-      .toBeGreaterThan(0);
+    await expect(label).toHaveAccessibleName(/^Barcode \d{7}$/);
+    expect((await label.boundingBox())!.width).toBeGreaterThan(50);
+    expect(await label.locator('svg path, svg rect').count()).toBeGreaterThan(0);
 
     await page.goto('/admin/team');
     await expect(page.getByRole('heading', { name: /SERIES CODE PREFIXES/ })).toBeVisible();
     await expect(page.getByText(/^\d{6}$/).first()).toBeVisible();
 
     await page.goto('/admin/audit');
-    await expect(page.getByRole('heading', { name: /EVERY ADMIN ACTION/ })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AUDIT LOGS.' })).toBeVisible();
     await expect(page.getByRole('table')).toBeVisible();
   });
 
@@ -462,7 +484,8 @@ test.describe('delivery staff', () => {
     await page.goto('/admin/products');
     await expect(page).toHaveURL(/\/admin\/orders$/);
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
-    await expect(nav.getByRole('link')).toHaveCount(1);
+    // Delivery staff see their orders and the events they pack for, nothing else.
+    await expect(nav.getByRole('link')).toHaveText(['Events', 'Orders & delivery']);
     await expect(nav.getByRole('link', { name: /Orders & delivery/ })).toBeVisible();
 
     test.skip(testInfo.project.name === 'mobile', desktopOnly);
@@ -479,29 +502,48 @@ test.describe('delivery staff', () => {
 test.describe('seller billing desk', () => {
   test.use({ storageState: authFile('seller') });
 
-  test('issues a UPI counter bill without discount powers', async ({ page }, testInfo) => {
+  test('issues a UPI bill from the desk without discount powers', async ({ page }, testInfo) => {
     await page.goto('/admin');
     await expect(page).toHaveURL(/\/admin\/billing$/);
-    await expect(page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'BILLING DESK.' })).toBeVisible();
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
-    await expect(nav.getByRole('link')).toHaveCount(1);
-    await expect(page.getByLabel(/discount/i)).toHaveCount(0);
-    await expect(page.getByRole('button', { name: /Add custom item/ })).toHaveCount(0);
-    await expect(page.getByRole('heading', { name: /INVOICE A PAID ONLINE ORDER/ })).toHaveCount(0);
+    // Sellers see the billing desk and events (to scan stall stock), nothing else.
+    await expect(nav.getByRole('link')).toHaveText(['Billing desk', 'Events']);
+    await expect(page.getByRole('button', { name: /Custom item/ })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: /INVOICE A PAID WEBSITE ORDER/ })).toHaveCount(
+      0,
+    );
     await page.screenshot({
       path: `artifacts/final-qa/seller-billing-${testInfo.project.name}.png`,
       fullPage: true,
     });
 
-    await page.getByLabel('Customer name').fill(`Walk-in ${unique()}`);
-    const picker = page.getByLabel('Catalogue model 1');
-    await picker.click();
-    await picker.fill('482916-P000001');
-    await expect(page.getByRole('option', { name: /Blue Sports Car/ })).toBeVisible();
-    await picker.press('Enter');
-    await expect(page.getByText(/₹1,299 each/)).toBeVisible();
-    await page.getByLabel('Payment received by').selectOption('upi');
-    await page.getByRole('button', { name: /Generate bill/ }).click();
+    // The scan box is ready on arrival, so the first scan needs no click.
+    const scan = page.getByLabel('Scan a label or type a SKU');
+    await expect(scan).toBeFocused();
+    await page.getByLabel('Name', { exact: true }).fill(`Walk-in ${unique()}`);
+    // A scanner types the code and presses Enter in one burst; the desk adds it at once.
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    const rows = page.locator('table.desk-table tbody tr');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('Blue Sports Car');
+    await expect(page.getByLabel('Last scanned')).toContainText('Blue Sports Car');
+    // An older model without SKUs: scanning it again adds one more to its row.
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    await expect(page.getByLabel('Row 1 quantity')).toHaveValue('2');
+    await expect(rows).toHaveCount(1);
+    await expect(page.getByLabel('Row 1 discount')).toBeDisabled();
+    await scan.fill('NO-SUCH-CODE-1');
+    await scan.press('Enter');
+    await expect(
+      page.getByRole('status').filter({ hasText: 'No piece has the SKU' }),
+    ).toBeVisible();
+    await page.getByLabel('Row 1 quantity').fill('1');
+    // One tap: the whole bill is paid by UPI.
+    await page.getByRole('radio', { name: 'UPI' }).click();
+    await page.getByRole('button', { name: 'Submit' }).click();
     await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);
     await expect(page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
     await expect(page.getByRole('button', { name: /Print \/ Save PDF/ })).toBeVisible();
@@ -513,6 +555,119 @@ test.describe('seller billing desk', () => {
     await page.getByRole('link', { name: /Download invoice/ }).click();
     expect((await download).suggestedFilename()).toMatch(/^TK-\d{4}-\d{6}\.html$/);
     await expect(page.getByText('UPI')).toBeVisible();
+  });
+
+  test('takes a split cash and UPI payment', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/billing');
+    const scan = page.getByLabel('Scan a label or type a SKU');
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    await expect(page.locator('table.desk-table tbody tr')).toHaveCount(1);
+    await page.getByRole('radio', { name: 'Split' }).click();
+    await page.getByLabel('Cash amount').fill('100');
+    await expect(page.getByText('To collect ₹1,199')).toBeVisible();
+    await page.getByRole('button', { name: 'Put the rest on UPI' }).click();
+    await expect(page.getByText('Paid in full')).toBeVisible();
+    await page.getByRole('button', { name: 'Submit' }).click();
+    await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);
+    await expect(page.getByText('Paid by Cash')).toBeVisible();
+    await expect(page.getByText(/Paid by UPI/)).toBeVisible();
+  });
+
+  test('edits its own bill the same day: original cancelled, replacement tagged Edited', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/billing');
+    const scan = page.getByLabel('Scan a label or type a SKU');
+    for (let index = 0; index < 2; index += 1) {
+      await scan.fill('482916-P000001');
+      await scan.press('Enter');
+    }
+    await expect(page.getByLabel('Row 1 quantity')).toHaveValue('2');
+    await page.getByRole('button', { name: 'Submit' }).click();
+    const original = page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ });
+    await expect(original).toBeVisible();
+    const originalNumber = await original.innerText();
+    await page.getByRole('button', { name: 'Edit bill' }).click();
+    await expect(page.locator('.pos-editing')).toContainText(`Editing ${originalNumber}.`);
+    await expect(page.getByLabel('Row 1 quantity')).toHaveValue('2');
+    await page.getByLabel('Row 1 quantity').fill('1');
+    await page.getByLabel('Reason for editing').fill('Customer returned one car');
+    await page.getByRole('button', { name: 'Submit' }).click();
+    await expect(page.getByText(`Edited bill. Replaces`)).toBeVisible();
+    await expect(page.getByText('Edited', { exact: true })).toBeVisible();
+    await page.getByRole('link', { name: originalNumber }).click();
+    await expect(page.getByText('Replaced', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit bill' })).toHaveCount(0);
+  });
+});
+
+test.describe('admin billing desk', () => {
+  test.use({ storageState: authFile('admin') });
+
+  test('bills each SKU at its sticker price, single cars from a set and a row discount', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const brand = `E2E Desk ${unique()}`;
+    await page.goto('/admin/billing');
+    const csrf = ((await (await page.request.get('/api/auth/me')).json()) as { csrfToken: string })
+      .csrfToken;
+    const stocked = await page.request.post('/api/admin/stock-in', {
+      headers: { 'X-CSRF-Token': csrf, Origin: new URL(page.url()).origin },
+      data: {
+        supplierName: `E2E Supplier ${unique()}`,
+        rows: [
+          { name: 'Ferrari F80', brand, purchasePricePaise: 75254, stickerPricePaise: 99900 },
+          {
+            name: 'BMW Set',
+            brand,
+            purchasePricePaise: 306684,
+            stickerPricePaise: 399900,
+            piecesInSet: 6,
+          },
+        ],
+      },
+    });
+    expect(stocked.status()).toBe(201);
+    const pieces = (
+      (await stocked.json()) as { receipt: { pieces: { code: string; name: string }[] } }
+    ).receipt.pieces;
+    const f80 = pieces.find((piece) => piece.name === 'Ferrari F80')!.code;
+    const set = pieces.find((piece) => piece.name === 'BMW Set')!.code;
+    await page.goto('/admin/billing');
+    await page.getByLabel('Selling at').selectOption('');
+    const scan = page.getByLabel('Scan a label or type a SKU');
+    await scan.fill(f80);
+    await scan.press('Enter');
+    await scan.fill(set);
+    await scan.press('Enter');
+    const rows = page.locator('table.desk-table tbody tr');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText(f80);
+    await expect(rows.nth(0)).toContainText('₹999');
+    await expect(rows.nth(1)).toContainText('Whole set of 6');
+    // Scanning the same label twice is refused.
+    await scan.fill(f80);
+    await scan.press('Enter');
+    await expect(
+      page.getByRole('status').filter({ hasText: 'already on this bill' }),
+    ).toBeVisible();
+    await rows
+      .nth(1)
+      .getByRole('button', { name: /Sell single cars instead/ })
+      .click();
+    await page.getByLabel('Row 2 quantity').fill('2');
+    await page.getByLabel('Row 2 price').fill('700');
+    await page.getByLabel('Row 1 discount').fill('49');
+    await expect(page.locator('.desk-grand')).toContainText('₹2,350');
+    await page.getByRole('radio', { name: 'Card' }).click();
+    await page.getByRole('button', { name: 'Submit' }).click();
+    await expect(page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ })).toBeVisible();
+    await expect(page.getByText(f80)).toBeVisible();
+    await expect(page.getByText(/BMW Set · 2 cars from a set of 6/)).toBeVisible();
   });
 });
 
@@ -540,7 +695,278 @@ test.describe('phone layout for the billing desk', () => {
   test('billing fits a phone screen', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'mobile', 'Phone-width checks.');
     await page.goto('/admin/billing');
-    await expect(page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'BILLING DESK.' })).toBeVisible();
     await expectNoHorizontalScroll(page);
+  });
+});
+
+test.describe('events', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('taking stock to an event freezes it online and bringing it back unfreezes it', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const product = await findProduct(page, '1969 Chevrolet Camaro');
+    const code = (
+      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
+        product: { code: string; available: number };
+      }
+    ).product;
+    const name = `E2E Fair ${unique()}`;
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    await page.goto('/admin/events');
+    await page.getByRole('button', { name: 'New event' }).click();
+    const dialog = page.getByRole('dialog', { name: 'New event' });
+    await dialog.getByLabel('Event name').fill(name);
+    await dialog.getByLabel('Starts').fill(`${today}T00:00`);
+    await dialog.getByLabel('Ends').fill(`${today}T23:59`);
+    await dialog.getByRole('button', { name: 'Create event' }).click();
+    await page.getByRole('link', { name }).click();
+
+    const scan = page.getByLabel(/Scan items to take out/);
+    for (let index = 0; index < code.available; index += 1) {
+      await scan.fill(code.code);
+      await scan.press('Enter');
+      await expect(page.locator('.pos-feedback')).toContainText(`${index + 1} at the stall`);
+    }
+    await page.goto(`/product/${product.id}`);
+    await expect(page.getByText(`At event · ${name}`)).toBeVisible();
+
+    await page.goBack();
+    await expect(page.locator('.event-clock')).toContainText('closes by itself');
+    // One comes back by scanning; ending the event returns the rest without scanning.
+    await page.getByRole('radio', { name: /Bring back/ }).click();
+    const back = page.getByLabel(/Scan items coming back/);
+    await back.fill(code.code);
+    await back.press('Enter');
+    await expect(page.locator('.pos-feedback')).toContainText('brought back');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'End event now' }).click();
+    await expect(page.getByText('Closed', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'EVENT REPORT' })).toBeVisible();
+    const report = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download report (PDF)' }).click();
+    expect((await report).suggestedFilename()).toMatch(/^tiny-kars-event-.+\.pdf$/);
+    await page.goto(`/product/${product.id}`);
+    await expect(page.getByText(`At event · ${name}`)).toHaveCount(0);
+  });
+
+  test('builds the event-day message from the super admin details and shows shoppers directions', async ({
+    page,
+    browser,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const name = `E2E Expo ${unique()}`;
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    await page.goto('/admin/events');
+    await page.getByRole('button', { name: 'New event' }).click();
+    const dialog = page.getByRole('dialog', { name: 'New event' });
+    await dialog.getByLabel('Event name').fill(name);
+    await dialog.getByLabel('Starts').fill(`${today}T00:00`);
+    await dialog.getByLabel('Ends').fill(`${today}T23:59`);
+    await dialog.getByRole('button', { name: 'Create event' }).click();
+    await page.getByRole('link', { name }).click();
+    await page.getByLabel('Venue', { exact: true }).fill('HITEX Exhibition Centre');
+    await page.getByLabel('Stall or hall').fill('Hall 2, Stall 18');
+    await page.getByLabel('Map link for directions').fill('https://maps.app.goo.gl/e2e');
+    await page.getByLabel('Opening hours').fill('11 am – 9 pm');
+    const preview = page.locator('.event-popup-preview');
+    await expect(preview).toContainText('Hall 2, Stall 18, HITEX Exhibition Centre');
+    await expect(preview).toContainText('11 am – 9 pm');
+    await page.getByLabel(/Show this message/).check();
+    await page.getByRole('button', { name: 'Save message' }).click();
+    await expect(page.getByText('Shoppers will see:')).toBeVisible();
+
+    // A shopper opening the shop today gets the message once, with directions.
+    const shopper = await browser.newContext({ storageState: authFile('collector') });
+    const shop = await shopper.newPage();
+    await shop.goto('/');
+    const popup = shop.getByRole('dialog', { name: `Tiny Kars at ${name}` });
+    await expect(popup).toContainText('Hall 2, Stall 18, HITEX Exhibition Centre');
+    await expect(popup.getByRole('link', { name: 'Get directions' })).toHaveAttribute(
+      'href',
+      'https://maps.app.goo.gl/e2e',
+    );
+    await popup.getByRole('button', { name: 'Got it' }).click();
+    await shop.reload();
+    await expect(shop.locator('.announcement-event')).toContainText(`Tiny Kars is at ${name}`);
+    await expect(shop.getByRole('dialog')).toHaveCount(0);
+    await shopper.close();
+
+    // Switch it off again so other tests start from a quiet home page.
+    await page.getByLabel(/Show this message/).uncheck();
+    await page.getByRole('button', { name: 'Save message' }).click();
+    await expect(page.getByText('Preview (switched off):')).toBeVisible();
+  });
+});
+
+test.describe('purchases', () => {
+  test.use({ storageState: authFile('admin') });
+
+  test('stocks in a delivery from an Excel sheet and gives every piece its own SKU', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const brand = `E2E Brand ${unique()}`;
+    const { default: writeXlsxFile } = await import('write-excel-file/node');
+    // The shop's own sheet layout: one row per piece, with a quantity column for repeats.
+    const buffer = await writeXlsxFile([
+      ['SKU', 'PRODUCT NAME', 'SCALE', 'PRODUCT BRAND', 'COST PRICE', 'STICKER PRICE', 'QTY'].map(
+        (value) => ({ value }),
+      ),
+      ['', 'Nissan Skyline GT-R', '1:64', brand, 1389, 1399, 2].map((value) => ({ value })),
+      ['', 'Porsche 911 GT3 R', '1:64', brand, 3990, 4000, 1].map((value) => ({ value })),
+    ]).toBuffer();
+    await page.goto('/admin/purchases/new');
+    await page.getByLabel('Supplier invoice file').setInputFiles({
+      name: 'delivery.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer,
+    });
+    await expect(page.getByText('3 pieces read from the sheet')).toBeVisible();
+    await expect(page.getByLabel('Row 2 product name')).toHaveValue('Nissan Skyline GT-R');
+    await expect(page.getByLabel('Row 3 sticker price')).toHaveValue('4000');
+    await page.getByLabel('Supplier', { exact: true }).fill(`E2E Supplier ${unique()}`);
+    await page.getByRole('button', { name: 'Save and give SKUs' }).click();
+    await expect(page.getByRole('heading', { name: /^PR-/ })).toBeVisible();
+    const skus = page.locator('table.sheet tbody tr td:first-child');
+    await expect(skus).toHaveCount(3);
+    for (const text of await skus.allInnerTexts()) expect(text.trim()).toMatch(/^[1-9]\d{6}$/);
+    await expect(page.getByRole('link', { name: 'Print labels' })).toHaveAttribute(
+      'href',
+      /\/admin\/labels\?codes=\d{7},\d{7},\d{7}$/,
+    );
+
+    // The stock sheet lists the three pieces, ready to tick for labels.
+    await page.goto('/admin/inventory');
+    await page.getByLabel('Search stock sheet').fill(brand);
+    const rows = page.locator('table.stock-sheet tbody tr');
+    await expect(rows).toHaveCount(3);
+    await expect(rows.first()).toContainText('In stock');
+    await expect(page.locator('.stock-sheet-bar')).toContainText('3 pieces');
+    await page.getByLabel('Tick every row on this page').check();
+    await expect(page.getByRole('link', { name: 'Print 3 labels' })).toBeVisible();
+  });
+});
+
+test.describe('label designer', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('designs a label by adding, dragging and saving, then prints with it', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const name = `E2E tag ${unique()}`;
+    await page.goto('/admin/labels');
+    await page.getByRole('tab', { name: 'Design labels' }).click();
+    // Start from a ready-made layout, like a label app's template gallery.
+    await page.getByRole('button', { name: 'New from a layout' }).click();
+    const gallery = page.getByRole('dialog', { name: 'New label design' });
+    await gallery.getByRole('button', { name: /Shelf tag/ }).click();
+    await expect(page.getByLabel('Design name')).toHaveValue(/^Shelf tag 50 × 25$/);
+    await page.getByLabel('Design name').fill(name);
+    await page.getByLabel('Add a text field').selectOption('custom');
+    await page.getByLabel('Text', { exact: true }).fill('COLLECTOR GRADE');
+    const added = page.locator('.designer-canvas .label-el-selected');
+    await expect(added).toContainText('COLLECTOR GRADE');
+    // Dragging moves it in 0.5 mm steps; the position boxes follow, and undo puts it back.
+    const before = await page.getByLabel('Left mm').inputValue();
+    const box = (await added.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.getByLabel('Left mm')).not.toHaveValue(before);
+    await page.getByRole('button', { name: 'Undo (Ctrl+Z)' }).click();
+    await expect(page.getByLabel('Left mm')).toHaveValue(before);
+    await page.getByRole('button', { name: 'Add QR code' }).click();
+    await expect(
+      page.locator('.designer-canvas').getByRole('img', { name: /^QR code \d{7}$/ }),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Save design' }).click();
+    await expect(page.getByRole('button', { name: 'Saved' })).toBeVisible();
+    await page.getByRole('tab', { name: 'Print labels' }).click();
+    const option = page.getByLabel('Label design').locator('option', { hasText: name });
+    await page.getByLabel('Label design').selectOption((await option.getAttribute('value'))!);
+    await expect(page.getByLabel('Label preview')).toContainText('COLLECTOR GRADE');
+    await expect(
+      page.getByLabel('Label preview').getByRole('img', { name: /^QR code/ }),
+    ).toBeVisible();
+  });
+});
+
+test.describe('previews, themes and label files', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('switches dark and light mode and remembers it', async ({ page }) => {
+    await page.goto('/admin/billing');
+    await expect(page.locator('body')).toHaveClass(/staff-light/);
+    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await expect(page.locator('body')).not.toHaveClass(/staff-light/);
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Switch to light mode' })).toBeVisible();
+    await page.getByRole('button', { name: 'Switch to light mode' }).click();
+    await expect(page.locator('body')).toHaveClass(/staff-light/);
+  });
+
+  test('previews a bill before saving it', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/billing');
+    const scan = page.getByLabel('Scan a label or type a SKU');
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    const preview = page.getByRole('dialog', { name: 'Bill preview' });
+    await expect(preview).toContainText('Blue Sports Car');
+    await expect(preview).toContainText('Number given on submit');
+    await preview.getByRole('button', { name: 'Back to the bill' }).click();
+    await expect(page.locator('table.desk-table tbody tr')).toHaveCount(1);
+  });
+
+  test('exports a label design, imports it back and previews the print', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/labels');
+    await page.getByRole('tab', { name: 'Design labels' }).click();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    const file = JSON.parse(
+      await (await import('node:fs/promises')).readFile((await (await download).path())!, 'utf8'),
+    );
+    expect(file.format).toBe('tiny-kars-label-v1');
+    const name = `E2E imported ${unique()}`;
+    await page.getByLabel('Import a label design or picture').setInputFiles({
+      name: 'shop.label.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ ...file, name })),
+    });
+    await expect(page.getByRole('button', { name: new RegExp(name) })).toBeVisible();
+    await expect(page.getByLabel('Design name')).toHaveValue(name);
+
+    // Two fresh pieces to label: the roll preview shows one page per label.
+    const csrf = ((await (await page.request.get('/api/auth/me')).json()) as { csrfToken: string })
+      .csrfToken;
+    const stocked = await page.request.post('/api/admin/stock-in', {
+      headers: { 'X-CSRF-Token': csrf, Origin: new URL(page.url()).origin },
+      data: {
+        supplierName: `E2E Supplier ${unique()}`,
+        rows: [1, 2].map(() => ({
+          name: `E2E Label Car ${unique()}`,
+          brand: 'Acme',
+          purchasePricePaise: 10000,
+          stickerPricePaise: 19900,
+        })),
+      },
+    });
+    const codes = (
+      (await stocked.json()) as { receipt: { pieces: { code: string }[] } }
+    ).receipt.pieces.map((piece) => piece.code);
+    await page.goto(`/admin/labels?codes=${codes.join(',')}`);
+    await expect(page.locator('table.sheet tbody tr')).toHaveCount(2);
+    await page.getByLabel('Paper').selectOption('roll');
+    await page.getByRole('button', { name: 'Print preview' }).click();
+    await expect(page.locator('.label-preview-pages .label-roll-page')).toHaveCount(2);
   });
 });

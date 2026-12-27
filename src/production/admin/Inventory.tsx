@@ -6,6 +6,7 @@ import { Badge, Empty, Modal, useUI } from '../ui';
 import { useResource } from '../useResource';
 import type { AdminProduct } from './Products';
 import { newKey, PageHeading, useRole } from './shared';
+import { StockSheet } from './StockSheet';
 
 type Movement = {
   id: string;
@@ -24,7 +25,10 @@ const reasons = ['Received', 'Damaged', 'Sold offline', 'Correction'];
 
 export function InventoryPage() {
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState<'stock' | 'log'>('stock');
+  // Low-stock links and the product editor's "Adjust stock" open the by-model view.
+  const [tab, setTab] = useState<'sheet' | 'stock' | 'log'>(
+    params.get('low') === '1' || params.get('product') ? 'stock' : 'sheet',
+  );
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [low, setLow] = useState(params.get('low') === '1');
@@ -66,15 +70,23 @@ export function InventoryPage() {
   const total = products.data?.total || 0;
   return (
     <>
-      <PageHeading title="EVERY MODEL ACCOUNTED FOR." />
+      <PageHeading title="STOCK SHEET." />
       <div className="collection-tabs" role="tablist" aria-label="Inventory views">
+        <button
+          role="tab"
+          aria-selected={tab === 'sheet'}
+          className={tab === 'sheet' ? 'active' : ''}
+          onClick={() => setTab('sheet')}
+        >
+          Every piece (SKU)
+        </button>
         <button
           role="tab"
           aria-selected={tab === 'stock'}
           className={tab === 'stock' ? 'active' : ''}
           onClick={() => setTab('stock')}
         >
-          Stock by code {products.data && <span>{total}</span>}
+          Stock by model {products.data && <span>{total}</span>}
         </button>
         <button
           role="tab"
@@ -85,122 +97,126 @@ export function InventoryPage() {
           Movement log
         </button>
       </div>
-      <div className="admin-toolbar">
-        <div className="search-input">
-          <Search size={17} />
-          <input
-            aria-label="Search inventory"
-            placeholder={tab === 'stock' ? 'Search code or model' : 'Search code, model or reason'}
-            value={q}
-            onChange={(event) => setQ(event.target.value)}
-          />
-        </div>
-        {tab === 'stock' && (
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={low}
-              onChange={(event) => {
-                setLow(event.target.checked);
-                setOffset(0);
-              }}
-            />
-            Low stock only
-          </label>
-        )}
-      </div>
-      <div className="panel table-panel">
-        <div className="table-wrap">
-          {tab === 'stock' ? (
-            <table>
-              <thead>
-                <tr>
-                  <th>Code</th>
-                  <th>Model</th>
-                  <th>Website stock</th>
-                  <th>Alert threshold</th>
-                  <th>Adjust</th>
-                </tr>
-              </thead>
-              <tbody>
-                {products.data?.items.map((product) => (
-                  <StockRow
-                    key={product.id}
-                    product={product}
-                    onAdjust={() => setAdjusting(product)}
-                    onSerials={() => setSerials(product)}
-                    onSaved={products.reload}
-                  />
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <table>
-              <thead>
-                <tr>
-                  <th>When (IST)</th>
-                  <th>Code</th>
-                  <th>Before → After</th>
-                  <th>Reason</th>
-                  <th>Who</th>
-                </tr>
-              </thead>
-              <tbody>
-                {movements.data?.items.map((movement) => (
-                  <tr key={movement.id}>
-                    <td>{dateTime(movement.at)}</td>
-                    <td>
-                      {movement.sku}
-                      <small>{movement.name}</small>
-                    </td>
-                    <td>
-                      <b>{movement.before}</b> →{' '}
-                      <b className={movement.after < movement.before ? 'red' : 'saving'}>
-                        {movement.after}
-                      </b>
-                    </td>
-                    <td>{movement.reason}</td>
-                    <td>{movement.actor}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      {tab === 'sheet' ? (
+        <StockSheet />
+      ) : (
+        <>
+          <div className="admin-toolbar">
+            <div className="search-input">
+              <Search size={17} />
+              <input
+                aria-label="Search inventory"
+                placeholder={
+                  tab === 'stock' ? 'Search code or model' : 'Search code, model or reason'
+                }
+                value={q}
+                onChange={(event) => setQ(event.target.value)}
+              />
+            </div>
+            {tab === 'stock' && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={low}
+                  onChange={(event) => {
+                    setLow(event.target.checked);
+                    setOffset(0);
+                  }}
+                />
+                Low stock only
+              </label>
+            )}
+          </div>
+          <div className="panel table-panel">
+            <div className="table-wrap">
+              {tab === 'stock' ? (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Model</th>
+                      <th>Website stock</th>
+                      <th>Alert threshold</th>
+                      <th>Adjust</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {products.data?.items.map((product) => (
+                      <StockRow
+                        key={product.id}
+                        product={product}
+                        onAdjust={() => setAdjusting(product)}
+                        onSerials={() => setSerials(product)}
+                        onSaved={products.reload}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>When (IST)</th>
+                      <th>Model</th>
+                      <th>Before → After</th>
+                      <th>Reason</th>
+                      <th>Who</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {movements.data?.items.map((movement) => (
+                      <tr key={movement.id}>
+                        <td>{dateTime(movement.at)}</td>
+                        <td>{movement.name}</td>
+                        <td>
+                          <b>{movement.before}</b> →{' '}
+                          <b className={movement.after < movement.before ? 'red' : 'saving'}>
+                            {movement.after}
+                          </b>
+                        </td>
+                        <td>{movement.reason}</td>
+                        <td>{movement.actor}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            {(tab === 'stock' ? products : movements).loading && <p className="muted">Loading…</p>}
+            {(tab === 'stock' ? products.error : movements.error) && (
+              <Empty
+                title="This list could not be loaded"
+                detail={(tab === 'stock' ? products.error : movements.error)!.message}
+              />
+            )}
+            {tab === 'stock' && products.data && !products.data.items.length && (
+              <Empty title="Nothing matches this search" />
+            )}
+            {tab === 'log' && movements.data && !movements.data.items.length && (
+              <Empty title="No stock movements yet" />
+            )}
+          </div>
+          {tab === 'stock' && total > pageSize && (
+            <div className="cr-pager">
+              <button
+                className="btn btn-small"
+                disabled={offset === 0}
+                onClick={() => setOffset(Math.max(0, offset - pageSize))}
+              >
+                <ArrowLeft size={15} /> Previous
+              </button>
+              <span>
+                {offset + 1}–{Math.min(offset + pageSize, total)} of {total}
+              </span>
+              <button
+                className="btn btn-small"
+                disabled={offset + pageSize >= total}
+                onClick={() => setOffset(offset + pageSize)}
+              >
+                Next <ArrowRight size={15} />
+              </button>
+            </div>
           )}
-        </div>
-        {(tab === 'stock' ? products : movements).loading && <p className="muted">Loading…</p>}
-        {(tab === 'stock' ? products.error : movements.error) && (
-          <Empty
-            title="This list could not be loaded"
-            detail={(tab === 'stock' ? products.error : movements.error)!.message}
-          />
-        )}
-        {tab === 'stock' && products.data && !products.data.items.length && (
-          <Empty title="Nothing matches this search" />
-        )}
-        {tab === 'log' && movements.data && !movements.data.items.length && (
-          <Empty title="No stock movements yet" />
-        )}
-      </div>
-      {tab === 'stock' && total > pageSize && (
-        <div className="cr-pager">
-          <button
-            className="btn btn-small"
-            disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - pageSize))}
-          >
-            <ArrowLeft size={15} /> Previous
-          </button>
-          <span>
-            {offset + 1}–{Math.min(offset + pageSize, total)} of {total}
-          </span>
-          <button
-            className="btn btn-small"
-            disabled={offset + pageSize >= total}
-            onClick={() => setOffset(offset + pageSize)}
-          >
-            Next <ArrowRight size={15} />
-          </button>
-        </div>
+        </>
       )}
       {adjusting && (
         <AdjustDialog
@@ -234,7 +250,6 @@ function StockRow({
   const low = product.available <= product.lowStockThreshold;
   return (
     <tr>
-      <td>{product.sku}</td>
       <td>
         <b>{product.name}</b>
         <small>

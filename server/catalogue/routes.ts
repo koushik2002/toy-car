@@ -45,6 +45,7 @@ export function product(row: Row) {
   return {
     id: row.id,
     sku: row.sku,
+    code: row.code,
     name: row.name,
     brand: row.brand,
     series: row.series,
@@ -62,12 +63,16 @@ export function product(row: Row) {
     variantLabel: row.variant_label,
     requiresReview: row.requires_review ?? false,
     images: row.images || [],
+    // Shown to shoppers as "At event" while the website has none left.
+    atEvent: row.at_event ?? null,
     createdAt: row.created_at,
   };
 }
 
 export const productColumns = `p.*, COALESCE((SELECT jsonb_agg(jsonb_build_object('slot',i.slot,'url',i.url,'alt',i.alt) ORDER BY i.slot)
-  FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images`;
+  FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images,
+  (SELECT e.name FROM event_stock es JOIN events e ON e.id=es.event_id
+    WHERE es.product_id=p.id AND es.quantity>0 AND e.status<>'closed' ORDER BY e.starts_on LIMIT 1) AS at_event`;
 
 export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) {
   app.get<{ Querystring: Filters }>(

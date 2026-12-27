@@ -44,9 +44,14 @@ export async function confirmPaidOrder(
        VALUES($1,$2,$3,$4,$5,'captured',$6,now()) ON CONFLICT(source_key) DO NOTHING`,
       [randomUUID(), order.id, provider, paymentId, order.total_paise, sourceKey],
     );
+  // Each piece keeps what it sold for online: its price less its share of any voucher.
   await client.query(
-    `UPDATE inventory_units SET state='sold',sold_at=now()
-      WHERE sale_reference=$1 AND state='reserved'`,
+    `UPDATE inventory_units u SET state='sold',sold_at=now(),sold_via='website',
+       sold_price_paise=(SELECT round(oi.unit_price_paise * (o.subtotal_paise - o.voucher_discount_paise)::numeric
+                           / GREATEST(o.subtotal_paise, 1))
+                           FROM commerce_order_items oi JOIN commerce_orders o ON o.id=oi.order_id
+                          WHERE oi.order_id=$1::uuid AND oi.product_id=u.product_id LIMIT 1)
+      WHERE u.sale_reference=$1::text AND u.state='reserved'`,
     [order.id],
   );
   await client.query(

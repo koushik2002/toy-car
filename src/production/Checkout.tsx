@@ -32,7 +32,11 @@ type RazorpayOptions = {
   order_id: string;
   prefill: { name: string; email: string; contact: string };
   notes: { local_order_id: string };
-  handler: () => void;
+  handler: (response: {
+    razorpay_payment_id: string;
+    razorpay_order_id: string;
+    razorpay_signature: string;
+  }) => void;
   modal: { ondismiss: () => void };
   theme: { color: string };
 };
@@ -282,9 +286,25 @@ export function CheckoutPage() {
         order_id: result.providerOrderId,
         prefill: { name: payload.recipientName, email: user!.email, contact: payload.phone },
         notes: { local_order_id: result.orderId },
-        handler: () => {
+        handler: (response) => {
           cart.clear();
-          navigate(`/account/orders/${result.orderId}?payment=submitted`);
+          setStatus('Payment received. Confirming your order…');
+          // Confirm straight away instead of waiting for Razorpay's notification. If this call
+          // fails, the notification still confirms the order; the customer never pays twice.
+          void mutate<{ status: string }>(
+            `/checkout/orders/${result.orderId}/confirm`,
+            {
+              paymentId: response.razorpay_payment_id,
+              providerOrderId: response.razorpay_order_id,
+              signature: response.razorpay_signature,
+            },
+            csrfToken,
+          )
+            .then(
+              (confirmed) => (confirmed.status === 'paid' ? 'confirmed' : 'submitted'),
+              () => 'submitted',
+            )
+            .then((payment) => navigate(`/account/orders/${result.orderId}?payment=${payment}`));
         },
         modal: {
           ondismiss: () => {
@@ -297,6 +317,9 @@ export function CheckoutPage() {
         theme: { color: '#ef3340' },
       }).open();
     } catch (error) {
+      // The server released that attempt; the next try must be a new checkout.
+      if (error instanceof ApiError && error.code === 'CHECKOUT_RESTART')
+        checkoutKey.current = crypto.randomUUID();
       setFailure((error as Error).message);
       setStatus('');
       setBusy(false);

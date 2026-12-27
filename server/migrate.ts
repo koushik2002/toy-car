@@ -26,6 +26,20 @@ const migrations = [
   new URL('./commerce/010_end_to_end.sql', import.meta.url),
   new URL('./billing/002_seller_portal.sql', import.meta.url),
   new URL('./billing/003_test_payment_snapshot.sql', import.meta.url),
+  new URL('./commerce/011_payment_reviews.sql', import.meta.url),
+  new URL('./catalogue/006_scan_codes.sql', import.meta.url),
+  new URL('./catalogue/007_catalogue_grid.sql', import.meta.url),
+  new URL('./billing/004_split_payments_drafts.sql', import.meta.url),
+  new URL('./events/001_events.sql', import.meta.url),
+  new URL('./purchases/001_purchases.sql', import.meta.url),
+  new URL('./billing/005_bill_edits.sql', import.meta.url),
+  new URL('./events/002_event_announcement.sql', import.meta.url),
+  new URL('./purchases/002_stock_in.sql', import.meta.url),
+  new URL('./catalogue/008_stock_sheet.sql', import.meta.url),
+  new URL('./catalogue/009_label_templates.sql', import.meta.url),
+  new URL('./billing/006_billing_desk.sql', import.meta.url),
+  new URL('./events/003_event_times.sql', import.meta.url),
+  new URL('./catalogue/010_piece_skus.sql', import.meta.url),
 ];
 
 export async function migrate(pool: pg.Pool) {

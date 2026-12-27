@@ -774,117 +774,6 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     ).toBe(400);
   });
 
-  it('imports rupee prices with opening stock and exports a spreadsheet-safe CSV', async () => {
-    const admin = await account('admin');
-    const series = `Import ${randomUUID().slice(0, 6)}`;
-    const csv = [
-      'name,brand,series,price,mrp,stock,rare,offer,serial_tracking,low_stock_threshold',
-      `Mustang,Hot Wheels,${series},"₹1,249.50",1499,3,yes,Starter Garage,yes,2`,
-      `"=HYPERLINK(""x"")",Hot Wheels,${series},249,349,0,no,,no,`,
-    ].join('\n');
-    const staged = await app.inject({
-      method: 'POST',
-      url: '/api/admin/imports',
-      headers: admin.headers,
-      payload: { csv },
-    });
-    expect(staged.statusCode).toBe(201);
-    expect(staged.json().errorCount).toBe(0);
-    expect(staged.json().preview[0]).toMatchObject({ pricePaise: 124950, stock: 3 });
-    expect(
-      (
-        await app.inject({
-          method: 'POST',
-          url: `/api/admin/imports/${staged.json().jobId}/commit`,
-          headers: admin.headers,
-        })
-      ).statusCode,
-    ).toBe(200);
-    const product = await pool.query<{
-      id: string;
-      available: number;
-      rare: boolean;
-      offer: string;
-      low_stock_threshold: number;
-    }>(
-      'SELECT id,available,rare,offer,low_stock_threshold FROM catalogue_products WHERE series=$1 AND name=$2',
-      [series, 'Mustang'],
-    );
-    expect(product.rows[0]).toMatchObject({
-      available: 3,
-      rare: true,
-      offer: 'Starter Garage',
-      low_stock_threshold: 2,
-    });
-    const units = await pool.query('SELECT 1 FROM inventory_units WHERE product_id=$1', [
-      product.rows[0].id,
-    ]);
-    expect(units.rowCount).toBe(3);
-    const imported = await pool.query<{ sku: string }>(
-      'SELECT sku FROM catalogue_products WHERE id=$1',
-      [product.rows[0].id],
-    );
-    const updateCsv = [
-      'sku,name,brand,series,price,mrp,stock,serial_tracking,variant_group,variant_label',
-      `${imported.rows[0].sku},,Hot Wheels,${series},1299.50,1499,4,yes,mustang-colours,Red`,
-    ].join('\n');
-    const updateStage = await app.inject({
-      method: 'POST',
-      url: '/api/admin/imports',
-      headers: admin.headers,
-      payload: { csv: updateCsv },
-    });
-    expect(updateStage.json().preview[0]).toMatchObject({
-      action: 'update',
-      name: '(Admin review required)',
-      errors: [],
-    });
-    const updateCommit = await app.inject({
-      method: 'POST',
-      url: `/api/admin/imports/${updateStage.json().jobId}/commit`,
-      headers: admin.headers,
-    });
-    expect(updateCommit.json()).toMatchObject({
-      status: 'committed',
-      summary: { update: 1 },
-    });
-    const updated = await pool.query(
-      'SELECT name,available,requires_review,variant_group,variant_label FROM catalogue_products WHERE id=$1',
-      [product.rows[0].id],
-    );
-    expect(updated.rows[0]).toMatchObject({
-      name: 'IMPORT-ROW-2',
-      available: 4,
-      requires_review: true,
-      variant_group: 'mustang-colours',
-      variant_label: 'Red',
-    });
-    expect(
-      (
-        await app.inject({
-          method: 'POST',
-          url: `/api/admin/products/${product.rows[0].id}/publish`,
-          headers: admin.headers,
-        })
-      ).json().error.code,
-    ).toBe('REVIEW_REQUIRED');
-    const bad = await app.inject({
-      method: 'POST',
-      url: '/api/admin/imports',
-      headers: admin.headers,
-      payload: { csv: `name,brand,series,price,mrp\nCar,Brand,${series},abc,10` },
-    });
-    expect(bad.json().preview[0].errors.join(' ')).toContain('rupee amount');
-    const exported = await app.inject({
-      method: 'GET',
-      url: `/api/admin/products/export.csv?q=${encodeURIComponent('HYPERLINK')}`,
-      headers: admin.headers,
-    });
-    expect(exported.headers['content-type']).toContain('text/csv');
-    expect(exported.body).toContain(`"'=HYPERLINK(""x"")"`);
-    expect(exported.body.split('\r\n')[0]).toContain('price,mrp,stock');
-  });
-
   it('issues counter bills with address, payment, shipping and limits seller extras', async () => {
     const seller = await account('seller');
     const admin = await account('super_admin');
@@ -1027,7 +916,7 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     expect(lookup.json().items[0]).toMatchObject({
       id: productId,
       sku,
-      barcode: sku,
+      barcode: expect.stringMatching(/^M\d{6}$/),
       pricePaise: 100000,
       available: 3,
     });

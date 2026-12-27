@@ -1,39 +1,14 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Barcode,
-  Download,
-  FileSpreadsheet,
-  Pencil,
-  Plus,
-  Search,
-  Upload,
-} from 'lucide-react';
-import { apiBase, money, mutate, request, send, type CatalogueProduct } from '../api';
-import { Badge, Empty, Modal, Photo, useUI } from '../ui';
+import { ArrowRight, Barcode, Plus, Search } from 'lucide-react';
+import { apiBase, mutate, request, send, type CatalogueProduct } from '../api';
+import { Badge, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import { CatalogueGrid } from './CatalogueGrid';
 
 export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
 type ProductList = { items: AdminProduct[]; total: number; brands: string[] };
-type ImportPreview = {
-  jobId: string;
-  rowCount: number;
-  errorCount: number;
-  preview: {
-    rowNumber: number;
-    action: 'create' | 'update' | 'invalid';
-    name: string;
-    sku: string;
-    brand: string;
-    series: string;
-    pricePaise: number;
-    stock: number;
-    errors: string[];
-  }[];
-};
 
 export const scales = ['1:64', '1:43', '1:32', '1:24', '1:18'];
 export const conditions = ['New', 'Pre-owned', 'Card damaged'];
@@ -45,55 +20,6 @@ export const viewNames = [
   'Right side / detail',
   'Top / interior',
 ];
-const pageSize = 25;
-const templateColumns = [
-  'name',
-  'brand',
-  'series',
-  'manufacture_year',
-  'scale',
-  'condition',
-  'price',
-  'mrp',
-  'stock',
-  'low_stock_threshold',
-  'rare',
-  'offer',
-  'serial_tracking',
-  'variant_group',
-  'variant_label',
-  'description',
-  'sku',
-];
-
-function downloadTemplate() {
-  const example = [
-    'Nissan Skyline GT-R (R34)',
-    'Hot Wheels',
-    'Mainline',
-    '2024',
-    '1:64',
-    'New',
-    '249',
-    '349',
-    '8',
-    '3',
-    'no',
-    'Starter Garage',
-    'no',
-    'hot-wheels-r34',
-    'Blue / Mainline',
-    'Detailed diecast body with real rider tyres.',
-    '',
-  ];
-  const csv = `${templateColumns.join(',')}\r\n${example.map((v) => `"${v}"`).join(',')}\r\n`;
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob(['﻿', csv], { type: 'text/csv' }));
-  link.download = 'tiny-kars-product-template.csv';
-  link.click();
-  URL.revokeObjectURL(link.href);
-}
-
 export function ProductsPage() {
   const ui = useUI();
   const { csrfToken } = useRole();
@@ -102,13 +28,10 @@ export function ProductsPage() {
   const [brand, setBrand] = useState('');
   const [status, setStatus] = useState('');
   const [lowStock, setLowStock] = useState(false);
-  const [offset, setOffset] = useState(0);
   const [editing, setEditing] = useState<AdminProduct | 'new' | null>(null);
-  const [importing, setImporting] = useState(false);
   useEffect(() => {
     const id = setTimeout(() => {
       setSearch(q.trim());
-      setOffset(0);
     }, 300);
     return () => clearTimeout(id);
   }, [q]);
@@ -117,13 +40,19 @@ export function ProductsPage() {
   if (brand) filters.set('brand', brand);
   if (status) filters.set('status', status);
   if (lowStock) filters.set('lowStock', 'true');
-  const list = useResource<ProductList>(
-    `/admin/products?${filters}&limit=${pageSize}&offset=${offset}`,
-  );
-  const items = list.data?.items || [];
-  const total = list.data?.total || 0;
+  // Brand names for the filter and the editor's suggestions.
+  const list = useResource<ProductList>('/admin/products?limit=1');
+  const [reloadKey, setReloadKey] = useState(0);
+  const reload = () => setReloadKey((value) => value + 1);
 
-  async function quickToggle(product: AdminProduct) {
+  async function open(id: string) {
+    await ui.run(async () => {
+      const result = await request<{ product: AdminProduct }>(`/admin/products/${id}`);
+      setEditing(result.product);
+    });
+  }
+
+  async function quickToggle(product: { id: string; name: string; published: boolean }) {
     if (
       await ui.run(
         () =>
@@ -135,18 +64,26 @@ export function ProductsPage() {
         product.published ? `${product.name} is hidden from shoppers.` : `${product.name} is live.`,
       )
     )
-      list.reload();
+      reload();
   }
 
   return (
     <>
-      <PageHeading title="THE COLLECTIBLES." />
+      <PageHeading title="PRODUCTS.">
+        <button className="btn btn-primary btn-small" onClick={() => setEditing('new')}>
+          <Plus size={16} /> Add model
+        </button>
+      </PageHeading>
+      <p className="muted">
+        What shoppers see on the website, one listing per model. A model goes live once its five
+        photos are added and it is published. Each piece&rsquo;s SKU is on the stock sheet.
+      </p>
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />
           <input
             aria-label="Search products"
-            placeholder="Search name, code or brand"
+            placeholder="Search name or brand"
             value={q}
             onChange={(event) => setQ(event.target.value)}
           />
@@ -156,7 +93,6 @@ export function ProductsPage() {
           value={brand}
           onChange={(event) => {
             setBrand(event.target.value);
-            setOffset(0);
           }}
         >
           <option value="">All brands</option>
@@ -169,7 +105,6 @@ export function ProductsPage() {
           value={status}
           onChange={(event) => {
             setStatus(event.target.value);
-            setOffset(0);
           }}
         >
           <option value="">Live and drafts</option>
@@ -182,182 +117,23 @@ export function ProductsPage() {
             checked={lowStock}
             onChange={(event) => {
               setLowStock(event.target.checked);
-              setOffset(0);
             }}
           />
           Low stock only
         </label>
       </div>
-      <div className="admin-toolbar cr-actions">
-        <a className="btn btn-small" href={`${apiBase}/admin/products/export.csv?${filters}`}>
-          <Download size={15} /> Export CSV
-        </a>
-        <button className="btn btn-small" onClick={downloadTemplate}>
-          <FileSpreadsheet size={15} /> Download template
-        </button>
-        <button className="btn btn-small" onClick={() => setImporting(true)}>
-          <Upload size={15} /> Import CSV
-        </button>
-        <Link className="btn btn-small" to="/admin/labels">
-          <Barcode size={15} /> Print labels
-        </Link>
-        <button className="btn btn-primary btn-small" onClick={() => setEditing('new')}>
-          <Plus size={16} /> Add model
-        </button>
-      </div>
-      <p className="muted" role="status">
-        {list.loading
-          ? 'Loading models…'
-          : `${total} models · A model goes live once all five photos are added and it is published.`}
-      </p>
-      <div className="panel table-panel">
-        {list.error ? (
-          <Empty title="Products could not be loaded" detail={list.error.message}>
-            <button className="btn" onClick={list.reload}>
-              Try again
-            </button>
-          </Empty>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Collectible</th>
-                  <th>Code</th>
-                  <th>Brand / series</th>
-                  <th>Scale</th>
-                  <th>Price</th>
-                  <th>Stock</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((product) => {
-                  const low = product.available <= product.lowStockThreshold;
-                  return (
-                    <tr key={product.id}>
-                      <td>
-                        <div className="table-product">
-                          <Photo url={product.images[0]?.url} alt="" />
-                          <span>
-                            <b>{product.name}</b>
-                            <small>
-                              {product.condition}
-                              {product.rare ? ' · ✦ Rare' : ''} · {product.images.length}/5 photos
-                            </small>
-                          </span>
-                        </div>
-                      </td>
-                      <td>{product.sku}</td>
-                      <td>
-                        {product.brand}
-                        <small>{product.series}</small>
-                      </td>
-                      <td>{product.scale || '—'}</td>
-                      <td>{money(product.pricePaise)}</td>
-                      <td>
-                        <span className={low ? 'low' : ''}>
-                          {product.available}
-                          {product.available === 0 ? ' · Sold out' : low ? ' · Low' : ''}
-                        </span>
-                      </td>
-                      <td>
-                        <Badge
-                          status={product.published ? 'live' : 'draft'}
-                          label={
-                            product.requiresReview
-                              ? 'Needs name review'
-                              : product.published
-                                ? 'Live'
-                                : 'Draft'
-                          }
-                        />
-                      </td>
-                      <td>
-                        <div className="table-actions">
-                          <button
-                            className="icon-btn"
-                            aria-label={`Edit ${product.name}`}
-                            onClick={() => setEditing(product)}
-                          >
-                            <Pencil size={16} />
-                          </button>
-                          <a
-                            className="icon-btn"
-                            aria-label={`Print barcode for ${product.name}`}
-                            href={`${apiBase}/admin/products/${product.id}/label.svg`}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            <Barcode size={16} />
-                          </a>
-                          <button
-                            className="btn btn-small"
-                            disabled={
-                              !product.published &&
-                              (product.images.length < 5 || product.requiresReview)
-                            }
-                            title={
-                              !product.published && product.requiresReview
-                                ? 'Replace the temporary import identifier first'
-                                : !product.published && product.images.length < 5
-                                  ? 'Add all five photos first'
-                                  : undefined
-                            }
-                            onClick={() => void quickToggle(product)}
-                          >
-                            {product.published ? 'Archive' : 'Publish'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {!list.loading && !list.error && !items.length && (
-          <Empty title="No models match your search" detail="Clear a filter or add a model." />
-        )}
-      </div>
-      {total > pageSize && (
-        <div className="cr-pager">
-          <button
-            className="btn btn-small"
-            disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - pageSize))}
-          >
-            <ArrowLeft size={15} /> Previous
-          </button>
-          <span>
-            {offset + 1}–{Math.min(offset + pageSize, total)} of {total}
-          </span>
-          <button
-            className="btn btn-small"
-            disabled={offset + pageSize >= total}
-            onClick={() => setOffset(offset + pageSize)}
-          >
-            Next <ArrowRight size={15} />
-          </button>
-        </div>
-      )}
+      <CatalogueGrid
+        query={filters.toString()}
+        reloadKey={reloadKey}
+        onOpen={(id) => void open(id)}
+        onToggle={(row) => void quickToggle(row)}
+      />
       {editing && (
         <ProductEditor
           product={editing === 'new' ? null : editing}
           brands={list.data?.brands || []}
           onClose={() => setEditing(null)}
-          onSaved={list.reload}
-        />
-      )}
-      {importing && (
-        <ImportDialog
-          onClose={() => setImporting(false)}
-          onDone={() => {
-            setImporting(false);
-            list.reload();
-          }}
+          onSaved={reload}
         />
       )}
     </>
@@ -546,7 +322,7 @@ function ProductEditor({
               label={product.published ? 'Live' : 'Draft'}
             />
             <span>
-              {product.sku} · {product.available} in stock
+              {product.available} piece{product.available === 1 ? '' : 's'} in stock
             </span>
             <a
               className="text-link"
@@ -790,126 +566,6 @@ function ProductEditor({
         </section>
       ) : (
         <p className="muted">Photos and stock are added after the draft is created.</p>
-      )}
-    </Modal>
-  );
-}
-
-function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const ui = useUI();
-  const { csrfToken } = useRole();
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  async function stage(file: File) {
-    setError('');
-    if (file.size > 900 * 1024) {
-      setError('Choose a CSV under 900 KB, or split the catalogue into several files.');
-      return;
-    }
-    setBusy(true);
-    try {
-      setPreview(
-        await mutate<ImportPreview>('/admin/imports', { csv: await file.text() }, csrfToken),
-      );
-    } catch (reason) {
-      setError((reason as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function commit() {
-    if (!preview) return;
-    setBusy(true);
-    if (
-      await ui.run(
-        () => mutate(`/admin/imports/${preview.jobId}/commit`, {}, csrfToken),
-        `${preview.rowCount} models imported as drafts. Add photos, then publish.`,
-      )
-    )
-      onDone();
-    setBusy(false);
-  }
-
-  return (
-    <Modal title="Import products from CSV" onClose={onClose} className="wide-modal">
-      <p>
-        Use the template columns. Prices are in rupees. Products without a code get one from their
-        series number. Imported models stay drafts until their five photos are added.
-      </p>
-      <label className="upload-label">
-        Choose CSV file
-        <input
-          type="file"
-          accept=".csv,text/csv"
-          disabled={busy}
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.target.value = '';
-            if (file) void stage(file);
-          }}
-        />
-      </label>
-      {error && (
-        <p className="form-error" role="alert">
-          {error}
-        </p>
-      )}
-      {preview && (
-        <>
-          <p role="status">
-            <b>{preview.rowCount} rows</b> ·{' '}
-            {preview.errorCount ? (
-              <span className="red">{preview.errorCount} need fixing before import</span>
-            ) : (
-              <span className="saving">ready to import</span>
-            )}
-            {preview.rowCount > preview.preview.length &&
-              ` · showing the first ${preview.preview.length}`}
-          </p>
-          <div className="table-wrap cr-import-table">
-            <table>
-              <thead>
-                <tr>
-                  <th>Row</th>
-                  <th>Model</th>
-                  <th>Brand / series</th>
-                  <th>Price</th>
-                  <th>Stock</th>
-                  <th>Code</th>
-                  <th>Action</th>
-                  <th>Problems</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.preview.map((row) => (
-                  <tr key={row.rowNumber} className={row.errors.length ? 'cr-row-error' : ''}>
-                    <td>{row.rowNumber}</td>
-                    <td>{row.name || '—'}</td>
-                    <td>
-                      {row.brand}
-                      <small>{row.series}</small>
-                    </td>
-                    <td>{row.pricePaise !== undefined ? money(row.pricePaise) : '—'}</td>
-                    <td>{row.stock ?? 0}</td>
-                    <td>{row.sku}</td>
-                    <td>{row.action}</td>
-                    <td>{row.errors.length ? row.errors.join(' ') : '✓'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <button
-            className="btn btn-primary full"
-            disabled={busy || preview.errorCount > 0}
-            onClick={() => void commit()}
-          >
-            Import {preview.rowCount} models <ArrowRight size={17} />
-          </button>
-        </>
       )}
     </Modal>
   );

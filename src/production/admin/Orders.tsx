@@ -65,7 +65,7 @@ export function OrdersPage() {
   const items = orders.data?.items || [];
   return (
     <>
-      <PageHeading title="THE ORDER LINEUP." />
+      <PageHeading title="ORDERS & DELIVERY." />
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />

@@ -32,7 +32,7 @@ export function AuditLogsPage() {
   );
   return (
     <>
-      <PageHeading title="EVERY ADMIN ACTION, ACCOUNTED FOR." />
+      <PageHeading title="AUDIT LOGS." />
       <div className="admin-toolbar">
         <div className="search-input">
           <Search size={17} />

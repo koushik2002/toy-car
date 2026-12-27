@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Barcode,
   Boxes,
+  CalendarDays,
   CircleDot,
   LayoutDashboard,
   Package,
@@ -13,6 +14,7 @@ import {
   ScrollText,
   ShoppingBag,
   Tags,
+  Truck,
   Users,
   Wallet,
   type LucideIcon,
@@ -23,20 +25,47 @@ import { useRole } from './shared';
 
 type Role = 'seller' | 'staff' | 'admin' | 'super_admin';
 const managers: Role[] = ['admin', 'super_admin'];
-const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][] = [
-  ['', 'Dashboard', LayoutDashboard, managers],
-  ['products', 'Products', Package, managers],
-  ['inventory', 'Inventory', Boxes, managers],
-  ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
-  ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
-  ['customers', 'Collectors', Users, managers],
-  ['offers', 'Offers & shipping', Tags, managers],
-  ['finance', 'Loyalty & refunds', Wallet, managers],
-  ['tally', 'Tally sync', RefreshCw, managers],
-  ['labels', 'Barcode labels', Barcode, managers],
-  ['audit', 'Audit logs', ScrollText, managers],
-  ['team', 'Team & codes', ShieldCheck, ['super_admin']],
+/** The menu, grouped by the job at hand (client review, 27 Dec 2026). */
+const groups: [
+  group: string,
+  items: [path: string, label: string, Icon: LucideIcon, roles: Role[]][],
+][] = [
+  ['', [['', 'Dashboard', LayoutDashboard, managers]]],
+  [
+    'Sell',
+    [
+      ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
+      ['events', 'Events', CalendarDays, ['seller', 'staff', ...managers]],
+    ],
+  ],
+  [
+    'Stock',
+    [
+      ['purchases', 'Stock in', Truck, managers],
+      ['inventory', 'Stock sheet', Boxes, managers],
+      ['labels', 'Labels', Barcode, managers],
+    ],
+  ],
+  [
+    'Website',
+    [
+      ['products', 'Products', Package, managers],
+      ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
+      ['offers', 'Offers & shipping', Tags, managers],
+      ['customers', 'Collectors', Users, managers],
+    ],
+  ],
+  [
+    'Admin',
+    [
+      ['finance', 'Loyalty & refunds', Wallet, managers],
+      ['tally', 'Tally sync', RefreshCw, managers],
+      ['audit', 'Audit logs', ScrollText, managers],
+      ['team', 'Team & codes', ShieldCheck, ['super_admin']],
+    ],
+  ],
 ];
+const sections = groups.flatMap(([, items]) => items);
 const homeFor: Record<Role, string> = {
   seller: '/admin/billing',
   staff: '/admin/orders',
@@ -79,7 +108,6 @@ export function AdminLayout() {
   const section = location.pathname.split('/')[2] || '';
   const current = sections.find(([path]) => path === section);
   if (current && !current[3].includes(teamRole)) return <Navigate replace to={homeFor[teamRole]} />;
-  const visible = sections.filter(([, , , roles]) => roles.includes(teamRole));
 
   return (
     <div className="container admin-layout">
@@ -94,26 +122,37 @@ export function AdminLayout() {
           </div>
         </div>
         <nav aria-label="Control room navigation">
-          {visible.map(([path, label, Icon]) => {
-            const count =
-              path === 'tally'
-                ? counts?.failedTallyJobs
-                : path === 'orders'
-                  ? counts?.openRequests
-                  : 0;
+          {groups.map(([group, items]) => {
+            const mine = items.filter(([, , , roles]) => roles.includes(teamRole));
+            if (!mine.length) return null;
             return (
-              <NavLink end={!path} key={path} to={`/admin${path ? `/${path}` : ''}`}>
-                <Icon size={18} />
-                {label}
-                {!!count && (
-                  <span
-                    className="admin-nav-count"
-                    aria-label={path === 'tally' ? `${count} failed` : `${count} open requests`}
-                  >
-                    {count}
-                  </span>
-                )}
-              </NavLink>
+              <div className="admin-nav-group" key={group || 'home'}>
+                {group && <p className="admin-nav-heading">{group}</p>}
+                {mine.map(([path, label, Icon]) => {
+                  const count =
+                    path === 'tally'
+                      ? counts?.failedTallyJobs
+                      : path === 'orders'
+                        ? counts?.openRequests
+                        : 0;
+                  return (
+                    <NavLink end={!path} key={path} to={`/admin${path ? `/${path}` : ''}`}>
+                      <Icon size={18} />
+                      {label}
+                      {!!count && (
+                        <span
+                          className="admin-nav-count"
+                          aria-label={
+                            path === 'tally' ? `${count} failed` : `${count} open requests`
+                          }
+                        >
+                          {count}
+                        </span>
+                      )}
+                    </NavLink>
+                  );
+                })}
+              </div>
             );
           })}
         </nav>

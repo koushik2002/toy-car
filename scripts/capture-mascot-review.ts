@@ -45,13 +45,7 @@ async function capture(name: string, viewport: { width: number; height: number }
   await account.goto(`${baseUrl}/account`, { waitUntil: 'networkidle' });
   await verify(account, '.account-mascot', `${output}/account-${name}.png`);
   await customerContext.close();
-
-  const sellerContext: BrowserContext = await browser.newContext({ viewport });
-  const billing = await sellerContext.newPage();
-  await login(billing, 'seller@tinykars.local');
-  await billing.goto(`${baseUrl}/admin/billing`, { waitUntil: 'networkidle' });
-  await verify(billing, '.billing-mascot', `${output}/billing-${name}.png`);
-  await sellerContext.close();
+  // The billing desk no longer shows the mascot: staff screens keep to the work.
 }
 
 try {
