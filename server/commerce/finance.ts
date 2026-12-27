@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
 import type { ServerConfig } from '../config.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
-import { RazorpayClient, type RazorpayRefund } from './razorpay.js';
+import { RazorpayClient } from './razorpay.js';
 
 type LoyaltyPolicy = {
   id: string;
@@ -39,116 +39,6 @@ const idParams = {
   required: ['id'],
   properties: { id: { type: 'string', format: 'uuid' } },
 } as const;
-
-type RefundSettlement = {
-  orderId: string;
-  customerId: string;
-  refundId: string;
-  actorId: string;
-  note: string;
-};
-
-/** How long a source refund may stay unconfirmed before Refresh treats it as never sent. */
-export const unconfirmedRefundGraceMs = 10 * 60 * 1000;
-
-/** Razorpay receipt derived from the request's idempotency key, identical on every retry. */
-export function refundReceipt(idempotencyKey: string) {
-  return `tk_${idempotencyKey.replaceAll('-', '')}`;
-}
-
-/**
- * Once confirmed refunds cover the whole order: mark it refunded and reverse its loyalty and
- * wallet effects. Every write is keyed by source_key, so repeating it is harmless.
- */
-async function settleFullRefund(client: PoolClient, s: RefundSettlement) {
-  const totals = await client.query<{ refunded: number; total_paise: number }>(
-    `SELECT COALESCE(SUM(r.amount_paise) FILTER (WHERE r.status='succeeded'),0)::integer AS refunded,
-      o.total_paise FROM commerce_orders o LEFT JOIN commerce_refunds r ON r.order_id=o.id
-     WHERE o.id=$1 GROUP BY o.total_paise`,
-    [s.orderId],
-  );
-  if (!totals.rowCount || totals.rows[0].refunded !== totals.rows[0].total_paise) return;
-  await client.query("UPDATE commerce_orders SET status='refunded',updated_at=now() WHERE id=$1", [
-    s.orderId,
-  ]);
-  await client.query(
-    `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
-     VALUES($1,$2,'refunded',$3,$4,$5)
-     ON CONFLICT (source_key) DO NOTHING`,
-    [randomUUID(), s.orderId, s.note, s.actorId, `refund:${s.refundId}`],
-  );
-  const reversals: [kind: string, having: string, reason: string, suffix: string][] = [
-    ['earn', 'SUM(points)>0', 'Reversed after full refund', 'loyalty'],
-    ['redeem', 'SUM(points)<0', 'Restored after full refund', 'redeem'],
-  ];
-  for (const [kind, having, reason, suffix] of reversals)
-    await client.query(
-      `INSERT INTO commerce_loyalty_entries
-        (id,customer_id,order_id,points,kind,reason,source_key,created_by)
-       SELECT $2,$3,$1,-SUM(points)::integer,'reversal',$6,$4,$5
-         FROM commerce_loyalty_entries
-        WHERE order_id=$1 AND kind=$7 HAVING ${having}
-       ON CONFLICT (source_key) DO NOTHING`,
-      [
-        s.orderId,
-        randomUUID(),
-        s.customerId,
-        `refund:${s.refundId}:${suffix}`,
-        s.actorId,
-        reason,
-        kind,
-      ],
-    );
-  await client.query(
-    `INSERT INTO commerce_wallet_entries
-      (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
-     SELECT $2,$3,$1,-SUM(amount_paise)::integer,'reversal','Restored after full refund',$4,$5
-       FROM commerce_wallet_entries
-      WHERE order_id=$1 AND kind='checkout' HAVING SUM(amount_paise)<0
-     ON CONFLICT (source_key) DO NOTHING`,
-    [s.orderId, randomUUID(), s.customerId, `refund:${s.refundId}:wallet`, s.actorId],
-  );
-}
-
-/** Stores Razorpay's answer for a processing refund and settles the order once it succeeded. */
-async function recordProviderRefund(
-  pool: Pool,
-  refundId: string,
-  provider: RazorpayRefund,
-  s: Omit<RefundSettlement, 'refundId'>,
-) {
-  const next =
-    provider.status === 'processed'
-      ? 'succeeded'
-      : provider.status === 'failed'
-        ? 'failed'
-        : 'processing';
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const locked = await client.query<{ status: 'processing' | 'succeeded' | 'failed' }>(
-      'SELECT status FROM commerce_refunds WHERE id=$1 FOR UPDATE',
-      [refundId],
-    );
-    let final = locked.rows[0].status;
-    if (final === 'processing') {
-      await client.query(
-        `UPDATE commerce_refunds SET status=$2,provider_refund_id=COALESCE(provider_refund_id,$3),
-          completed_at=CASE WHEN $2 IN ('succeeded','failed') THEN now() END WHERE id=$1`,
-        [refundId, next, provider.id],
-      );
-      final = next;
-    }
-    if (final === 'succeeded') await settleFullRefund(client, { ...s, refundId });
-    await client.query('COMMIT');
-    return final;
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
-}
 
 export async function registerFinanceRoutes(
   app: FastifyInstance,
@@ -490,16 +380,7 @@ export async function registerFinanceRoutes(
       ]);
       if (!session) return reply;
       const b = request.body;
-      const conflict = () =>
-        fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This refund was already submitted.');
       const client = await pool.connect();
-      let pending: {
-        refundId: string;
-        paymentId: string;
-        keyId: string;
-        keySecret: string;
-        customerId: string;
-      };
       try {
         await client.query('BEGIN');
         const order = await client.query<{
@@ -517,16 +398,6 @@ export async function registerFinanceRoutes(
             httpStatus: 404,
             publicCode: 'ORDER_NOT_FOUND',
           });
-        // A retry waits on the order lock above, so it always sees the first attempt's row here
-        // and never reaches the payment provider a second time.
-        const replay = await client.query(
-          'SELECT 1 FROM commerce_refunds WHERE idempotency_key=$1',
-          [b.idempotencyKey],
-        );
-        if (replay.rowCount) {
-          await client.query('ROLLBACK');
-          return conflict();
-        }
         if (
           !['paid', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'refunded'].includes(
             order.rows[0].status,
@@ -546,23 +417,40 @@ export async function registerFinanceRoutes(
             httpStatus: 409,
             publicCode: 'REFUND_TOO_LARGE',
           });
-        if (
-          b.method === 'source' &&
-          (!order.rows[0].gateway_payment_id || !config.razorpayKeyId || !config.razorpayKeySecret)
-        )
-          throw Object.assign(new Error('Source refunds are not configured.'), {
-            httpStatus: 503,
-            publicCode: 'REFUNDS_NOT_CONFIGURED',
-          });
         const refundId = randomUUID();
-        // Source refunds are recorded as "processing" and committed BEFORE the provider is called,
-        // so a lost response or a failed commit can never leave an unrecorded provider refund.
-        const status = b.method === 'store_credit' ? 'succeeded' : 'processing';
+        let providerRefundId: string | null = null;
+        let status: 'processing' | 'succeeded' | 'failed' = 'succeeded';
+        if (b.method === 'source') {
+          if (
+            !order.rows[0].gateway_payment_id ||
+            !config.razorpayKeyId ||
+            !config.razorpayKeySecret
+          )
+            throw Object.assign(new Error('Source refunds are not configured.'), {
+              httpStatus: 503,
+              publicCode: 'REFUNDS_NOT_CONFIGURED',
+            });
+          const provider = await new RazorpayClient(
+            { keyId: config.razorpayKeyId, keySecret: config.razorpayKeySecret },
+            transport,
+          ).createRefund(
+            order.rows[0].gateway_payment_id,
+            b.amountPaise,
+            `tk_${refundId.replaceAll('-', '')}`,
+          );
+          providerRefundId = provider.id;
+          status =
+            provider.status === 'processed'
+              ? 'succeeded'
+              : provider.status === 'failed'
+                ? 'failed'
+                : 'processing';
+        }
         await client.query(
           `INSERT INTO commerce_refunds
             (id,order_id,customer_id,amount_paise,method,status,reason,provider_refund_id,
              idempotency_key,created_by,completed_at)
-           VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9,CASE WHEN $6='succeeded' THEN now() END)`,
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CASE WHEN $6='succeeded' THEN now() END)`,
           [
             refundId,
             b.orderId,
@@ -571,11 +459,12 @@ export async function registerFinanceRoutes(
             b.method,
             status,
             b.reason.trim(),
+            providerRefundId,
             b.idempotencyKey,
             session.user.id,
           ],
         );
-        if (b.method === 'store_credit') {
+        if (b.method === 'store_credit')
           await client.query(
             `INSERT INTO commerce_wallet_entries
               (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
@@ -590,29 +479,73 @@ export async function registerFinanceRoutes(
               session.user.id,
             ],
           );
-          await settleFullRefund(client, {
-            orderId: b.orderId,
-            customerId: order.rows[0].customer_id,
-            refundId,
-            actorId: session.user.id,
-            note: b.reason.trim(),
-          });
-          await client.query('COMMIT');
-          return reply.code(201).send({
-            refund: { id: refundId, status, method: b.method, providerRefundId: null },
-          });
+        if (
+          status === 'succeeded' &&
+          prior.rows[0].total + b.amountPaise === order.rows[0].total_paise
+        ) {
+          await client.query(
+            "UPDATE commerce_orders SET status='refunded',updated_at=now() WHERE id=$1",
+            [b.orderId],
+          );
+          await client.query(
+            `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
+             VALUES($1,$2,'refunded',$3,$4,$5)`,
+            [randomUUID(), b.orderId, b.reason.trim(), session.user.id, `refund:${refundId}`],
+          );
+          await client.query(
+            `INSERT INTO commerce_loyalty_entries
+              (id,customer_id,order_id,points,kind,reason,source_key,created_by)
+             SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Reversed after full refund',$4,$5
+               FROM commerce_loyalty_entries
+              WHERE order_id=$1 AND kind='earn' HAVING SUM(points)>0
+             ON CONFLICT (source_key) DO NOTHING`,
+            [
+              b.orderId,
+              randomUUID(),
+              order.rows[0].customer_id,
+              `refund:${refundId}:loyalty`,
+              session.user.id,
+            ],
+          );
+          await client.query(
+            `INSERT INTO commerce_loyalty_entries
+              (id,customer_id,order_id,points,kind,reason,source_key,created_by)
+             SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Restored after full refund',$4,$5
+               FROM commerce_loyalty_entries
+              WHERE order_id=$1 AND kind='redeem' HAVING SUM(points)<0
+             ON CONFLICT (source_key) DO NOTHING`,
+            [
+              b.orderId,
+              randomUUID(),
+              order.rows[0].customer_id,
+              `refund:${refundId}:redeem`,
+              session.user.id,
+            ],
+          );
+          await client.query(
+            `INSERT INTO commerce_wallet_entries
+              (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
+             SELECT $2,$3,$1,-SUM(amount_paise)::integer,'reversal','Restored after full refund',$4,$5
+               FROM commerce_wallet_entries
+              WHERE order_id=$1 AND kind='checkout' HAVING SUM(amount_paise)<0
+             ON CONFLICT (source_key) DO NOTHING`,
+            [
+              b.orderId,
+              randomUUID(),
+              order.rows[0].customer_id,
+              `refund:${refundId}:wallet`,
+              session.user.id,
+            ],
+          );
         }
         await client.query('COMMIT');
-        pending = {
-          refundId,
-          paymentId: order.rows[0].gateway_payment_id!,
-          keyId: config.razorpayKeyId!,
-          keySecret: config.razorpayKeySecret!,
-          customerId: order.rows[0].customer_id,
-        };
+        return reply
+          .code(201)
+          .send({ refund: { id: refundId, status, method: b.method, providerRefundId } });
       } catch (error) {
         await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505') return conflict();
+        if ((error as { code?: string }).code === '23505')
+          return fail(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This refund was already submitted.');
         const known = error as Error & { httpStatus?: number; publicCode?: string };
         if (known.httpStatus)
           return fail(reply, known.httpStatus, known.publicCode || 'REFUND_FAILED', known.message);
@@ -626,52 +559,6 @@ export async function registerFinanceRoutes(
       } finally {
         client.release();
       }
-
-      let provider;
-      try {
-        provider = await new RazorpayClient(
-          { keyId: pending.keyId, keySecret: pending.keySecret },
-          transport,
-        ).createRefund(pending.paymentId, b.amountPaise, refundReceipt(b.idempotencyKey));
-      } catch (error) {
-        const providerStatus = (error as { providerStatus?: number }).providerStatus;
-        if (providerStatus && providerStatus >= 400 && providerStatus < 500) {
-          // Razorpay definitely refused it: nothing was refunded, so release the amount.
-          await pool.query(
-            `UPDATE commerce_refunds SET status='failed',completed_at=now()
-              WHERE id=$1 AND status='processing'`,
-            [pending.refundId],
-          );
-          return fail(reply, 502, 'REFUND_REJECTED', 'Razorpay rejected this refund.');
-        }
-        // No answer: the refund may or may not exist at Razorpay. Keep it "processing" so the
-        // amount stays reserved, and let Refresh reconcile it by receipt.
-        request.log.error({ err: error }, 'Refund outcome unknown');
-        return reply.code(202).send({
-          refund: {
-            id: pending.refundId,
-            status: 'processing',
-            method: b.method,
-            providerRefundId: null,
-          },
-          warning:
-            'Razorpay did not confirm this refund. Use Refresh to check it; do not submit a new refund.',
-        });
-      }
-      const outcome = await recordProviderRefund(pool, pending.refundId, provider, {
-        customerId: pending.customerId,
-        orderId: b.orderId,
-        actorId: session.user.id,
-        note: b.reason.trim(),
-      });
-      return reply.code(201).send({
-        refund: {
-          id: pending.refundId,
-          status: outcome,
-          method: b.method,
-          providerRefundId: provider.id,
-        },
-      });
     },
   );
 
@@ -695,35 +582,23 @@ export async function registerFinanceRoutes(
         status: string;
         provider_refund_id: string | null;
         gateway_payment_id: string | null;
-        idempotency_key: string;
-        created_at: Date;
       }>(
         `SELECT r.id,r.order_id,r.customer_id,r.amount_paise,r.method,r.status,
-          r.provider_refund_id,o.gateway_payment_id,r.idempotency_key,r.created_at
+          r.provider_refund_id,o.gateway_payment_id
          FROM commerce_refunds r JOIN commerce_orders o ON o.id=r.order_id WHERE r.id=$1`,
         [request.params.id],
       );
       if (!current.rowCount) return fail(reply, 404, 'REFUND_NOT_FOUND', 'Refund not found.');
       const row = current.rows[0];
-      if (row.method !== 'source' || !row.gateway_payment_id)
+      if (row.method !== 'source' || !row.provider_refund_id || !row.gateway_payment_id)
         return fail(reply, 409, 'REFUND_NOT_REFRESHABLE', 'This is not a source refund.');
-      if (row.status === 'succeeded' || row.status === 'failed')
-        return {
-          refund: { id: row.id, status: row.status, providerRefundId: row.provider_refund_id },
-        };
-      let provider: RazorpayRefund | null;
+      if (row.status === 'succeeded' || row.status === 'failed') return { refund: row };
+      let provider;
       try {
-        const razorpay = new RazorpayClient(
+        provider = await new RazorpayClient(
           { keyId: config.razorpayKeyId, keySecret: config.razorpayKeySecret },
           transport,
-        );
-        // A refund whose provider answer was lost is found again by its deterministic receipt.
-        provider = row.provider_refund_id
-          ? await razorpay.fetchRefund(row.provider_refund_id)
-          : await razorpay.findRefundByReceipt(
-              row.gateway_payment_id,
-              refundReceipt(row.idempotency_key),
-            );
+        ).fetchRefund(row.provider_refund_id);
       } catch (error) {
         request.log.error({ err: error }, 'Refund reconciliation failed');
         return fail(
@@ -733,23 +608,6 @@ export async function registerFinanceRoutes(
           'Refund status is temporarily unavailable.',
         );
       }
-      if (!provider) {
-        // Razorpay answers a refund request within seconds; after this long it never arrived.
-        if (Date.now() - row.created_at.getTime() > unconfirmedRefundGraceMs) {
-          await pool.query(
-            `UPDATE commerce_refunds SET status='failed',completed_at=now()
-              WHERE id=$1 AND status='processing'`,
-            [row.id],
-          );
-          return { refund: { id: row.id, status: 'failed', providerRefundId: null } };
-        }
-        return fail(
-          reply,
-          409,
-          'REFUND_PENDING',
-          'Razorpay has no record of this refund yet. Try Refresh again in a few minutes.',
-        );
-      }
       if (provider.payment_id !== row.gateway_payment_id || provider.amount !== row.amount_paise)
         return fail(
           reply,
@@ -757,13 +615,98 @@ export async function registerFinanceRoutes(
           'REFUND_MISMATCH',
           'Provider refund details require manual review.',
         );
-      const status = await recordProviderRefund(pool, row.id, provider, {
-        orderId: row.order_id,
-        customerId: row.customer_id,
-        actorId: session.user.id,
-        note: 'Source refund confirmed',
-      });
-      return { refund: { id: row.id, status, providerRefundId: provider.id } };
+      const next =
+        provider.status === 'processed'
+          ? 'succeeded'
+          : provider.status === 'failed'
+            ? 'failed'
+            : 'processing';
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const locked = await client.query<{ status: string }>(
+          'SELECT status FROM commerce_refunds WHERE id=$1 FOR UPDATE',
+          [row.id],
+        );
+        if (locked.rows[0].status === 'processing')
+          await client.query(
+            `UPDATE commerce_refunds SET status=$2,
+              completed_at=CASE WHEN $2 IN ('succeeded','failed') THEN now() END WHERE id=$1`,
+            [row.id, next],
+          );
+        if (next === 'succeeded') {
+          const totals = await client.query<{ refunded: number; total_paise: number }>(
+            `SELECT COALESCE(SUM(r.amount_paise) FILTER (WHERE r.status='succeeded'),0)::integer AS refunded,
+              o.total_paise FROM commerce_orders o LEFT JOIN commerce_refunds r ON r.order_id=o.id
+             WHERE o.id=$1 GROUP BY o.total_paise`,
+            [row.order_id],
+          );
+          if (totals.rows[0].refunded === totals.rows[0].total_paise) {
+            await client.query(
+              "UPDATE commerce_orders SET status='refunded',updated_at=now() WHERE id=$1",
+              [row.order_id],
+            );
+            await client.query(
+              `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
+               VALUES($1,$2,'refunded','Source refund confirmed',$3,$4)
+               ON CONFLICT (source_key) DO NOTHING`,
+              [randomUUID(), row.order_id, session.user.id, `refund:${row.id}`],
+            );
+            await client.query(
+              `INSERT INTO commerce_loyalty_entries
+                (id,customer_id,order_id,points,kind,reason,source_key,created_by)
+               SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Reversed after full refund',$4,$5
+                 FROM commerce_loyalty_entries
+                WHERE order_id=$1 AND kind='earn' HAVING SUM(points)>0
+               ON CONFLICT (source_key) DO NOTHING`,
+              [
+                row.order_id,
+                randomUUID(),
+                row.customer_id,
+                `refund:${row.id}:loyalty`,
+                session.user.id,
+              ],
+            );
+            await client.query(
+              `INSERT INTO commerce_loyalty_entries
+                (id,customer_id,order_id,points,kind,reason,source_key,created_by)
+               SELECT $2,$3,$1,-SUM(points)::integer,'reversal','Restored after full refund',$4,$5
+                 FROM commerce_loyalty_entries
+                WHERE order_id=$1 AND kind='redeem' HAVING SUM(points)<0
+               ON CONFLICT (source_key) DO NOTHING`,
+              [
+                row.order_id,
+                randomUUID(),
+                row.customer_id,
+                `refund:${row.id}:redeem`,
+                session.user.id,
+              ],
+            );
+            await client.query(
+              `INSERT INTO commerce_wallet_entries
+                (id,customer_id,order_id,amount_paise,kind,reason,source_key,created_by)
+               SELECT $2,$3,$1,-SUM(amount_paise)::integer,'reversal','Restored after full refund',$4,$5
+                 FROM commerce_wallet_entries
+                WHERE order_id=$1 AND kind='checkout' HAVING SUM(amount_paise)<0
+               ON CONFLICT (source_key) DO NOTHING`,
+              [
+                row.order_id,
+                randomUUID(),
+                row.customer_id,
+                `refund:${row.id}:wallet`,
+                session.user.id,
+              ],
+            );
+          }
+        }
+        await client.query('COMMIT');
+        return { refund: { id: row.id, status: next, providerRefundId: row.provider_refund_id } };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
     },
   );
 }

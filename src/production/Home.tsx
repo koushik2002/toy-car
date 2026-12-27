@@ -15,9 +15,7 @@ import { money, request, type CatalogueProduct, type CatalogueResult } from './a
 import { useSession } from './session';
 import { useCart } from './cart';
 import { ProductCard } from './ProductCard';
-import { useBrowsable, useEventAnnouncement, useOffers, useOverview } from './Layout';
-import { Modal } from './ui';
-import { EventMessage } from './EventMessage';
+import { useBrowsable, useOffers, useOverview } from './Layout';
 
 const tabs = [
   { label: 'Fresh drops', query: 'sort=newest' },
@@ -111,7 +109,6 @@ export function HomePage() {
 
   return (
     <>
-      <EventPopup />
       <section className="hero">
         <img
           className="hero-image"
@@ -422,26 +419,5 @@ export function HomePage() {
         </div>
       </section>
     </>
-  );
-}
-
-/** Once a day per visitor, the event message pops up on the home page during the event. */
-function EventPopup() {
-  const announcement = useEventAnnouncement();
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-  const key = announcement ? `tinykars-event-popup-${announcement.id}-${today}` : '';
-  const [dismissed, setDismissed] = useState(false);
-  if (!announcement || dismissed || localStorage.getItem(key)) return null;
-  const close = () => {
-    localStorage.setItem(key, '1');
-    setDismissed(true);
-  };
-  return (
-    <Modal title={`Tiny Kars at ${announcement.name}`} onClose={close} className="event-popup">
-      <EventMessage event={announcement} />
-      <button type="button" className="btn btn-primary" onClick={close}>
-        Got it
-      </button>
-    </Modal>
   );
 }

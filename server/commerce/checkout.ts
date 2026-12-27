@@ -1,12 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import type { ServerConfig } from '../config.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { configuredPaymentGateway } from './payment-gateway.js';
-import { verifyCheckoutSignature } from './razorpay.js';
-import { reconcileRazorpayPayment } from './webhook.js';
 import { shippingCharge } from './shipping.js';
 
 type CheckoutItem = { productId: string; quantity: number };
@@ -340,95 +338,10 @@ export async function registerCheckoutRoutes(
           .header('Cache-Control', 'no-store')
           .send(checkoutResponse(previous.rows[0], paymentMode, config.razorpayKeyId));
 
-      // Opening the provider payment happens AFTER the reservation commits, so a slow provider
-      // never holds product locks that counter billing and other shoppers are waiting on.
-      const openPayment = async (localOrderId: string, amountPaise: number) => {
-        let providerOrderId: string;
-        try {
-          providerOrderId = (
-            await gateway.createOrder(
-              amountPaise,
-              `tk_${localOrderId.replaceAll('-', '')}`,
-              localOrderId,
-            )
-          ).id;
-        } catch (error) {
-          request.log.error({ err: error }, 'Payment provider could not open a payment');
-          await cancelUnstartedCheckout(pool, localOrderId);
-          return null;
-        }
-        const tx = await pool.connect();
-        try {
-          await tx.query('BEGIN');
-          const result = await tx.query<ExistingOrder>(
-            `UPDATE commerce_orders SET gateway_order_id=$2,updated_at=now()
-              WHERE id=$1 AND status='pending_payment' AND gateway_order_id IS NULL
-              RETURNING id,gateway_order_id,total_paise,subtotal_paise,
-                shipping_paise,discount_paise,voucher_discount_paise,wallet_applied_paise,
-                loyalty_applied_paise,payment_expires_at`,
-            [localOrderId, providerOrderId],
-          );
-          if (result.rowCount)
-            await tx.query(
-              `INSERT INTO commerce_payments
-                (id,order_id,provider,amount_paise,status,source_key)
-               VALUES($1,$2,$3,$4,'pending',$5)
-               ON CONFLICT (source_key) DO NOTHING`,
-              [
-                randomUUID(),
-                localOrderId,
-                gateway.provider,
-                amountPaise,
-                `payment-order:${localOrderId}`,
-              ],
-            );
-          await tx.query('COMMIT');
-          if (result.rowCount) return result.rows[0];
-        } catch (error) {
-          await tx.query('ROLLBACK');
-          throw error;
-        } finally {
-          tx.release();
-        }
-        // A parallel retry opened the payment first, or the order expired meanwhile.
-        const current = await pool.query<ExistingOrder>(
-          `SELECT id,gateway_order_id,total_paise,subtotal_paise,shipping_paise,
-            discount_paise,voucher_discount_paise,wallet_applied_paise,
-            loyalty_applied_paise,payment_expires_at FROM commerce_orders
-           WHERE id=$1 AND status='pending_payment' AND gateway_order_id IS NOT NULL`,
-          [localOrderId],
-        );
-        return current.rows[0] ?? null;
-      };
-      const paymentNotStarted = () =>
-        fail(
-          reply,
-          503,
-          'CHECKOUT_RESTART',
-          'Online payment could not be started. Nothing was charged and your items were released; please place the order again.',
-        );
-
-      if (previous.rowCount) {
-        // The order was reserved but its payment never opened (the provider failed or the reply
-        // was lost). Resume it while it is still pending; otherwise ask for a fresh checkout.
-        const pending = await pool.query(
-          `SELECT 1 FROM commerce_orders
-            WHERE id=$1 AND status='pending_payment' AND payment_expires_at>now()`,
-          [previous.rows[0].id],
-        );
-        const opened = pending.rowCount
-          ? await openPayment(previous.rows[0].id, previous.rows[0].total_paise)
-          : null;
-        if (!opened) return paymentNotStarted();
-        return reply
-          .header('Cache-Control', 'no-store')
-          .send(checkoutResponse(opened, paymentMode, config.razorpayKeyId));
-      }
-
       const orderId = randomUUID();
       const expiry = new Date(Date.now() + 15 * 60 * 1000);
       const client = await pool.connect();
-      let reservedTotal: number;
+      let created: ExistingOrder | undefined;
       try {
         await client.query('BEGIN');
         const {
@@ -517,7 +430,7 @@ export async function registerCheckoutRoutes(
               `UPDATE inventory_units SET state='reserved',sale_reference=$2
                 WHERE id IN (
                   SELECT id FROM inventory_units
-                   WHERE product_id=$1 AND state='available' AND event_id IS NULL
+                   WHERE product_id=$1 AND state='available'
                    ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3
                 ) RETURNING id`,
               [product.id, orderId, item.quantity],
@@ -557,7 +470,26 @@ export async function registerCheckoutRoutes(
           [randomUUID(), orderId, `checkout:${checkoutKey}`],
         );
 
-        reservedTotal = totalPaise;
+        const providerOrder = await gateway.createOrder(
+          totalPaise,
+          `tk_${orderId.replaceAll('-', '')}`,
+          orderId,
+        );
+        const providerOrderId = providerOrder.id;
+        const result = await client.query<ExistingOrder>(
+          `UPDATE commerce_orders SET gateway_order_id=$2,updated_at=now()
+            WHERE id=$1 RETURNING id,gateway_order_id,total_paise,subtotal_paise,
+              shipping_paise,discount_paise,voucher_discount_paise,wallet_applied_paise,
+              loyalty_applied_paise,payment_expires_at`,
+          [orderId, providerOrderId],
+        );
+        created = result.rows[0];
+        await client.query(
+          `INSERT INTO commerce_payments
+            (id,order_id,provider,amount_paise,status,source_key)
+           VALUES($1,$2,$3,$4,'pending',$5)`,
+          [randomUUID(), orderId, gateway.provider, totalPaise, `payment-order:${orderId}`],
+        );
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');
@@ -586,146 +518,11 @@ export async function registerCheckoutRoutes(
       } finally {
         client.release();
       }
-      const opened = await openPayment(orderId, reservedTotal);
-      if (!opened) return paymentNotStarted();
       return reply
         .code(201)
         .header('Cache-Control', 'no-store')
-        .send(checkoutResponse(opened, paymentMode, config.razorpayKeyId));
+        .send(checkoutResponse(created!, paymentMode, config.razorpayKeyId));
     },
-  );
-
-  app.post<{
-    Params: { id: string };
-    Body: { paymentId: string; providerOrderId: string; signature: string };
-  }>(
-    '/api/checkout/orders/:id/confirm',
-    {
-      schema: {
-        tags: ['Checkout'],
-        params: {
-          type: 'object',
-          required: ['id'],
-          properties: { id: { type: 'string', format: 'uuid' } },
-        },
-        body: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['paymentId', 'providerOrderId', 'signature'],
-          properties: {
-            paymentId: { type: 'string', pattern: '^pay_[A-Za-z0-9]{1,40}$' },
-            providerOrderId: { type: 'string', pattern: '^order_[A-Za-z0-9]{1,40}$' },
-            signature: { type: 'string', pattern: '^[a-fA-F0-9]{64}$' },
-          },
-        },
-      },
-    },
-    async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
-      if (!session) return reply;
-      if (!config.razorpayKeyId || !config.razorpayKeySecret)
-        return fail(reply, 503, 'PAYMENTS_NOT_CONFIGURED', 'Online payment is not available.');
-      const { paymentId, providerOrderId, signature } = request.body;
-      const order = await pool.query<{ gateway_order_id: string | null }>(
-        "SELECT gateway_order_id FROM commerce_orders WHERE id=$1 AND customer_id=$2 AND channel='online'",
-        [request.params.id, session.user.id],
-      );
-      if (!order.rowCount || order.rows[0].gateway_order_id !== providerOrderId)
-        return fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
-      // Razorpay signs order|payment with our secret; a forged browser callback cannot pass.
-      if (!verifyCheckoutSignature(providerOrderId, paymentId, signature, config.razorpayKeySecret))
-        return fail(reply, 400, 'INVALID_PAYMENT_SIGNATURE', 'The payment could not be verified.');
-      try {
-        const result = await reconcileRazorpayPayment(pool, config, transport, {
-          paymentId,
-          providerOrderId,
-          eventKey: createHash('sha256').update(`checkout-confirm:${paymentId}`).digest('hex'),
-        });
-        const current = await pool.query<{ status: string }>(
-          'SELECT status FROM commerce_orders WHERE id=$1',
-          [request.params.id],
-        );
-        return {
-          orderId: request.params.id,
-          status: current.rows[0].status,
-          outcome: result.outcome,
-        };
-      } catch (error) {
-        // The webhook still confirms the payment later; the customer is not asked to pay again.
-        request.log.error({ err: error }, 'Checkout payment confirmation failed');
-        return fail(
-          reply,
-          503,
-          'CONFIRMATION_PENDING',
-          'Your payment is being confirmed. Your order page will update shortly.',
-        );
-      }
-    },
-  );
-}
-
-/**
- * Gives back everything a pending online checkout reserved (stock, units, voucher, wallet,
- * points) and cancels it. The caller must hold the order row lock inside a transaction.
- */
-async function releaseCheckout(
-  client: PoolClient,
-  orderId: string,
-  reason: { movement: string; ledger: string; event: string },
-) {
-  const items = await client.query<{ product_id: string; quantity: number }>(
-    `SELECT product_id,quantity FROM commerce_order_items WHERE order_id=$1 ORDER BY product_id`,
-    [orderId],
-  );
-  for (const item of items.rows) {
-    const product = await client.query<{ available: number }>(
-      `UPDATE catalogue_products SET available=available+$2,updated_at=now()
-        WHERE id=$1 RETURNING available`,
-      [item.product_id, item.quantity],
-    );
-    await client.query(
-      `INSERT INTO inventory_movements
-        (id,product_id,delta,after_available,reason,source_key)
-       VALUES($1,$2,$3,$4,$6,$5)`,
-      [
-        randomUUID(),
-        item.product_id,
-        item.quantity,
-        product.rows[0].available,
-        `checkout-expired:${orderId}:${item.product_id}`,
-        reason.movement,
-      ],
-    );
-  }
-  await client.query(
-    `UPDATE inventory_units SET state='available',sale_reference=NULL
-      WHERE sale_reference=$1 AND state='reserved'`,
-    [orderId],
-  );
-  await client.query('DELETE FROM commerce_voucher_redemptions WHERE order_id=$1', [orderId]);
-  await client.query(
-    `INSERT INTO commerce_wallet_entries
-      (id,customer_id,order_id,amount_paise,kind,reason,source_key)
-     SELECT $2,customer_id,order_id,-amount_paise,'reversal',$4,$3
-       FROM commerce_wallet_entries WHERE order_id=$1 AND kind='checkout'
-     ON CONFLICT (source_key) DO NOTHING`,
-    [orderId, randomUUID(), `checkout-expired:${orderId}`, reason.ledger],
-  );
-  await client.query(
-    `INSERT INTO commerce_loyalty_entries
-      (id,customer_id,order_id,points,kind,reason,source_key)
-     SELECT $2,customer_id,order_id,-points,'reversal',$4,$3
-       FROM commerce_loyalty_entries WHERE order_id=$1 AND kind='redeem'
-     ON CONFLICT (source_key) DO NOTHING`,
-    [orderId, randomUUID(), `checkout-expired:${orderId}`, reason.ledger],
-  );
-  await client.query(`UPDATE commerce_orders SET status='cancelled',updated_at=now() WHERE id=$1`, [
-    orderId,
-  ]);
-  await client.query(
-    `INSERT INTO commerce_order_events(id,order_id,status,note,source_key)
-     VALUES($1,$2,'cancelled',$4,$3)`,
-    [randomUUID(), orderId, `checkout-expired:${orderId}`, reason.event],
   );
 }
 
@@ -741,11 +538,60 @@ export async function expirePendingCheckouts(pool: Pool, limit = 20) {
       [limit],
     );
     for (const order of orders.rows) {
-      await releaseCheckout(client, order.id, {
-        movement: 'Released expired online checkout',
-        ledger: 'Released expired checkout',
-        event: 'Payment window expired',
-      });
+      const items = await client.query<{ product_id: string; quantity: number }>(
+        `SELECT product_id,quantity FROM commerce_order_items WHERE order_id=$1 ORDER BY product_id`,
+        [order.id],
+      );
+      for (const item of items.rows) {
+        const product = await client.query<{ available: number }>(
+          `UPDATE catalogue_products SET available=available+$2,updated_at=now()
+            WHERE id=$1 RETURNING available`,
+          [item.product_id, item.quantity],
+        );
+        await client.query(
+          `INSERT INTO inventory_movements
+            (id,product_id,delta,after_available,reason,source_key)
+           VALUES($1,$2,$3,$4,'Released expired online checkout',$5)`,
+          [
+            randomUUID(),
+            item.product_id,
+            item.quantity,
+            product.rows[0].available,
+            `checkout-expired:${order.id}:${item.product_id}`,
+          ],
+        );
+      }
+      await client.query(
+        `UPDATE inventory_units SET state='available',sale_reference=NULL
+          WHERE sale_reference=$1 AND state='reserved'`,
+        [order.id],
+      );
+      await client.query('DELETE FROM commerce_voucher_redemptions WHERE order_id=$1', [order.id]);
+      await client.query(
+        `INSERT INTO commerce_wallet_entries
+          (id,customer_id,order_id,amount_paise,kind,reason,source_key)
+         SELECT $2,customer_id,order_id,-amount_paise,'reversal','Released expired checkout',$3
+           FROM commerce_wallet_entries WHERE order_id=$1 AND kind='checkout'
+         ON CONFLICT (source_key) DO NOTHING`,
+        [order.id, randomUUID(), `checkout-expired:${order.id}`],
+      );
+      await client.query(
+        `INSERT INTO commerce_loyalty_entries
+          (id,customer_id,order_id,points,kind,reason,source_key)
+         SELECT $2,customer_id,order_id,-points,'reversal','Released expired checkout',$3
+           FROM commerce_loyalty_entries WHERE order_id=$1 AND kind='redeem'
+         ON CONFLICT (source_key) DO NOTHING`,
+        [order.id, randomUUID(), `checkout-expired:${order.id}`],
+      );
+      await client.query(
+        `UPDATE commerce_orders SET status='cancelled',updated_at=now() WHERE id=$1`,
+        [order.id],
+      );
+      await client.query(
+        `INSERT INTO commerce_order_events(id,order_id,status,note,source_key)
+         VALUES($1,$2,'cancelled','Payment window expired',$3)`,
+        [randomUUID(), order.id, `checkout-expired:${order.id}`],
+      );
       expired += 1;
     }
     await client.query('COMMIT');
@@ -756,29 +602,4 @@ export async function expirePendingCheckouts(pool: Pool, limit = 20) {
     client.release();
   }
   return expired;
-}
-
-/** Cancels a checkout straight away when the payment provider could not open a payment for it. */
-async function cancelUnstartedCheckout(pool: Pool, orderId: string) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const order = await client.query(
-      `SELECT 1 FROM commerce_orders
-        WHERE id=$1 AND status='pending_payment' AND gateway_order_id IS NULL FOR UPDATE`,
-      [orderId],
-    );
-    if (order.rowCount)
-      await releaseCheckout(client, orderId, {
-        movement: 'Released online checkout: payment could not start',
-        ledger: 'Released checkout: payment could not start',
-        event: 'Payment could not be started',
-      });
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
 }

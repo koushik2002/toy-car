@@ -45,7 +45,7 @@ export function TeamPage() {
   }
   return (
     <>
-      <PageHeading title="TEAM & CODES." />
+      <PageHeading title="THE TEAM & THE CODES." />
       <div className="cr-two-col">
         <div className="panel">
           <h2>

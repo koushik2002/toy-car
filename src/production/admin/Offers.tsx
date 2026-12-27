@@ -35,7 +35,7 @@ export function OffersPage() {
   const { superAdmin } = useRole();
   return (
     <>
-      <PageHeading title="OFFERS & SHIPPING." />
+      <PageHeading title="A LITTLE EXTRA JOY." />
       <div className="panel cr-info">
         <Info size={20} />
         <div>
