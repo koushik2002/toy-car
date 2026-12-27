@@ -167,6 +167,8 @@ export interface Invoice {
   customer_phone: string;
   customer_address: string;
   payment_method: string;
+  /** Each tender for counter bills; two or more when the bill was split. */
+  payments?: { method: string; amount_paise: number; reference: string }[];
   note: string;
   subtotal_paise: number;
   shipping_paise: number;

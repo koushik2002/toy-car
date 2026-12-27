@@ -3,7 +3,9 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Download,
+  History,
   Minus,
+  PauseCircle,
   Plus,
   Printer,
   ReceiptText,
@@ -15,9 +17,9 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { dateTime, money, mutate, request, apiBase, type Invoice } from '../api';
+import { dateTime, money, mutate, request, send, apiBase, type Invoice } from '../api';
 import { InvoiceDocument } from '../InvoiceDocument';
-import { Badge, Empty, ErrorPanel, PageLoading, Photo, useUI } from '../ui';
+import { Badge, Empty, ErrorPanel, Modal, PageLoading, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
 
@@ -92,6 +94,30 @@ type BillingProduct = {
   available: number;
   serialTracking: boolean;
 };
+type Tender = { key: string; method: string; amount: string; reference: string };
+type HeldBill = {
+  id: string;
+  label: string;
+  payload: BillSnapshot;
+  version: number;
+  updatedAt: string;
+  heldBy: string;
+};
+type BillSnapshot = {
+  lines: Line[];
+  customer: { name: string; phone: string; email: string; address: string };
+  payment: string;
+  split: boolean;
+  tenders: Tender[];
+  shipping: string;
+  discount: string;
+  note: string;
+};
+const autosaveKey = 'tinykars-bill-in-progress';
+const twoTenders = (): Tender[] => [
+  { key: newKey(), method: 'cash', amount: '', reference: '' },
+  { key: newKey(), method: 'upi', amount: '', reference: '' },
+];
 const customLine = (): Line => ({
   key: newKey(),
   product: null,
@@ -155,6 +181,12 @@ export function BillingPage() {
   // Scans arrive faster than React re-renders, so each one reads the latest bill from here.
   const linesRef = useRef<Line[]>([]);
   const [payment, setPayment] = useState('cash');
+  const [split, setSplit] = useState(false);
+  const [tenders, setTenders] = useState<Tender[]>(twoTenders);
+  const [tendered, setTendered] = useState('');
+  const drafts = useResource<{ items: HeldBill[] }>('/billing/drafts');
+  const [held, setHeld] = useState<{ id: string; version: number; label: string } | null>(null);
+  const [recalling, setRecalling] = useState(false);
   const [shipping, setShipping] = useState('0');
   const [discount, setDiscount] = useState('0');
   const [note, setNote] = useState('Thank you for collecting with Tiny Kars!');
@@ -180,12 +212,16 @@ export function BillingPage() {
   };
   const focusScan = () => window.setTimeout(() => scanRef.current?.focus(), 0);
 
+  // Shortcuts call the latest handlers, so they always act on the bill currently on screen.
+  const holdRef = useRef<() => void>(() => {});
   useEffect(() => {
     focusScan();
     const keys = (event: KeyboardEvent) => {
       const actions: Record<string, () => void> = {
         F2: () => scanRef.current?.focus(),
         F4: () => customerRef.current?.focus(),
+        F7: () => setRecalling(true),
+        F8: () => holdRef.current(),
         F9: () => savedRef.current?.focus(),
         F12: () => formRef.current?.requestSubmit(),
       };
@@ -228,11 +264,110 @@ export function BillingPage() {
     return () => window.clearTimeout(timer);
   }, [scan]);
 
+  const snapshot = (): BillSnapshot => ({
+    lines: linesRef.current,
+    customer,
+    payment,
+    split,
+    tenders,
+    shipping,
+    discount,
+    note,
+  });
+  function restore(saved: BillSnapshot) {
+    commit(Array.isArray(saved.lines) ? saved.lines : []);
+    setCustomer({
+      name: saved.customer?.name ?? '',
+      phone: saved.customer?.phone ?? '',
+      email: saved.customer?.email ?? '',
+      address: saved.customer?.address ?? '',
+    });
+    setMoreCustomer(Boolean(saved.customer?.email || saved.customer?.address));
+    setPayment(saved.payment || 'cash');
+    setSplit(Boolean(saved.split));
+    setTenders(saved.tenders?.length ? saved.tenders : twoTenders());
+    setShipping(saved.shipping ?? '0');
+    setDiscount(saved.discount ?? '0');
+    setNote(saved.note ?? '');
+  }
+
+  // The bill in progress is kept on this device, so a refresh or a closed tab loses nothing.
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(autosaveKey) || 'null') as
+        (BillSnapshot & { held?: { id: string; version: number; label: string } | null }) | null;
+      if (saved?.lines?.length) {
+        restore(saved);
+        setHeld(saved.held ?? null);
+        setFeedback({ ok: true, text: 'Restored the bill you were working on.' });
+      }
+    } catch {
+      localStorage.removeItem(autosaveKey);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (lines.length) localStorage.setItem(autosaveKey, JSON.stringify({ ...snapshot(), held }));
+    else localStorage.removeItem(autosaveKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lines, customer, payment, split, tenders, shipping, discount, note, held]);
+
+  async function hold() {
+    if (!linesRef.current.length) return say(false, 'There is nothing on the bill to hold yet.');
+    const label =
+      customer.name.trim() ||
+      `Bill ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`;
+    const ok = await ui.run(async () => {
+      if (held)
+        await send(
+          'PUT',
+          `/billing/drafts/${held.id}`,
+          { label, payload: snapshot(), version: held.version },
+          csrfToken,
+        );
+      else await mutate('/billing/drafts', { label, payload: snapshot() }, csrfToken);
+    }, `Held “${label}”. Press F7 to bring it back.`);
+    if (!ok) return;
+    drafts.reload();
+    reset();
+  }
+  holdRef.current = () => void hold();
+
+  function recall(bill: HeldBill) {
+    if (linesRef.current.length && held?.id !== bill.id) {
+      setRecalling(false);
+      return say(false, 'Hold or clear the current bill before recalling another one.');
+    }
+    restore(bill.payload);
+    setHeld({ id: bill.id, version: bill.version, label: bill.label });
+    setBillKey(newKey());
+    setRecalling(false);
+    say(true, `Recalled “${bill.label}”. Prices and stock are checked again when you generate it.`);
+    focusScan();
+  }
+
+  async function discardHeld(bill: HeldBill) {
+    if (
+      await ui.run(
+        () => send('DELETE', `/billing/drafts/${bill.id}`, undefined, csrfToken),
+        `Discarded “${bill.label}”.`,
+      )
+    ) {
+      if (held?.id === bill.id) setHeld(null);
+      drafts.reload();
+    }
+  }
+
   function reset() {
     setCustomer({ name: '', phone: '', email: '', address: '' });
     setMoreCustomer(false);
     commit([]);
     setPayment('cash');
+    setSplit(false);
+    setTenders(twoTenders());
+    setTendered('');
+    setHeld(null);
+    localStorage.removeItem(autosaveKey);
     setShipping('0');
     setDiscount('0');
     setError('');
@@ -387,6 +522,13 @@ export function BillingPage() {
       total: subtotal - discountPaise + shippingPaise + tax,
     };
   }, [lines, discount, shipping, taxBps, manager]);
+  const splitPaid = tenders.reduce((sum, tender) => sum + rupeesToPaise(tender.amount), 0);
+  const remaining = totals.total - splitPaid;
+  const change = rupeesToPaise(tendered) - totals.total;
+  const setTender = (key: string, value: Partial<Tender>) =>
+    setTenders((current) =>
+      current.map((tender) => (tender.key === key ? { ...tender, ...value } : tender)),
+    );
 
   async function generate(event: FormEvent) {
     event.preventDefault();
@@ -400,6 +542,12 @@ export function BillingPage() {
       setError('Give each custom item a name and a price.');
       return;
     }
+    if (split && splitPaid !== totals.total) {
+      setError(
+        `The payments add up to ${money(splitPaid)} but the total is ${money(totals.total)}.`,
+      );
+      return;
+    }
     setBusy(true);
     try {
       const result = await mutate<{ invoice: { id: string } }>(
@@ -410,7 +558,18 @@ export function BillingPage() {
           customerPhone: customer.phone.trim(),
           customerEmail: customer.email.trim(),
           customerAddress: customer.address.trim(),
-          paymentMethod: payment,
+          ...(split
+            ? {
+                payments: tenders
+                  .filter((tender) => rupeesToPaise(tender.amount) > 0)
+                  .map((tender) => ({
+                    method: tender.method,
+                    amountPaise: rupeesToPaise(tender.amount),
+                    ...(tender.reference.trim() ? { reference: tender.reference.trim() } : {}),
+                  })),
+              }
+            : { paymentMethod: payment }),
+          ...(held ? { draftId: held.id } : {}),
           note: note.trim(),
           shippingPaise: totals.shippingPaise,
           ...(manager && totals.discountPaise ? { discountPaise: totals.discountPaise } : {}),
@@ -434,6 +593,7 @@ export function BillingPage() {
         csrfToken,
       );
       ui.toast('Bill generated. Stock updated.');
+      localStorage.removeItem(autosaveKey);
       setBillKey(newKey());
       navigate(`/admin/billing/invoices/${result.invoice.id}`);
     } catch (reason) {
@@ -477,6 +637,16 @@ export function BillingPage() {
           <button className="btn" type="button" onClick={reset}>
             <Plus size={16} /> New bill
           </button>
+          <button className="btn" type="button" onClick={() => void hold()}>
+            <PauseCircle size={16} /> Hold bill <kbd>F8</kbd>
+          </button>
+          <button className="btn" type="button" onClick={() => setRecalling(true)}>
+            <History size={16} /> Held bills
+            {drafts.data?.items.length ? (
+              <span className="pos-count">{drafts.data.items.length}</span>
+            ) : null}{' '}
+            <kbd>F7</kbd>
+          </button>
           <label>
             Saved bills <kbd>F9</kbd>
             <select
@@ -502,6 +672,7 @@ export function BillingPage() {
               <div className="pos-scan">
                 <label htmlFor="pos-scan-input">
                   Scan or search <kbd>F2</kbd>
+                  {held && <span className="pos-held-tag">Recalled: {held.label}</span>}
                 </label>
                 <span className="search-input">
                   <ScanBarcode size={18} />
@@ -799,17 +970,142 @@ export function BillingPage() {
                     </label>
                   </div>
                 )}
-                <div className="billing-field-grid">
-                  <label>
-                    Payment received by
-                    <select value={payment} onChange={(e) => setPayment(e.target.value)}>
-                      {payments.map(([value, label]) => (
-                        <option key={value} value={value}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
+                <fieldset className="pos-payment">
+                  <legend>Payment</legend>
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={split}
+                      onChange={(event) => setSplit(event.target.checked)}
+                    />
+                    Split between payment methods (for example part cash, part UPI)
                   </label>
+                  {!split ? (
+                    <div className="billing-field-grid">
+                      <label>
+                        Payment received by
+                        <select value={payment} onChange={(e) => setPayment(e.target.value)}>
+                          {payments.map(([value, label]) => (
+                            <option key={value} value={value}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {payment === 'cash' && (
+                        <label>
+                          Cash received (₹)
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            inputMode="decimal"
+                            placeholder="Optional"
+                            value={tendered}
+                            onChange={(e) => setTendered(e.target.value)}
+                          />
+                          {tendered !== '' && (
+                            <span
+                              className={`pos-change ${change < 0 ? 'short' : ''}`}
+                              role="status"
+                            >
+                              {change < 0
+                                ? `Short by ${money(-change)}`
+                                : `Give back ${money(change)}`}
+                            </span>
+                          )}
+                        </label>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="pos-tenders">
+                      {tenders.map((tender, index) => (
+                        <div className="pos-tender" key={tender.key}>
+                          <select
+                            aria-label={`Payment ${index + 1} method`}
+                            value={tender.method}
+                            onChange={(e) => setTender(tender.key, { method: e.target.value })}
+                          >
+                            {payments.map(([value, label]) => (
+                              <option key={value} value={value}>
+                                {label}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            aria-label={`Payment ${index + 1} amount (₹)`}
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            inputMode="decimal"
+                            placeholder="₹"
+                            value={tender.amount}
+                            onChange={(e) => setTender(tender.key, { amount: e.target.value })}
+                          />
+                          {tender.method !== 'cash' && (
+                            <input
+                              aria-label={`Payment ${index + 1} reference`}
+                              maxLength={100}
+                              placeholder="Reference (optional)"
+                              value={tender.reference}
+                              onChange={(e) => setTender(tender.key, { reference: e.target.value })}
+                            />
+                          )}
+                          {tenders.length > 2 && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`Remove payment ${index + 1}`}
+                              onClick={() =>
+                                setTenders((current) => current.filter((t) => t.key !== tender.key))
+                              }
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      <p className={`pos-remaining ${remaining === 0 ? 'done' : ''}`} role="status">
+                        {remaining === 0
+                          ? 'Payments match the total.'
+                          : remaining > 0
+                            ? `Still to collect: ${money(remaining)}`
+                            : `Over by ${money(-remaining)}`}
+                      </p>
+                      <span className="pos-tender-actions">
+                        <button
+                          type="button"
+                          className="link-button"
+                          disabled={remaining === 0}
+                          onClick={() => {
+                            const last = tenders[tenders.length - 1];
+                            const lastPaise = rupeesToPaise(last.amount);
+                            setTender(last.key, {
+                              amount: ((lastPaise + remaining) / 100).toFixed(2),
+                            });
+                          }}
+                        >
+                          Put the remainder on the last payment
+                        </button>
+                        {tenders.length < 4 && (
+                          <button
+                            type="button"
+                            className="link-button"
+                            onClick={() =>
+                              setTenders([
+                                ...tenders,
+                                { key: newKey(), method: 'card', amount: '', reference: '' },
+                              ])
+                            }
+                          >
+                            Add another method
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  )}
+                </fieldset>
+                <div className="billing-field-grid">
                   <label>
                     Bill shipping (₹)
                     <input
@@ -902,6 +1198,66 @@ export function BillingPage() {
             </aside>
           </div>
         </form>
+        {recalling && (
+          <Modal title="Held bills" onClose={() => setRecalling(false)} className="wide-modal">
+            {drafts.error ? (
+              <p className="form-error">{drafts.error.message}</p>
+            ) : drafts.data?.items.length ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Bill</th>
+                      <th>Items</th>
+                      <th>Held by</th>
+                      <th>Held at</th>
+                      <th>
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {drafts.data.items.map((bill) => (
+                      <tr key={bill.id}>
+                        <td>
+                          <b>{bill.label}</b>
+                        </td>
+                        <td>
+                          {(bill.payload.lines ?? []).reduce(
+                            (sum, line) => sum + (line.quantity || 0),
+                            0,
+                          )}
+                        </td>
+                        <td>{bill.heldBy}</td>
+                        <td>{dateTime(bill.updatedAt)}</td>
+                        <td>
+                          <span className="table-actions">
+                            <button
+                              type="button"
+                              className="btn btn-small btn-primary"
+                              onClick={() => recall(bill)}
+                            >
+                              Recall {bill.label}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-small"
+                              onClick={() => void discardHeld(bill)}
+                            >
+                              Discard
+                            </button>
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <Empty title="No held bills" detail="Press F8 to hold the bill on screen." />
+            )}
+          </Modal>
+        )}
         {manager && (
           <div className="panel">
             <h2>INVOICE A PAID ONLINE ORDER</h2>

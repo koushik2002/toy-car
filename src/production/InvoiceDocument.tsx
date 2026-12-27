@@ -101,12 +101,22 @@ export function InvoiceDocument({
           <span>Total</span>
           <strong>{money(invoice.total_paise)}</strong>
         </p>
-        {invoice.payment_method && (
-          <p>
-            <span>Payment</span>
-            <b>{paymentWords[invoice.payment_method] || invoice.payment_method}</b>
-          </p>
-        )}
+        {(invoice.payments?.length ?? 0) > 1
+          ? invoice.payments!.map((tender, index) => (
+              <p key={index}>
+                <span>
+                  Paid by {paymentWords[tender.method] || tender.method}
+                  {tender.reference ? ` · ${tender.reference}` : ''}
+                </span>
+                <b>{money(tender.amount_paise)}</b>
+              </p>
+            ))
+          : invoice.payment_method && (
+              <p>
+                <span>Payment</span>
+                <b>{paymentWords[invoice.payment_method] || invoice.payment_method}</b>
+              </p>
+            )}
       </div>
       {invoice.note && <p className="bill-note">{invoice.note}</p>}
       <footer>

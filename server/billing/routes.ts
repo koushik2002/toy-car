@@ -64,10 +64,16 @@ async function invoiceDetail(pool: Pool | PoolClient, id: string) {
        FROM billing_invoice_corrections WHERE invoice_id=$1 ORDER BY created_at,id`,
     [id],
   );
+  const payments = await pool.query<Record<string, unknown>>(
+    `SELECT method,amount_paise,reference FROM billing_invoice_payments
+      WHERE invoice_id=$1 ORDER BY position`,
+    [id],
+  );
   return {
     ...invoice.rows[0],
     items: items.rows,
     corrections: corrections.rows,
+    payments: payments.rows,
   };
 }
 
@@ -99,7 +105,17 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
     online: 'Paid online',
     test: 'Local test payment',
   };
-  const payment = paymentWords[String(invoice.payment_method)] || invoice.payment_method;
+  const tenders =
+    (invoice.payments as { method: string; amount_paise: number }[] | undefined) ?? [];
+  const payment =
+    tenders.length > 1
+      ? tenders
+          .map(
+            (tender) =>
+              `${paymentWords[tender.method] || tender.method} ${money(tender.amount_paise)}`,
+          )
+          .join(' + ')
+      : paymentWords[String(invoice.payment_method)] || invoice.payment_method;
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoice_number)}</title>
 <style>@page{size:A4;margin:14mm}body{font:13px Arial,sans-serif;color:#18212d;margin:0}header{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}h1,h2,p{margin:4px 0}.customer{padding:20px 0}table{width:100%;border-collapse:collapse}th,td{padding:9px;border:1px solid #dbe0e6;text-align:left}th{background:#f2f4f7}small{display:block;color:#526072}.totals{width:320px;margin:20px 0 0 auto}.totals p{display:flex;justify-content:space-between}.grand{border-top:2px solid;padding-top:8px;font-size:17px}footer{text-align:center;margin-top:30px}@media print{button{display:none}}</style></head><body>
 <header><div><h1>${escapeHtml(settings.legalName)}</h1><p>${settings.gstin ? `GSTIN: ${escapeHtml(settings.gstin)}` : 'GST not registered'}</p></div>
@@ -129,6 +145,7 @@ function tallyPayload(invoice: Record<string, unknown>, exportReference: string)
       issuedAt: invoice.created_at,
       channel: invoice.channel,
       paymentMethod: invoice.payment_method,
+      payments: invoice.payments ?? [],
     },
     business: { legalName: settings.legalName, gstin: settings.gstin || null },
     customer: {
@@ -557,6 +574,12 @@ export async function registerBillingRoutes(
       customerPhone?: string;
       customerAddress?: string;
       paymentMethod?: 'cash' | 'upi' | 'card' | 'bank_transfer';
+      payments?: {
+        method: 'cash' | 'upi' | 'card' | 'bank_transfer';
+        amountPaise: number;
+        reference?: string;
+      }[];
+      draftId?: string;
       note?: string;
       shippingPaise?: number;
       discountPaise?: number;
@@ -587,6 +610,23 @@ export async function registerBillingRoutes(
             customerPhone: { type: 'string', maxLength: 30 },
             customerAddress: { type: 'string', maxLength: 500 },
             paymentMethod: { type: 'string', enum: ['cash', 'upi', 'card', 'bank_transfer'] },
+            // Split tender: the amounts must add up to the bill total worked out by the server.
+            payments: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 4,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['method', 'amountPaise'],
+                properties: {
+                  method: { type: 'string', enum: ['cash', 'upi', 'card', 'bank_transfer'] },
+                  amountPaise: { type: 'integer', minimum: 1, maximum: 100000000 },
+                  reference: { type: 'string', maxLength: 100 },
+                },
+              },
+            },
+            draftId: { type: 'string', format: 'uuid' },
             note: { type: 'string', maxLength: 500 },
             shippingPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
             discountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
@@ -892,6 +932,25 @@ export async function registerBillingRoutes(
           taxPaise = Math.floor(((subtotalPaise - discountPaise) * rule.default_tax_bps) / 10000);
           totalPaise = subtotalPaise + shippingPaise + taxPaise - discountPaise;
         }
+        const tenders =
+          b.channel === 'offline'
+            ? b.payments?.length
+              ? b.payments
+              : paymentMethod && totalPaise > 0
+                ? [{ method: paymentMethod as 'cash', amountPaise: totalPaise, reference: '' }]
+                : []
+            : [];
+        if (b.channel === 'offline' && b.payments?.length) {
+          const paid = b.payments.reduce((sum, tender) => sum + tender.amountPaise, 0);
+          if (paid !== totalPaise)
+            throw Object.assign(
+              new Error(
+                `The payments add up to ₹${(paid / 100).toFixed(2)} but the bill total is ₹${(totalPaise / 100).toFixed(2)}.`,
+              ),
+              { httpStatus: 400, publicCode: 'PAYMENT_TOTAL_MISMATCH' },
+            );
+          paymentMethod = b.payments.length === 1 ? b.payments[0].method : 'split';
+        }
         await client.query(
           `INSERT INTO billing_invoices
             (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
@@ -950,6 +1009,26 @@ export async function registerBillingRoutes(
               [invoiceItemId, unit.id, unit.serialCode],
             );
         }
+        for (const [index, tender] of tenders.entries())
+          await client.query(
+            `INSERT INTO billing_invoice_payments(id,invoice_id,method,amount_paise,reference,position)
+             VALUES($1,$2,$3,$4,$5,$6)`,
+            [
+              randomUUID(),
+              invoiceId,
+              tender.method,
+              tender.amountPaise,
+              tender.reference?.trim() || '',
+              index + 1,
+            ],
+          );
+        // A held bill that has now been issued is no longer needed.
+        if (b.draftId)
+          await client.query(`DELETE FROM billing_drafts WHERE id=$1 AND (created_by=$2 OR $3)`, [
+            b.draftId,
+            session.user.id,
+            session.user.role !== 'seller',
+          ]);
         await client.query('INSERT INTO billing_tally_jobs(id,invoice_id) VALUES($1,$2)', [
           randomUUID(),
           invoiceId,

@@ -883,3 +883,78 @@
     height: 70vh;
   }
 }
+
+/* Payment: one method, or a split between methods; cash change. */
+.pos-payment {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pos-payment legend {
+  padding: 0 6px;
+  font-weight: 700;
+}
+.pos-change {
+  display: block;
+  margin-top: 6px;
+  font-weight: 700;
+  color: #b7e2c8;
+}
+.pos-change.short {
+  color: #ffd2d5;
+}
+.pos-tenders {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pos-tender {
+  display: grid;
+  grid-template-columns: 150px 130px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.pos-remaining {
+  margin: 0;
+  font-weight: 700;
+  color: #ffd60a;
+}
+.pos-remaining.done {
+  color: #b7e2c8;
+}
+.pos-tender-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.pos-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--red);
+  color: white;
+  font-size: 11px;
+}
+.pos-held-tag {
+  margin-left: 10px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: #2a2410;
+  border: 1px solid #ffd60a;
+  color: #ffd60a;
+  font-size: 12px;
+  font-weight: 400;
+}
+@media (max-width: 760px) {
+  .pos-tender {
+    grid-template-columns: 1fr 1fr;
+  }
+}

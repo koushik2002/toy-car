@@ -576,6 +576,35 @@ test.describe('seller billing desk', () => {
     expect((await download).suggestedFilename()).toMatch(/^TK-\d{4}-\d{6}\.html$/);
     await expect(page.getByText('UPI')).toBeVisible();
   });
+
+  test('holds a bill, recalls it and takes a split cash and UPI payment', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/billing');
+    const scan = page.getByLabel(/Scan or search/);
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    const customer = `Held ${unique()}`;
+    await page.getByLabel('Customer name').fill(customer);
+    await page.keyboard.press('F8');
+    await expect(page.locator('table.pos-lines tbody tr')).toHaveCount(0);
+    await page.keyboard.press('F7');
+    await page
+      .getByRole('dialog', { name: 'Held bills' })
+      .getByRole('button', { name: `Recall ${customer}` })
+      .click();
+    await expect(page.locator('table.pos-lines tbody tr')).toHaveCount(1);
+    await page.getByLabel(/Split between payment methods/).check();
+    await page.getByLabel('Payment 1 amount (₹)').fill('299');
+    await page.getByRole('button', { name: 'Put the remainder on the last payment' }).click();
+    await expect(page.getByText('Payments match the total.')).toBeVisible();
+    await page.getByLabel('Payment 2 reference').fill('UPI-E2E');
+    await page.getByRole('button', { name: /Generate bill/ }).click();
+    await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);
+    await expect(page.getByText('Paid by Cash')).toBeVisible();
+    await expect(page.getByText('Paid by UPI · UPI-E2E')).toBeVisible();
+  });
 });
 
 test.describe('phone layout', () => {

@@ -2751,6 +2751,162 @@ suite('production catalogue and identity against PostgreSQL', () => {
       ).toBe(products[0]);
   });
 
+  it('takes split payments that must match the total and keeps held bills per seller', async () => {
+    const password = 'split payment password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { one: randomUUID(), two: randomUUID(), admin: randomUUID() };
+    const emails = {
+      one: `split-one-${randomUUID()}@example.com`,
+      two: `split-two-${randomUUID()}@example.com`,
+      admin: `split-admin-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Split One',$2,$7,'seller',now()),($3,'Split Two',$4,$7,'seller',now()),
+             ($5,'Split Admin',$6,$7,'admin',now())`,
+      [ids.one, emails.one, ids.two, emails.two, ids.admin, emails.admin, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), ids.admin],
+    );
+    const tax = (
+      await pool.query<{ default_tax_bps: number }>(
+        'SELECT default_tax_bps FROM billing_settings WHERE active',
+      )
+    ).rows[0].default_tax_bps;
+    const productId = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
+       VALUES($1,$2,'Split Car','Acme','Split',100000,100000,5,now())`,
+      [productId, `SPLIT-${randomUUID()}`],
+    );
+    const total = 100000 + Math.floor((100000 * tax) / 10000);
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const one = await headersFor(emails.one);
+    const two = await headersFor(emails.two);
+    const admin = await headersFor(emails.admin);
+    const bill = (extra: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers: one,
+        payload: {
+          channel: 'offline',
+          idempotencyKey: randomUUID(),
+          customerName: 'Walk-in customer',
+          items: [{ productId, quantity: 1 }],
+          ...extra,
+        },
+      });
+
+    // Tenders must add up to the server's total, never the screen's.
+    const short = await bill({
+      payments: [
+        { method: 'cash', amountPaise: 50000 },
+        { method: 'upi', amountPaise: total - 50001 },
+      ],
+    });
+    expect(short.statusCode).toBe(400);
+    expect(short.json().error.code).toBe('PAYMENT_TOTAL_MISMATCH');
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [productId]))
+        .rows[0].available,
+    ).toBe(5);
+
+    // Held bills: owner and admins can see and recall them; another seller cannot.
+    const held = await app.inject({
+      method: 'POST',
+      url: '/api/billing/drafts',
+      headers: one,
+      payload: { label: 'Blue shirt', payload: { lines: [{ productId, quantity: 1 }] } },
+    });
+    expect(held.statusCode).toBe(201);
+    const draftId = held.json().draft.id as string;
+    const list = async (headers: Record<string, string>) =>
+      (
+        (await app.inject({ method: 'GET', url: '/api/billing/drafts', headers })).json().items as {
+          id: string;
+        }[]
+      ).map((item) => item.id);
+    expect(await list(one)).toContain(draftId);
+    expect(await list(admin)).toContain(draftId);
+    expect(await list(two)).not.toContain(draftId);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/billing/drafts/${draftId}`,
+          headers: two,
+          payload: { label: 'Hijack', payload: {} },
+        })
+      ).statusCode,
+    ).toBe(409);
+    const renamed = await app.inject({
+      method: 'PUT',
+      url: `/api/billing/drafts/${draftId}`,
+      headers: one,
+      payload: { label: 'Blue shirt, 2 cars', payload: { lines: [] }, version: 1 },
+    });
+    expect(renamed.json().draft.version).toBe(2);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/billing/drafts/${draftId}`,
+          headers: one,
+          payload: { label: 'Stale', payload: {}, version: 1 },
+        })
+      ).statusCode,
+    ).toBe(409);
+
+    // A split bill records each tender and clears the held bill it came from.
+    const split = await bill({
+      draftId,
+      payments: [
+        { method: 'cash', amountPaise: 50000 },
+        { method: 'upi', amountPaise: total - 50000, reference: 'UPI-REF-42' },
+      ],
+    });
+    expect(split.statusCode, split.body).toBe(201);
+    expect(split.json().invoice).toMatchObject({ payment_method: 'split', total_paise: total });
+    expect(split.json().invoice.payments).toEqual([
+      { method: 'cash', amount_paise: 50000, reference: '' },
+      { method: 'upi', amount_paise: total - 50000, reference: 'UPI-REF-42' },
+    ]);
+    expect(await list(one)).not.toContain(draftId);
+    const html = await app.inject({
+      method: 'GET',
+      url: `/api/billing/invoices/${split.json().invoice.id}/download`,
+      headers: one,
+    });
+    expect(html.body).toContain('Cash ₹500.00 + UPI');
+    // A single-method bill still gets its tender row.
+    const single = await bill({ paymentMethod: 'card' });
+    expect(single.json().invoice.payments).toEqual([
+      { method: 'card', amount_paise: total, reference: '' },
+    ]);
+    await expect(
+      pool.query('UPDATE billing_invoice_payments SET amount_paise=1 WHERE invoice_id=$1', [
+        single.json().invoice.id,
+      ]),
+    ).rejects.toThrow('immutable');
+  });
+
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',
