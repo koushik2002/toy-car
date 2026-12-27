@@ -796,11 +796,11 @@ async function multipartFile(raw: Request, limit: number): Promise<MultipartFile
     throw new HttpError(406, 'the request is not multipart', 'FST_INVALID_MULTIPART_CONTENT_TYPE');
   }
   const fields: Record<string, unknown> = {};
-  let found: { name: string; file: File } | null = null;
-  for (const [name, value] of form.entries()) {
+  let found = null as { name: string; file: File } | null;
+  form.forEach((value, name) => {
     if (typeof value === 'string') fields[name] = { value, fieldname: name, type: 'field' };
-    else if (!found) found = { name, file: value };
-  }
+    else if (!found) found = { name, file: value as File };
+  });
   if (!found) return undefined;
   const { name, file } = found;
   return {

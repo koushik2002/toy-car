@@ -267,3 +267,38 @@ export const nowIso = () => new Date().toISOString();
 
 /** SQL expression for "now" in the stored timestamp format. */
 export const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+/**
+ * Takes the next number from a named sequence (see migrations/0002_rules.sql). Like a PostgreSQL
+ * sequence it commits immediately: a number is never handed out twice, even if the work that
+ * took it later fails.
+ */
+export async function nextSequence(db: Db, name: string): Promise<number> {
+  const row = await db.one<{ value: number }>(
+    'UPDATE sequences SET value = value + 1 WHERE name = ?1 RETURNING value',
+    [name],
+  );
+  if (!row) throw new Error(`Unknown sequence ${name}`);
+  return row.value;
+}
+
+/** Normalises any date input to the stored ISO-8601 UTC format, so text comparisons sort correctly. */
+export function toIso(value: string | number | Date): string {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error(`Invalid date: ${String(value)}`);
+  return date.toISOString();
+}
+
+/**
+ * SQL for "column is one of these values": D1 cannot bind arrays, so pass the list as one JSON
+ * parameter. Usage: `WHERE id IN ${inJson(1)}` with params [JSON.stringify(ids)] — or simply
+ * pass the array (it is serialised to JSON automatically).
+ */
+export const inJson = (parameter: number) => `(SELECT value FROM json_each(?${parameter}))`;
+
+/** Splits rows into chunks so one statement stays under D1's 100 bound parameters. */
+export function chunk<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
+  return chunks;
+}

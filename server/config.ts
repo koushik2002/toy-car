@@ -1,6 +1,4 @@
 export interface ServerConfig {
-  databaseUrl: string;
-  port: number;
   production: boolean;
   allowedOrigins: string[];
   publicWebUrl: string;
@@ -33,10 +31,12 @@ export interface ServerConfig {
   trustProxyHops?: number;
 }
 
-export function readConfig(env = process.env): ServerConfig {
+export type ConfigEnv = Record<string, string | undefined>;
+
+// On Workers, settings come from the Worker's variables and secrets (the `env` argument of
+// fetch/scheduled). The database is the D1 binding, so there is no connection string.
+export function readConfig(env: ConfigEnv = typeof process === 'undefined' ? {} : process.env): ServerConfig {
   const production = env.NODE_ENV === 'production';
-  const databaseUrl = env.DATABASE_URL;
-  if (!databaseUrl) throw new Error('DATABASE_URL is required.');
   const publicWebUrl = env.PUBLIC_WEB_URL || (production ? '' : 'http://localhost:5173');
   if (!publicWebUrl) throw new Error('PUBLIC_WEB_URL is required.');
   const origin = new URL(publicWebUrl).origin;
@@ -90,11 +90,7 @@ export function readConfig(env = process.env): ServerConfig {
   const trustProxyHops = Number(env.TRUST_PROXY_HOPS || 0);
   if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0 || trustProxyHops > 5)
     throw new Error('TRUST_PROXY_HOPS must be a whole number from 0 to 5.');
-  const port = Number(env.PORT || 3001);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT is invalid.');
   return {
-    databaseUrl,
-    port,
     production,
     allowedOrigins,
     publicWebUrl,

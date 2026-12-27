@@ -1,27 +1,24 @@
+// Storefront, account and operations features, against a local D1 database (Miniflare).
+// Ported from server/storefront.test.ts (PostgreSQL).
 import { randomBytes, randomUUID } from 'node:crypto';
-import argon2 from 'argon2';
-import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from './app.js';
-import { migrate } from './migrate.js';
 import { csrfTokenFor, hashToken } from './identity/security.js';
+import { hashPassword } from './identity/passwords.js';
 import type { ServerConfig } from './config.js';
+import type { Db } from './db/d1.js';
 import type { IdentityRole } from './identity/routes.js';
+import { createTestDatabase } from './test-support/d1.js';
 
-const url = process.env.TEST_DATABASE_URL;
-const suite = describe.skipIf(!url);
-suite('storefront, account and operations features against PostgreSQL', () => {
-  const schema = `tinykars_store_${randomBytes(5).toString('hex')}`;
+describe('storefront, account and operations features (D1)', () => {
   const config: ServerConfig = {
-    databaseUrl: url!,
-    port: 3001,
     production: false,
     allowedOrigins: ['http://localhost:5173'],
     publicWebUrl: 'http://localhost:5173',
     outboxEncryptionKey: randomBytes(32).toString('hex'),
   };
-  let adminPool: pg.Pool;
-  let pool: pg.Pool;
+  let harness: Awaited<ReturnType<typeof createTestDatabase>>;
+  let pool: Db;
   let app: Awaited<ReturnType<typeof createApp>>;
   const origin = { origin: config.allowedOrigins[0] };
 
@@ -86,32 +83,13 @@ suite('storefront, account and operations features against PostgreSQL', () => {
   }
 
   beforeAll(async () => {
-    adminPool = new pg.Pool({ connectionString: url });
-    if (process.env.TEST_DATABASE_ISOLATED !== '1')
-      await adminPool.query(`CREATE SCHEMA ${schema}`);
-    pool = new pg.Pool({
-      connectionString: url,
-      ...(process.env.TEST_DATABASE_ISOLATED === '1'
-        ? {}
-        : { options: `-c search_path=${schema}` }),
-    });
-    await migrate(pool);
+    harness = await createTestDatabase();
+    pool = harness.db;
     app = await createApp(pool, config);
-  }, 30000);
+  }, 60000);
   afterAll(async () => {
-    // Other suites share the local database, so shop-wide settings made here are switched off.
-    if (pool) {
-      await pool.query('UPDATE commerce_shipping_policies SET active=false WHERE active');
-      await pool.query('UPDATE billing_settings SET active=false WHERE active');
-      await pool.query('DELETE FROM commerce_notification_outbox');
-    }
     await app?.close();
-    await pool?.end();
-    if (adminPool) {
-      if (process.env.TEST_DATABASE_ISOLATED !== '1')
-        await adminPool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-      await adminPool.end();
-    }
+    await harness?.dispose();
   });
 
   it('assigns readable order numbers to every order', async () => {
