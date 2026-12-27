@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-runuser -u node -- node --import tsx server/index.ts &
+runuser -u node -- node --import tsx server/startup.ts &
 api_pid=$!
 nginx -g 'daemon off;' &
 web_pid=$!

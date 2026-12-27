@@ -79,8 +79,14 @@ export class TinyKarsContainer extends DurableObject {
           signal: AbortSignal.timeout(1000),
         });
         await response.body?.cancel();
+        const diagnostic = response.headers.get('X-Tiny-Kars-Startup-Failure');
+        if (diagnostic) {
+          console.error('API startup failure', diagnostic);
+          throw new Error('API startup failure: ' + diagnostic);
+        }
         if (response.ok) return tcp;
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('API startup failure:')) throw error;
         // The Node API may still be applying migrations.
       }
       await scheduler.wait(500);
