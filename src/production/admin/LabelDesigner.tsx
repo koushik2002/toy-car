@@ -21,6 +21,7 @@ import {
   Circle,
   Copy,
   CopyPlus,
+  Download,
   Eye,
   EyeOff,
   Grid3x3,
@@ -39,6 +40,7 @@ import {
   Type,
   Undo2,
   Unlock,
+  Upload,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -88,20 +90,32 @@ const layerName = (element: LabelElement) =>
         image: 'Image',
       }[element.type];
 
-/** Shrinks a logo to at most 400 px so a design stays small enough to save. */
-function logoDataUrl(file: File): Promise<string> {
+/**
+ * Shrinks a picture so a design stays small enough to save: logos at most 400 px as PNG, a
+ * whole-label background at most 700 px as JPEG.
+ */
+function logoDataUrl(
+  file: File,
+  maxPx = 400,
+  format: 'image/png' | 'image/jpeg' = 'image/png',
+): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!/^image\/(png|jpeg)$/.test(file.type)) return reject(new Error('Use a PNG or JPG image.'));
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      const scale = Math.min(1, 400 / Math.max(img.width, img.height));
+      const scale = Math.min(1, maxPx / Math.max(img.width, img.height));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(img.width * scale));
       canvas.height = Math.max(1, Math.round(img.height * scale));
-      canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const context = canvas.getContext('2d')!;
+      if (format === 'image/jpeg') {
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      context.drawImage(img, 0, 0, canvas.width, canvas.height);
       URL.revokeObjectURL(url);
-      const data = canvas.toDataURL('image/png');
+      const data = canvas.toDataURL(format, 0.75);
       if (data.length > 190000) reject(new Error('This image is too detailed. Use a simpler one.'));
       else resolve(data);
     };
@@ -187,6 +201,7 @@ export function LabelDesigner({
   const [busy, setBusy] = useState(false);
   const clipboard = useRef<LabelElement[]>([]);
   const imageRef = useRef<HTMLInputElement>(null);
+  const importRef = useRef<HTMLInputElement>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -475,6 +490,90 @@ export function LabelDesigner({
     setBusy(false);
     if (ok) reload();
   }
+  /** Saves the design as a file, to keep a copy or bring it to another shop laptop. */
+  function exportDesign() {
+    if (!draft) return;
+    const file = {
+      format: 'tiny-kars-label-v1',
+      name: draft.name,
+      widthMm: draft.widthMm,
+      heightMm: draft.heightMm,
+      elements: tidy(draft.elements),
+    };
+    const url = URL.createObjectURL(
+      new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }),
+    );
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${draft.name.replace(/[^\w-]+/g, '-') || 'label'}.label.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+  /**
+   * Imports a design file exported here, or a picture of the label the shop already uses: the
+   * picture becomes a new design's locked background, to place the barcode and text over it.
+   */
+  async function importDesign(file: File) {
+    try {
+      if (/^image\/(png|jpeg)$/.test(file.type)) {
+        const image = await logoDataUrl(file, 700, 'image/jpeg');
+        const size = await new Promise<[number, number]>((resolve) => {
+          const img = new Image();
+          img.onload = () => resolve([img.width, img.height]);
+          img.onerror = () => resolve([2, 1]);
+          img.src = image;
+        });
+        // A 50 mm wide label shaped like the picture; the size can be changed after.
+        const widthMm = 50;
+        const heightMm = clamp(round((widthMm * size[1]) / size[0]), 10, 300);
+        await create({
+          name: `Imported ${file.name.replace(/\.[^.]+$/, '')}`.slice(0, 60),
+          widthMm,
+          heightMm,
+          elements: [
+            {
+              id: elementId('image'),
+              type: 'image',
+              x: 0,
+              y: 0,
+              w: widthMm,
+              h: heightMm,
+              image,
+              locked: true,
+            },
+          ],
+        });
+        ui.toast('Picture imported as a locked background. Add the barcode and text over it.');
+        return;
+      }
+      const data = JSON.parse(await file.text()) as Partial<{
+        format: string;
+        name: string;
+        widthMm: number;
+        heightMm: number;
+        elements: LabelElement[];
+      }>;
+      if (
+        data.format !== 'tiny-kars-label-v1' ||
+        typeof data.widthMm !== 'number' ||
+        typeof data.heightMm !== 'number' ||
+        !Array.isArray(data.elements)
+      )
+        throw new Error('This is not a label design exported from here.');
+      await create({
+        name: String(data.name || 'Imported label').slice(0, 60),
+        widthMm: clamp(data.widthMm, 10, 300),
+        heightMm: clamp(data.heightMm, 10, 300),
+        // Fresh ids, so an imported design never clashes with one already here.
+        elements: data.elements
+          .slice(0, 40)
+          .map((element) => ({ ...element, id: elementId(element.type) })),
+      });
+      ui.toast('Design imported. Make it the default to print with it every time.');
+    } catch (reason) {
+      ui.toast(`Could not import: ${(reason as Error).message}`, true);
+    }
+  }
   async function create(body: {
     name: string;
     widthMm: number;
@@ -552,9 +651,29 @@ export function LabelDesigner({
       <section className="panel designer-designs">
         <div className="designer-designs-head">
           <h2>DESIGNS</h2>
-          <button className="btn btn-primary btn-small" onClick={() => setGallery(true)}>
-            <LayoutTemplate size={15} /> New from a layout
-          </button>
+          <div className="cr-actions">
+            <button className="btn btn-small" onClick={() => importRef.current?.click()}>
+              <Upload size={15} /> Import
+            </button>
+            <button className="btn btn-small" onClick={exportDesign}>
+              <Download size={15} /> Export
+            </button>
+            <button className="btn btn-primary btn-small" onClick={() => setGallery(true)}>
+              <LayoutTemplate size={15} /> New from a layout
+            </button>
+          </div>
+          <input
+            ref={importRef}
+            type="file"
+            accept=".json,application/json,image/png,image/jpeg"
+            hidden
+            aria-label="Import a label design or picture"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) void importDesign(file);
+            }}
+          />
         </div>
         <ul>
           {templates.map((template) => (

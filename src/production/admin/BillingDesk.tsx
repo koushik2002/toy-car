@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Plus, Printer, ReceiptText, ScanBarcode, Trash2, X } from 'lucide-react';
+import { Eye, Plus, Printer, ReceiptText, ScanBarcode, Trash2, X } from 'lucide-react';
 import { dateTime, money, mutate, request, type Invoice } from '../api';
-import { Badge, Empty, Photo, useUI } from '../ui';
+import { Badge, Empty, Modal, Photo, useUI } from '../ui';
+import { InvoiceDocument } from '../InvoiceDocument';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
 
@@ -63,7 +64,12 @@ type InvoiceSummary = {
   cancelled: boolean;
   replaced: boolean;
 };
-type Settings = { invoicePrefix: string; defaultTaxBps: number } | null;
+type Settings = {
+  invoicePrefix: string;
+  defaultTaxBps: number;
+  legalName?: string;
+  gstin?: string | null;
+} | null;
 const methods = [
   ['cash', 'Cash'],
   ['upi', 'UPI'],
@@ -126,6 +132,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
   const [payMode, setPayMode] = useState<Method | 'split'>('cash');
   // The desk is for billing; past bills and website-order invoices have their own tab.
   const [view, setView] = useState<'bill' | 'bills'>('bill');
+  const [previewing, setPreviewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [billKey, setBillKey] = useState(newKey);
@@ -481,6 +488,64 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
     } finally {
       setBusy(false);
     }
+  }
+
+  /** The bill as it will print, before it is saved: same layout as the issued invoice. */
+  function previewInvoice(): Invoice {
+    const settings = active.data?.settings;
+    const tenders =
+      payMode === 'split'
+        ? methods
+            .map(([method]) => ({
+              method,
+              amount_paise: rupeesToPaise(paid[method] || '0'),
+              reference: '',
+            }))
+            .filter((tender) => tender.amount_paise > 0)
+        : [{ method: payMode, amount_paise: totals.total, reference: '' }];
+    return {
+      id: 'preview',
+      invoice_number: editing ? `${editing.number} → new bill` : 'Number given on submit',
+      order_id: null,
+      channel: 'offline',
+      customer_name: name.trim() || 'Walk-in customer',
+      customer_email: '',
+      customer_phone: phone.trim(),
+      customer_address: '',
+      payment_method: payMode === 'split' ? 'split' : payMode,
+      payments: tenders,
+      note: 'Thank you for collecting with Tiny Kars!',
+      subtotal_paise: totals.gross,
+      shipping_paise: 0,
+      discount_paise: totals.discount,
+      tax_paise: totals.tax,
+      total_paise: totals.total,
+      created_at: new Date().toISOString(),
+      coupon_code: couponPreview?.code ?? '',
+      settings_snapshot: {
+        legalName: settings?.legalName ?? 'Tiny Kars',
+        gstin: settings?.gstin ?? null,
+        invoicePrefix: settings?.invoicePrefix ?? 'TK',
+        defaultTaxBps: taxBps,
+      },
+      corrections: [],
+      items: rows.map((row) => {
+        const price = rupeesToPaise(row.price || '0');
+        return {
+          product_id: row.productId,
+          sku: row.code || 'CUSTOM',
+          name:
+            row.kind === 'cars'
+              ? `${row.name} · ${row.quantity} car${row.quantity === 1 ? '' : 's'} from a set of ${row.piecesTotal}`
+              : row.name || 'Custom item',
+          hsn: '',
+          quantity: row.quantity,
+          unit_price_paise: price,
+          line_total_paise: price * row.quantity,
+          discount_paise: rupeesToPaise(row.discount || '0'),
+        };
+      }),
+    };
   }
 
   const today = new Date().toLocaleDateString('en-IN', {
@@ -924,6 +989,14 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
                 <button
                   type="button"
                   className="btn"
+                  disabled={!rows.length}
+                  onClick={() => setPreviewing(true)}
+                >
+                  <Eye size={17} /> Preview
+                </button>
+                <button
+                  type="button"
+                  className="btn"
                   disabled={busy}
                   onClick={() => void submit(true)}
                 >
@@ -943,6 +1016,43 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
         </div>
       </form>
 
+      {previewing && (
+        <Modal title="Bill preview" onClose={() => setPreviewing(false)} className="wide-modal">
+          <p className="muted">
+            Exactly how the bill will print. Nothing is saved until you press Submit or Print.
+          </p>
+          <div className="desk-bill-preview">
+            <InvoiceDocument invoice={previewInvoice()} />
+          </div>
+          <div className="cr-editor-actions">
+            <button type="button" className="btn" onClick={() => setPreviewing(false)}>
+              Back to the bill
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                setPreviewing(false);
+                void submit(true);
+              }}
+            >
+              <Printer size={16} /> Submit and print
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => {
+                setPreviewing(false);
+                void submit(false);
+              }}
+            >
+              <ReceiptText size={16} /> Submit
+            </button>
+          </div>
+        </Modal>
+      )}
       {view === 'bills' && manager && eligible.data && eligible.data.items.length > 0 && (
         <div className="panel">
           <h2>INVOICE A PAID WEBSITE ORDER</h2>

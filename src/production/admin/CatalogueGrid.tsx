@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AllCommunityModule,
   ModuleRegistry,
+  colorSchemeDark,
   themeQuartz,
   type CellClassParams,
   type CellValueChangedEvent,
@@ -13,6 +14,7 @@ import {
 } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Link, useNavigate } from 'react-router-dom';
+import { useStaffTheme } from '../staffTheme';
 import { Barcode, Columns3, Download, Pencil, RotateCcw, Save, Tag } from 'lucide-react';
 import { apiBase, money, mutate, request, send } from '../api';
 import { Modal, useUI } from '../ui';
@@ -80,8 +82,8 @@ const fieldLabels: Record<EditableField, string> = {
 };
 const viewKey = 'tinykars-catalogue-grid-columns';
 
-// Light, like the rest of the staff screens: a spreadsheet that reads like Excel.
-const theme = themeQuartz.withParams({
+// Follows the staff screens' light or dark mode: a spreadsheet that reads like Excel.
+const lightTheme = themeQuartz.withParams({
   backgroundColor: '#ffffff',
   foregroundColor: '#121826',
   headerBackgroundColor: '#f3f5f8',
@@ -90,6 +92,18 @@ const theme = themeQuartz.withParams({
   rowHoverColor: '#f7f9fb',
   selectedRowBackgroundColor: '#fde8ea',
   accentColor: '#d92535',
+  fontFamily: 'inherit',
+  fontSize: 13,
+  rowHeight: 36,
+  headerHeight: 38,
+  spacing: 6,
+});
+const darkTheme = themeQuartz.withPart(colorSchemeDark).withParams({
+  backgroundColor: '#11161e',
+  foregroundColor: '#f5f5f0',
+  headerBackgroundColor: '#161c26',
+  borderColor: '#272e3a',
+  accentColor: '#ef3340',
   fontFamily: 'inherit',
   fontSize: 13,
   rowHeight: 36,
@@ -126,6 +140,7 @@ export function CatalogueGrid({
   const ui = useUI();
   const navigate = useNavigate();
   const { csrfToken, superAdmin } = useRole();
+  const staffTheme = useStaffTheme();
   const api = useRef<GridApi<GridRow> | null>(null);
   const [rows, setRows] = useState<GridRow[] | null>(null);
   const [total, setTotal] = useState(0);
@@ -748,7 +763,7 @@ export function CatalogueGrid({
           }}
         >
           <AgGridReact<GridRow>
-            theme={theme}
+            theme={staffTheme === 'dark' ? darkTheme : lightTheme}
             rowData={rows ?? undefined}
             loading={rows === null}
             columnDefs={columns}

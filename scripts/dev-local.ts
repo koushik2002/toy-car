@@ -11,6 +11,10 @@ import { readConfig } from '../server/config.js';
 import { migrate } from '../server/migrate.js';
 import { localReviewAccounts, localReviewPassword } from './local-review-accounts.js';
 import { sampleImagePrefix, seedSampleCatalogue, seedSampleOrders } from './sample-catalogue.js';
+import { seedRealCatalogue } from './real-catalogue.js';
+
+// The client demo starts with the shop's real stock; tests and reviews use the sample cars.
+const realCatalogue = process.env.REAL_CATALOGUE === '1';
 
 if (process.env.NODE_ENV === 'production' || process.env.DATABASE_URL) {
   throw new Error(
@@ -64,24 +68,26 @@ if (!seeded.rowCount) {
      VALUES($1,'Local Collector','collector@tinykars.local',$2,'customer',now(),'9876500001')`,
     [collectorId, passwordHash],
   );
-  await pool.query(
-    `INSERT INTO catalogue_products
+  if (!realCatalogue) {
+    await pool.query(
+      `INSERT INTO catalogue_products
       (id,sku,name,brand,series,manufacture_year,scale,condition,price_paise,mrp_paise,
        available,description,published_at)
      VALUES($1,'482916-P000001','Blue Sports Car','Tiny Kars','Collector Series',2026,
        '1:64','New',129900,149900,10,'Local production walkthrough product.',now())`,
-    [productId],
-  );
-  for (let slot = 1; slot <= 5; slot += 1)
-    await pool.query(
-      'INSERT INTO catalogue_product_images(product_id,slot,url,alt) VALUES($1,$2,$3,$4)',
-      [
-        productId,
-        slot,
-        `${sampleImagePrefix}car-1-view-${slot}.webp`,
-        `Blue Sports Car view ${slot}`,
-      ],
+      [productId],
     );
+    for (let slot = 1; slot <= 5; slot += 1)
+      await pool.query(
+        'INSERT INTO catalogue_product_images(product_id,slot,url,alt) VALUES($1,$2,$3,$4)',
+        [
+          productId,
+          slot,
+          `${sampleImagePrefix}car-1-view-${slot}.webp`,
+          `Blue Sports Car view ${slot}`,
+        ],
+      );
+  }
   for (const account of localReviewAccounts) {
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
@@ -96,8 +102,15 @@ if (!seeded.rowCount) {
     [randomUUID(), sellerId],
   );
 
-  const sampleProducts = await seedSampleCatalogue(pool, sellerId);
-  await seedSampleOrders(pool, collectorId, sampleProducts);
+  if (realCatalogue) {
+    const owner = await pool.query<{ id: string }>(
+      "SELECT id FROM identity_users WHERE email='superadmin@tinykars.local'",
+    );
+    await seedRealCatalogue(pool, owner.rows[0]?.id ?? sellerId);
+  } else {
+    const sampleProducts = await seedSampleCatalogue(pool, sellerId);
+    await seedSampleOrders(pool, collectorId, sampleProducts);
+  }
 }
 
 // Local-only finance fixtures make points and store-credit controls visible during the client

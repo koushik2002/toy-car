@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
-import { Minus, Plus, Printer, ScanBarcode, TestTube2, Trash2 } from 'lucide-react';
+import { Eye, Minus, Plus, Printer, ScanBarcode, TestTube2, Trash2 } from 'lucide-react';
 import { money, request } from '../api';
-import { Empty, ErrorPanel, PageLoading } from '../ui';
+import { Empty, ErrorPanel, Modal, PageLoading } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, useRole } from './shared';
 import { LabelDesigner } from './LabelDesigner';
@@ -120,6 +120,7 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [paper, setPaper] = useState<Paper>(loadPaper);
   const [printing, setPrinting] = useState<'labels' | 'test' | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const scanRef = useRef<HTMLInputElement>(null);
   useEffect(() => localStorage.setItem(paperKey, JSON.stringify(paper)), [paper]);
 
@@ -417,6 +418,9 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
             : ''}
         </p>
         <div className="cr-actions">
+          <button className="btn" disabled={!labels.length} onClick={() => setPreviewing(true)}>
+            <Eye size={16} /> Print preview
+          </button>
           <button className="btn" onClick={() => setPrinting('test')}>
             <TestTube2 size={16} /> Print one test label
           </button>
@@ -429,46 +433,111 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
           </button>
         </div>
       </section>
+      {previewing && (
+        <Modal
+          title={`Print preview · ${labels.length} label${labels.length === 1 ? '' : 's'} on ${
+            paper.mode === 'sheet'
+              ? `${sheets.length} A4 sheet${sheets.length === 1 ? '' : 's'}`
+              : `${labels.length + blanks} roll page${labels.length === 1 ? '' : 's'}`
+          }`}
+          onClose={() => setPreviewing(false)}
+          className="wide-modal"
+        >
+          <p className="muted">Exactly what will come out of the printer, page by page.</p>
+          <div className={`label-preview-pages ${paper.mode === 'sheet' ? 'is-sheet' : 'is-roll'}`}>
+            <LabelPages template={template} paper={paper} sheets={sheets} test={false} numbered />
+          </div>
+          <div className="cr-editor-actions">
+            <button type="button" className="btn" onClick={() => setPreviewing(false)}>
+              Close
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setPreviewing(false);
+                setPrinting('labels');
+              }}
+            >
+              <Printer size={16} /> Print {labels.length} label{labels.length === 1 ? '' : 's'}
+            </button>
+          </div>
+        </Modal>
+      )}
       {printing &&
         createPortal(
           <div
             className={`label-print ${paper.mode === 'sheet' ? 'label-print-sheet' : 'label-print-roll'}`}
           >
-            {paper.mode === 'sheet'
-              ? sheets.map((page, pageIndex) => (
-                  <div className="label-page" key={pageIndex}>
-                    {page.map((item, index) =>
-                      item ? (
-                        <div
-                          key={item.key}
-                          className="label-slot"
-                          style={{
-                            left: `${paper.left + (index % paper.columns) * (template.widthMm + paper.gapX)}mm`,
-                            top: `${paper.top + Math.floor(index / paper.columns) * (template.heightMm + paper.gapY)}mm`,
-                          }}
-                        >
-                          <LabelView
-                            template={template}
-                            piece={item.piece}
-                            test={printing === 'test'}
-                          />
-                        </div>
-                      ) : null,
-                    )}
-                  </div>
-                ))
-              : printable.map((item) => (
-                  <LabelView
-                    key={item.key}
-                    template={template}
-                    piece={item.piece}
-                    test={printing === 'test'}
-                  />
-                ))}
+            <LabelPages
+              template={template}
+              paper={paper}
+              sheets={sheets}
+              test={printing === 'test'}
+            />
           </div>,
           // Printed straight from the page body, so nothing else on the page takes up paper.
           document.body,
         )}
     </div>
+  );
+}
+
+/** The printed pages: one label per page on a roll, or the A4 sticker-sheet layout. */
+function LabelPages({
+  template,
+  paper,
+  sheets,
+  test,
+  numbered = false,
+}: {
+  template: LabelTemplate;
+  paper: Paper;
+  sheets: ({ key: string; piece: LabelPiece } | null)[][];
+  test: boolean;
+  numbered?: boolean;
+}) {
+  if (paper.mode === 'sheet')
+    return (
+      <>
+        {sheets.map((page, pageIndex) => (
+          <div
+            className="label-page"
+            key={pageIndex}
+            data-page={numbered ? `Sheet ${pageIndex + 1}` : undefined}
+          >
+            {page.map((item, index) =>
+              item ? (
+                <div
+                  key={item.key}
+                  className="label-slot"
+                  style={{
+                    left: `${paper.left + (index % paper.columns) * (template.widthMm + paper.gapX)}mm`,
+                    top: `${paper.top + Math.floor(index / paper.columns) * (template.heightMm + paper.gapY)}mm`,
+                  }}
+                >
+                  <LabelView template={template} piece={item.piece} test={test} />
+                </div>
+              ) : null,
+            )}
+          </div>
+        ))}
+      </>
+    );
+  const items = sheets
+    .flat()
+    .filter((item): item is { key: string; piece: LabelPiece } => item !== null);
+  return (
+    <>
+      {items.map((item, index) =>
+        numbered ? (
+          <div className="label-roll-page" key={item.key} data-page={`Page ${index + 1}`}>
+            <LabelView template={template} piece={item.piece} test={test} />
+          </div>
+        ) : (
+          <LabelView key={item.key} template={template} piece={item.piece} test={test} />
+        ),
+      )}
+    </>
   );
 }

@@ -2127,12 +2127,12 @@ body.staff-light .admin-sidebar nav > a:hover {
   color: var(--text);
 }
 body.staff-light .admin-sidebar nav > a.active {
-  background: #fde8ea;
+  background: color-mix(in srgb, var(--red) 12%, transparent);
   color: var(--red);
   font-weight: 700;
 }
 body.staff-light .admin-nav-count {
-  background: #fde8ea;
+  background: color-mix(in srgb, var(--red) 12%, transparent);
   color: var(--red);
 }
 body.staff-light .toast {
@@ -2189,7 +2189,7 @@ body.staff-light th {
   font-weight: 700;
 }
 body.staff-light .admin-sidebar nav > .admin-nav-group > a.active {
-  background: #fde8ea;
+  background: color-mix(in srgb, var(--red) 12%, transparent);
 }
 body.staff-light .admin-sidebar nav > .admin-nav-group > a {
   color: #3d4655;
@@ -2265,7 +2265,7 @@ body.staff-light .admin-sidebar nav > .admin-nav-group > a {
 }
 .desk-pay-modes button.active {
   border-color: var(--red);
-  background: #fde8ea;
+  background: color-mix(in srgb, var(--red) 12%, transparent);
   color: var(--red);
   box-shadow: inset 0 0 0 1px var(--red);
 }
@@ -2330,7 +2330,7 @@ body.staff-light .status-draft {
 }
 .desk-scan:focus-within {
   border-color: var(--red);
-  outline: 3px solid #fde8ea;
+  outline: 3px solid color-mix(in srgb, var(--red) 18%, transparent);
   outline-offset: 0;
 }
 .desk-table .sheet-narrow {
@@ -2367,12 +2367,6 @@ body.staff-light .desk-scan input:focus-visible {
 .desk-table td:nth-child(3) {
   min-width: 140px;
 }
-.admin-heading-actions:has(.desk-tabs) {
-  align-items: flex-end;
-}
-.desk-tabs {
-  align-self: flex-end;
-}
 .desk-head > label {
   margin: 0;
   align-self: end;
@@ -2380,5 +2374,140 @@ body.staff-light .desk-scan input:focus-visible {
 @media (max-width: 1100px) {
   .desk-body {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Header row: title on the left; tabs and "Selling at" on one line, centred with it. */
+.admin-heading-actions:has(.desk-tabs) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.admin-heading-actions .desk-sell-from {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+}
+.admin-heading-actions .desk-sell-from select {
+  width: auto;
+  min-width: 170px;
+  padding: 9px 12px;
+}
+/* Bill details: labels on one line, values level with the boxes. */
+.desk-head {
+  align-items: start;
+}
+.desk-head > label {
+  align-self: start;
+}
+.desk-meta {
+  padding: 0;
+  font-size: 12px;
+  align-self: start;
+}
+.desk-meta span {
+  gap: 8px;
+}
+.desk-meta b {
+  display: flex;
+  align-items: center;
+  min-height: 46px;
+}
+.desk-side > .panel {
+  margin: 0;
+}
+/* Label print preview: every page as it will print. */
+.label-preview-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  max-height: 62vh;
+  overflow: auto;
+  padding: 18px;
+  background: #dfe3e8;
+  border-radius: 4px;
+}
+.label-preview-pages.is-sheet .label-page {
+  position: relative;
+  width: 210mm;
+  height: 297mm;
+  background: #fff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.2);
+  zoom: 0.45;
+  flex: none;
+}
+.label-preview-pages .label-slot {
+  position: absolute;
+}
+.label-preview-pages .label-slot .label {
+  outline: 0.2mm dashed #c8ccd2;
+}
+.label-roll-page {
+  position: relative;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+  zoom: 1.6;
+}
+.label-roll-page::after,
+.label-preview-pages .label-page::after {
+  content: attr(data-page);
+  position: absolute;
+  left: 0;
+  bottom: -16px;
+  font-size: 9px;
+  color: #4b5563;
+}
+.label-preview-pages.is-sheet .label-page::after {
+  bottom: -40px;
+  font-size: 22px;
+}
+/* Bill preview before it is saved. */
+.desk-bill-preview {
+  max-height: 64vh;
+  overflow: auto;
+  padding: 16px;
+  background: #dfe3e8;
+  border-radius: 4px;
+}
+.desk-bill-preview .bill-document {
+  margin: 0 auto;
+  background: #fff;
+  color: #121826;
+}
+.desk-buttons {
+  grid-template-columns: 1fr 1fr 1.6fr;
+}
+/* Preview and Print side by side; Submit gets its own full-width row. */
+.desk-buttons {
+  grid-template-columns: 1fr 1fr;
+}
+.desk-buttons .btn {
+  min-width: 0;
+  padding-inline: 10px;
+}
+.desk-buttons .btn-primary {
+  grid-column: 1 / -1;
+}
+.desk-pay-modes button {
+  min-width: 0;
+}
+@media (max-width: 480px) {
+  .desk-pay-modes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .admin-heading-actions:has(.desk-tabs) {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .admin-heading-actions .desk-sell-from {
+    flex: 1 1 100%;
+  }
+  .admin-heading-actions .desk-sell-from select {
+    min-width: 0;
+    flex: 1;
   }
 }

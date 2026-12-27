@@ -895,3 +895,78 @@ test.describe('label designer', () => {
     ).toBeVisible();
   });
 });
+
+test.describe('previews, themes and label files', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('switches dark and light mode and remembers it', async ({ page }) => {
+    await page.goto('/admin/billing');
+    await expect(page.locator('body')).toHaveClass(/staff-light/);
+    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await expect(page.locator('body')).not.toHaveClass(/staff-light/);
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Switch to light mode' })).toBeVisible();
+    await page.getByRole('button', { name: 'Switch to light mode' }).click();
+    await expect(page.locator('body')).toHaveClass(/staff-light/);
+  });
+
+  test('previews a bill before saving it', async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/billing');
+    const scan = page.getByLabel('Scan a label or type a SKU');
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    const preview = page.getByRole('dialog', { name: 'Bill preview' });
+    await expect(preview).toContainText('Blue Sports Car');
+    await expect(preview).toContainText('Number given on submit');
+    await preview.getByRole('button', { name: 'Back to the bill' }).click();
+    await expect(page.locator('table.desk-table tbody tr')).toHaveCount(1);
+  });
+
+  test('exports a label design, imports it back and previews the print', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/labels');
+    await page.getByRole('tab', { name: 'Design labels' }).click();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    const file = JSON.parse(
+      await (await import('node:fs/promises')).readFile((await (await download).path())!, 'utf8'),
+    );
+    expect(file.format).toBe('tiny-kars-label-v1');
+    const name = `E2E imported ${unique()}`;
+    await page.getByLabel('Import a label design or picture').setInputFiles({
+      name: 'shop.label.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ ...file, name })),
+    });
+    await expect(page.getByRole('button', { name: new RegExp(name) })).toBeVisible();
+    await expect(page.getByLabel('Design name')).toHaveValue(name);
+
+    // Two fresh pieces to label: the roll preview shows one page per label.
+    const csrf = ((await (await page.request.get('/api/auth/me')).json()) as { csrfToken: string })
+      .csrfToken;
+    const stocked = await page.request.post('/api/admin/stock-in', {
+      headers: { 'X-CSRF-Token': csrf, Origin: new URL(page.url()).origin },
+      data: {
+        supplierName: `E2E Supplier ${unique()}`,
+        rows: [1, 2].map(() => ({
+          name: `E2E Label Car ${unique()}`,
+          brand: 'Acme',
+          purchasePricePaise: 10000,
+          stickerPricePaise: 19900,
+        })),
+      },
+    });
+    const codes = (
+      (await stocked.json()) as { receipt: { pieces: { code: string }[] } }
+    ).receipt.pieces.map((piece) => piece.code);
+    await page.goto(`/admin/labels?codes=${codes.join(',')}`);
+    await expect(page.locator('table.sheet tbody tr')).toHaveCount(2);
+    await page.getByLabel('Paper').selectOption('roll');
+    await page.getByRole('button', { name: 'Print preview' }).click();
+    await expect(page.locator('.label-preview-pages .label-roll-page')).toHaveCount(2);
+  });
+});
