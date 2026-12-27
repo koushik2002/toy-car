@@ -14,6 +14,7 @@ type Status = (typeof statuses)[number];
 type SheetQuery = {
   status?: Status;
   eventId?: string;
+  productId?: string;
   q?: string;
   soldFrom?: string;
   soldTo?: string;
@@ -98,6 +99,7 @@ export async function registerStockSheetRoutes(
           properties: {
             status: { type: 'string', enum: [...statuses] },
             eventId: { type: 'string', format: 'uuid' },
+            productId: { type: 'string', format: 'uuid' },
             q: { type: 'string', maxLength: 100 },
             soldFrom: { type: 'string', format: 'date' },
             soldTo: { type: 'string', format: 'date' },
@@ -118,6 +120,7 @@ export async function registerStockSheetRoutes(
       };
       if (query.status) add((n) => `${statusSql}=$${n}`, query.status);
       if (query.eventId) add((n) => `(u.event_id=$${n} OR inv.event_id=$${n})`, query.eventId);
+      if (query.productId) add((n) => `u.product_id=$${n}`, query.productId);
       if (query.q?.trim())
         add(
           (n) =>
@@ -167,13 +170,17 @@ export async function registerStockSheetRoutes(
   const codeParams = {
     type: 'object',
     required: ['code'],
-    properties: { code: { type: 'string', pattern: '^[0-9]{7}$' } },
+    properties: { code: { type: 'string', pattern: '^[A-Za-z0-9-]{1,30}$' } },
   } as const;
 
-  /** The super admin corrects a piece's purchase or sticker price. */
+  /**
+   * The super admin corrects a piece's purchase or sticker price, or changes its SKU (its
+   * barcode), for example to match a number already printed on the box. The old SKU keeps
+   * scanning, so labels already stuck on still work.
+   */
   app.patch<{
     Params: { code: string };
-    Body: { purchasePricePaise?: number; stickerPricePaise?: number };
+    Body: { purchasePricePaise?: number; stickerPricePaise?: number; code?: string };
   }>(
     '/api/admin/units/:code',
     {
@@ -187,6 +194,7 @@ export async function registerStockSheetRoutes(
           properties: {
             purchasePricePaise: { type: 'integer', minimum: 0, maximum: 100000000 },
             stickerPricePaise: { type: 'integer', minimum: 0, maximum: 100000000 },
+            code: { type: 'string', pattern: '^[A-Za-z0-9-]{3,30}$' },
           },
         },
       },
@@ -195,16 +203,19 @@ export async function registerStockSheetRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
       const b = request.body;
+      const current = request.params.code.toUpperCase();
+      const wanted = b.code?.trim().toUpperCase();
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
         const before = await client.query<{
           id: string;
+          product_id: string;
           purchase_price_paise: number | null;
           sticker_price_paise: number | null;
         }>(
-          'SELECT id,purchase_price_paise,sticker_price_paise FROM inventory_units WHERE code=$1 FOR UPDATE',
-          [request.params.code],
+          'SELECT id,product_id,purchase_price_paise,sticker_price_paise FROM inventory_units WHERE code=$1 FOR UPDATE',
+          [current],
         );
         if (!before.rowCount) {
           await client.query('ROLLBACK');
@@ -215,22 +226,51 @@ export async function registerStockSheetRoutes(
              sticker_price_paise=COALESCE($3,sticker_price_paise) WHERE id=$1`,
           [before.rows[0].id, b.purchasePricePaise ?? null, b.stickerPricePaise ?? null],
         );
-        await audit(client, request, 'unit.prices_changed', session.user.id, before.rows[0].id, {
-          code: request.params.code,
-          before: {
-            purchasePricePaise: before.rows[0].purchase_price_paise,
-            stickerPricePaise: before.rows[0].sticker_price_paise,
-          },
-          after: b,
-        });
+        if (wanted && wanted !== current) {
+          const taken = await client.query('SELECT 1 FROM catalogue_codes WHERE code=$1', [wanted]);
+          if (taken.rowCount) {
+            await client.query('ROLLBACK');
+            return fail(
+              reply,
+              409,
+              'SKU_TAKEN',
+              `${wanted} is already the SKU or barcode of another piece or model.`,
+            );
+          }
+          await client.query('UPDATE inventory_units SET code=$2 WHERE id=$1', [
+            before.rows[0].id,
+            wanted,
+          ]);
+          // The old number stays as a second label of the same piece.
+          await client.query("UPDATE catalogue_codes SET kind='serial' WHERE code=$1", [current]);
+          await client.query(
+            "INSERT INTO catalogue_codes(code,product_id,unit_id,kind) VALUES($1,$2,$3,'unit')",
+            [wanted, before.rows[0].product_id, before.rows[0].id],
+          );
+          await audit(client, request, 'unit.sku_changed', session.user.id, before.rows[0].id, {
+            from: current,
+            to: wanted,
+          });
+        }
+        if (b.purchasePricePaise !== undefined || b.stickerPricePaise !== undefined)
+          await audit(client, request, 'unit.prices_changed', session.user.id, before.rows[0].id, {
+            code: request.params.code,
+            before: {
+              purchasePricePaise: before.rows[0].purchase_price_paise,
+              stickerPricePaise: before.rows[0].sticker_price_paise,
+            },
+            after: b,
+          });
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');
+        if ((error as { code?: string }).code === '23505')
+          return fail(reply, 409, 'SKU_TAKEN', `${wanted} is already used by another piece.`);
         throw error;
       } finally {
         client.release();
       }
-      return { unit: await loadUnit(request.params.code) };
+      return { unit: await loadUnit(wanted ?? current) };
     },
   );
 
@@ -257,7 +297,7 @@ export async function registerStockSheetRoutes(
         await client.query('BEGIN');
         const unit = await client.query<{ id: string; product_id: string }>(
           'SELECT id,product_id FROM inventory_units WHERE code=$1',
-          [request.params.code],
+          [request.params.code.toUpperCase()],
         );
         if (!unit.rowCount) {
           await client.query('ROLLBACK');

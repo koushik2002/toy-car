@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, Download, Pencil, Printer, Search } from 'lucide-react';
 import { dateTime, money, mutate, request, send } from '../api';
 import { Empty, Modal, useUI } from '../ui';
@@ -64,6 +64,9 @@ const setText = (row: SheetRow) =>
 /** Every piece the shop has had, one row per SKU, like the shop's own Excel sheet. */
 export function StockSheet() {
   const { superAdmin } = useRole();
+  // "See pieces" on the products page opens the sheet for one model.
+  const [params, setParams] = useSearchParams();
+  const model = params.get('model');
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
@@ -85,6 +88,7 @@ export function StockSheet() {
   if (search) filter.set('q', search);
   if (status) filter.set('status', status);
   if (eventId) filter.set('eventId', eventId);
+  if (model) filter.set('productId', model);
   if (soldFrom) filter.set('soldFrom', soldFrom);
   if (soldTo) filter.set('soldTo', soldTo);
   const sheet = useResource<Page>(
@@ -224,6 +228,22 @@ export function StockSheet() {
           />
         </label>
       </div>
+      {model && (
+        <p className="notice">
+          Showing the pieces of one model{rows[0] ? `: ${rows[0].name}` : ''}.{' '}
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => {
+              const next = new URLSearchParams(params);
+              next.delete('model');
+              setParams(next, { replace: true });
+            }}
+          >
+            Show every piece
+          </button>
+        </p>
+      )}
       <div className="stock-sheet-bar">
         {totals && (
           <p>
@@ -403,6 +423,9 @@ function EditPiece({
   async function savePrices(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
+    const sku = String(data.get('sku') || '')
+      .trim()
+      .toUpperCase();
     setBusy(true);
     const ok = await ui.run(
       () =>
@@ -412,10 +435,13 @@ function EditPiece({
           {
             purchasePricePaise: rupeesToPaise(data.get('purchase')),
             stickerPricePaise: rupeesToPaise(data.get('sticker')),
+            ...(sku && sku !== row.code ? { code: sku } : {}),
           },
           csrfToken,
         ),
-      `Prices of ${row.code} saved.`,
+      sku && sku !== row.code
+        ? `SKU changed to ${sku}. The old number ${row.code} still scans.`
+        : `${row.code} saved.`,
     );
     setBusy(false);
     if (ok) onSaved();
@@ -433,11 +459,22 @@ function EditPiece({
   }
   const rupees = (paise: number | null) => (paise === null ? '' : (paise / 100).toFixed(2));
   return (
-    <Modal title={`SKU ${row.code}`} onClose={onClose}>
+    <Modal title={`Edit ${row.code}`} onClose={onClose}>
       <p className="muted">
         {row.name} · {row.brand}
       </p>
       <form onSubmit={(event) => void savePrices(event)} className="stock-sheet-edit">
+        <label className="stock-sheet-sku">
+          SKU (barcode)
+          <input
+            name="sku"
+            required
+            minLength={3}
+            maxLength={30}
+            pattern="[A-Za-z0-9-]+"
+            defaultValue={row.code}
+          />
+        </label>
         <label>
           Purchase price ₹
           <input
@@ -457,7 +494,7 @@ function EditPiece({
           />
         </label>
         <button className="btn btn-primary" disabled={busy}>
-          Save prices
+          Save
         </button>
       </form>
       {row.status === 'in_stock' && (

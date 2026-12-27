@@ -2058,8 +2058,8 @@ suite('production catalogue and identity against PostgreSQL', () => {
       expect.objectContaining({
         id: productId,
         sku: productSku,
-        // Labels carry the short 7-digit code; the SKU still finds the product.
-        barcode: expect.stringMatching(/^[1-9]\d{6}$/),
+        // A model has an internal M number; 7-digit SKUs belong to pieces only.
+        barcode: expect.stringMatching(/^M\d{6}$/),
         pricePaise: 10000,
         available: 3,
       }),
@@ -2454,8 +2454,8 @@ suite('production catalogue and identity against PostgreSQL', () => {
         serialProduct,
       ])
     ).rows[0].code;
-    expect(productCode).toMatch(/^[1-9]\d{6}$/);
-    expect(Number(productCode)).toBeGreaterThanOrEqual(1000001);
+    // Models take internal M numbers, so the 7-digit series is left to the pieces.
+    expect(productCode).toMatch(/^M\d{6}$/);
     for (const unit of codes.rows) expect(unit.code).toMatch(/^[1-9]\d{6}$/);
 
     const headersFor = async (email: string) => {
@@ -4220,6 +4220,98 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(invoice.headers['content-type']).toBe('application/pdf');
     expect(invoice.headers['content-disposition']).toMatch(/\.pdf"$/);
     expect(invoice.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+  });
+
+  it('keeps the 7-digit series for pieces, lets the super admin change a SKU and type one at stock in', async () => {
+    const password = 'sku password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), owner: randomUUID() };
+    const emails = {
+      admin: `sku-admin-${randomUUID()}@example.com`,
+      owner: `sku-owner-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Sku Admin',$2,$5,'admin',now()),($3,'Sku Owner',$4,$5,'super_admin',now())`,
+      [ids.admin, emails.admin, ids.owner, emails.owner, hash],
+    );
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const owner = await headersFor(emails.owner);
+    const typed = `${Math.floor(100000 + Math.random() * 899999)}`;
+    const name = `Sku Car ${randomUUID().slice(0, 6)}`;
+    const stockIn = (rows: Record<string, unknown>[]) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/admin/stock-in',
+        headers: admin,
+        payload: { supplierName: `Sku Supplier ${randomUUID().slice(0, 6)}`, rows },
+      });
+    const row = { name, brand: 'Acme', purchasePricePaise: 10000, stickerPricePaise: 20000 };
+    expect(
+      (
+        await stockIn([
+          { ...row, sku: typed },
+          { ...row, sku: typed },
+        ])
+      ).json().error.code,
+    ).toBe('STOCK_IN_SKU');
+    // One piece keeps the number already printed on it; the other gets the next 7-digit SKU.
+    const saved = await stockIn([{ ...row, sku: typed }, row]);
+    expect(saved.statusCode, saved.body).toBe(201);
+    const pieces = saved.json().receipt.pieces as { code: string; productId: string }[];
+    const codes = pieces.map((piece) => piece.code).sort();
+    expect(codes).toContain(typed);
+    const generated = codes.find((code) => code !== typed)!;
+    expect(generated).toMatch(/^[1-9]\d{6}$/);
+    expect((await stockIn([{ ...row, sku: typed }])).json().error.code).toBe('SKU_TAKEN');
+    // The model itself takes an internal number outside the 7-digit series.
+    const model = await pool.query<{ code: string }>(
+      'SELECT code FROM catalogue_products WHERE id=$1',
+      [pieces[0].productId],
+    );
+    expect(model.rows[0].code).toMatch(/^M\d{6}$/);
+
+    // Changing a SKU: super admin only, never to a number in use; the old label still scans.
+    const change = (headers: Record<string, string>, from: string, to: string) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/api/admin/units/${from}`,
+        headers,
+        payload: { code: to },
+      });
+    expect((await change(admin, generated, 'TK-OLD-1')).statusCode).toBe(403);
+    expect((await change(owner, generated, typed)).json().error.code).toBe('SKU_TAKEN');
+    const changed = await change(owner, generated, 'tk-old-1');
+    expect(changed.statusCode, changed.body).toBe(200);
+    expect(changed.json().unit).toMatchObject({ code: 'TK-OLD-1', name });
+    const scan = async (code: string) =>
+      (await app.inject({ method: 'GET', url: `/api/codes/${code}`, headers: admin })).json();
+    expect((await scan('TK-OLD-1')).unit.code).toBe('TK-OLD-1');
+    expect((await scan(generated)).unit.code).toBe('TK-OLD-1');
+    // The stock sheet lists the model's pieces under their current SKUs.
+    const sheet = (
+      await app.inject({
+        method: 'GET',
+        url: `/api/admin/stock-sheet?productId=${pieces[0].productId}`,
+        headers: admin,
+      })
+    ).json();
+    expect(sheet.items.map((item: { code: string }) => item.code).sort()).toEqual(
+      ['TK-OLD-1', typed].sort(),
+    );
   });
 
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {

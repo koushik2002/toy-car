@@ -326,7 +326,7 @@ function ProductEditor({
               label={product.published ? 'Live' : 'Draft'}
             />
             <span>
-              {product.sku} · {product.available} in stock
+              {product.available} piece{product.available === 1 ? '' : 's'} in stock
             </span>
             <a
               className="text-link"

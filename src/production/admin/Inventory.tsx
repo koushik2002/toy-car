@@ -133,7 +133,6 @@ export function InventoryPage() {
                 <table>
                   <thead>
                     <tr>
-                      <th>Code</th>
                       <th>Model</th>
                       <th>Website stock</th>
                       <th>Alert threshold</th>
@@ -157,7 +156,7 @@ export function InventoryPage() {
                   <thead>
                     <tr>
                       <th>When (IST)</th>
-                      <th>Code</th>
+                      <th>Model</th>
                       <th>Before → After</th>
                       <th>Reason</th>
                       <th>Who</th>
@@ -167,10 +166,7 @@ export function InventoryPage() {
                     {movements.data?.items.map((movement) => (
                       <tr key={movement.id}>
                         <td>{dateTime(movement.at)}</td>
-                        <td>
-                          {movement.sku}
-                          <small>{movement.name}</small>
-                        </td>
+                        <td>{movement.name}</td>
                         <td>
                           <b>{movement.before}</b> →{' '}
                           <b className={movement.after < movement.before ? 'red' : 'saving'}>
@@ -254,7 +250,6 @@ function StockRow({
   const low = product.available <= product.lowStockThreshold;
   return (
     <tr>
-      <td>{product.sku}</td>
       <td>
         <b>{product.name}</b>
         <small>

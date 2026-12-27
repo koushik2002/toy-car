@@ -33,6 +33,8 @@ type PieceRow = {
   purchasePricePaise: number;
   stickerPricePaise: number;
   piecesInSet?: number;
+  /** A SKU already printed on the piece; left out, the next 7-digit number is given. */
+  sku?: string;
 };
 type StockInBody = {
   supplierName: string;
@@ -69,6 +71,7 @@ const stockInSchema = {
           purchasePricePaise: paise,
           stickerPricePaise: paise,
           piecesInSet: { type: 'integer', minimum: 1, maximum: 100 },
+          sku: { type: 'string', pattern: '^$|^[A-Za-z0-9-]{3,30}$' },
         },
       },
     },
@@ -155,6 +158,13 @@ export async function registerPurchaseRoutes(
   const handled = (reply: FastifyReply, error: unknown) => {
     if (error instanceof PurchaseFailure)
       return fail(reply, error.status, error.code, error.message);
+    if ((error as { code?: string }).code === '23505')
+      return fail(
+        reply,
+        409,
+        'SKU_TAKEN',
+        'A typed SKU is already in use. Leave it blank to get a new one.',
+      );
     if ((error as { code?: string }).code === '23503')
       return fail(
         reply,
@@ -306,6 +316,22 @@ export async function registerPurchaseRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
       if (!session) return reply;
       const b = request.body;
+      const skus = b.rows.map((row) => row.sku?.trim().toUpperCase()).filter(Boolean) as string[];
+      if (new Set(skus).size !== skus.length)
+        return fail(reply, 400, 'STOCK_IN_SKU', 'The same SKU is typed on two rows.');
+      if (skus.length) {
+        const taken = await pool.query<{ code: string }>(
+          'SELECT code FROM catalogue_codes WHERE code=ANY($1::text[])',
+          [skus],
+        );
+        if (taken.rowCount)
+          return fail(
+            reply,
+            409,
+            'SKU_TAKEN',
+            `Already in use: ${taken.rows.map((row) => row.code).join(', ')}. Leave the SKU blank to get a new one.`,
+          );
+      }
       for (const [index, row] of b.rows.entries())
         if (!row.productId && (!row.name?.trim() || !row.brand?.trim()))
           return fail(
@@ -431,10 +457,12 @@ export async function registerPurchaseRoutes(
             for (const index of indexes) {
               const row = b.rows[index];
               const pieces = row.piecesInSet ?? 1;
+              const sku = row.sku?.trim().toUpperCase() || null;
               await client.query(
                 `INSERT INTO inventory_units(id,product_id,code,serial_code,purchase_receipt_id,
                    purchase_price_paise,sticker_price_paise,pieces_total,pieces_left)
-                 SELECT $1,$2,c,c,$3,$4,$5,$6,$6 FROM catalogue_next_scan_code() c`,
+                 SELECT $1,$2,c,c,$3,$4,$5,$6,$6
+                   FROM (SELECT COALESCE($7::text, catalogue_next_scan_code()) AS c) given`,
                 [
                   randomUUID(),
                   productId,
@@ -442,6 +470,7 @@ export async function registerPurchaseRoutes(
                   row.purchasePricePaise,
                   row.stickerPricePaise,
                   pieces,
+                  sku,
                 ],
               );
             }

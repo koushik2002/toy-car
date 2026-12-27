@@ -520,7 +520,6 @@ export function EventDetailPage() {
             <table>
               <thead>
                 <tr>
-                  <th>Code</th>
                   <th>Model</th>
                   <th>Taken</th>
                   <th>Back</th>
@@ -534,7 +533,6 @@ export function EventDetailPage() {
               <tbody>
                 {board.map((row) => (
                   <tr key={row.productId}>
-                    <td>{row.code}</td>
                     <td>{row.name}</td>
                     <td>{row.taken}</td>
                     <td>{row.returned}</td>

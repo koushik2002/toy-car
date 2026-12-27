@@ -207,6 +207,8 @@ type Row = {
   /** Typed by hand; when blank the price worked out from the invoice is used. */
   purchase: string;
   sticker: string;
+  /** A SKU already printed on the piece; blank gives the next 7-digit number. */
+  sku: string;
 };
 let rowCounter = 0;
 const rowKey = () => `row-${++rowCounter}`;
@@ -219,6 +221,7 @@ const blankRow = (): Row => ({
   pieces: '1',
   purchase: '',
   sticker: '',
+  sku: '',
 });
 
 const knownBrands = [
@@ -287,6 +290,7 @@ async function excelRows(file: File): Promise<Row[]> {
     sticker: column(/sticker/, /mrp|selling price/, /^price$/),
     quantity: column(/^qty|quantity/),
     pieces: column(/pieces|set of/),
+    sku: column(/^sku$|barcode/),
   };
   const rows: Row[] = [];
   for (const cells of sheet.slice(headerIndex + 1)) {
@@ -304,6 +308,8 @@ async function excelRows(file: File): Promise<Row[]> {
         pieces: get(at.pieces) || '1',
         purchase: get(at.cost),
         sticker: get(at.sticker),
+        // One SKU belongs to one piece, so a repeated row gets new numbers.
+        sku: count === 1 ? get(at.sku) : '',
       });
   }
   return rows.slice(0, 500);
@@ -380,6 +386,7 @@ function StockInPage() {
               pieces: String(item.piecesInSet),
               purchase: '',
               sticker: '',
+              sku: '',
             })),
           ),
         );
@@ -469,6 +476,7 @@ function StockInPage() {
             piecesInSet: Number(row.pieces),
             purchasePricePaise: purchaseOf(row)!,
             stickerPricePaise: rupeesToPaise(row.sticker),
+            ...(row.sku.trim() ? { sku: row.sku.trim() } : {}),
           })),
         },
         csrfToken,
@@ -592,6 +600,7 @@ function StockInPage() {
             <thead>
               <tr>
                 <th>#</th>
+                <th>SKU</th>
                 <th>Product name</th>
                 <th>Brand</th>
                 <th>Scale</th>
@@ -611,6 +620,16 @@ function StockInPage() {
                 return (
                   <tr key={row.key}>
                     <td>{index + 1}</td>
+                    <td>
+                      <input
+                        className="sheet-sku"
+                        aria-label={`Row ${index + 1} SKU`}
+                        value={row.sku}
+                        placeholder="New"
+                        maxLength={30}
+                        onChange={(event) => update(row.key, { sku: event.target.value })}
+                      />
+                    </td>
                     <td>
                       <input
                         aria-label={`Row ${index + 1} product name`}
@@ -682,7 +701,7 @@ function StockInPage() {
                         onClick={() =>
                           setRows((current) => [
                             ...current.slice(0, index + 1),
-                            { ...row, key: rowKey() },
+                            { ...row, key: rowKey(), sku: '' },
                             ...current.slice(index + 1),
                           ])
                         }
@@ -723,8 +742,10 @@ function StockInPage() {
           </p>
         </div>
         <p className="muted stock-in-hint">
-          Purchase price is worked out from the invoice: the price after the supplier&rsquo;s
-          discount, plus GST, plus a share of shipping by value. Type over it to change it.
+          Leave SKU as &ldquo;New&rdquo; to get the next 7-digit number, or type the number already
+          printed on the piece. Purchase price is worked out from the invoice: the price after the
+          supplier&rsquo;s discount, plus GST, plus a share of shipping by value. Type over it to
+          change it.
         </p>
       </div>
       <div className="cr-editor-actions">

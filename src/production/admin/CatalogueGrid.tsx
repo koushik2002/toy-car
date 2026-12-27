@@ -13,7 +13,7 @@ import {
   type ValueParserParams,
 } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { Barcode, Columns3, Download, Pencil, RotateCcw, Save, Tag } from 'lucide-react';
 import { apiBase, money, mutate, request, send } from '../api';
 import { Modal, useUI } from '../ui';
@@ -147,7 +147,6 @@ export function CatalogueGrid({
       return [];
     }
   });
-  const [renaming, setRenaming] = useState<GridRow | null>(null);
   const [newCategory, setNewCategory] = useState(false);
 
   const load = useCallback(async () => {
@@ -221,13 +220,6 @@ export function CatalogueGrid({
         suppressHeaderMenuButton: true,
       },
       {
-        field: 'code',
-        headerName: 'Code',
-        width: 100,
-        pinned: 'left',
-        filter: 'agTextColumnFilter',
-      },
-      {
         field: 'name',
         headerName: 'Name',
         width: 240,
@@ -236,15 +228,6 @@ export function CatalogueGrid({
         filter: 'agTextColumnFilter',
         cellClassRules,
         tooltipValueGetter: errorTip,
-      },
-      {
-        field: 'sku',
-        headerName: 'SKU',
-        width: 150,
-        filter: 'agTextColumnFilter',
-        tooltipValueGetter: () =>
-          superAdmin ? 'Double-click to change the SKU' : 'Only the super admin can change a SKU',
-        onCellDoubleClicked: (event) => superAdmin && event.data && setRenaming(event.data),
       },
       { field: 'brand', headerName: 'Brand', width: 130, filter: 'agTextColumnFilter' },
       { field: 'series', headerName: 'Series', width: 130, filter: 'agTextColumnFilter' },
@@ -383,11 +366,18 @@ export function CatalogueGrid({
       },
       {
         field: 'available',
-        headerName: 'Stock',
-        width: 90,
-        type: 'rightAligned',
+        headerName: 'Pieces',
+        width: 110,
         filter: 'agNumberColumnFilter',
-        tooltipValueGetter: () => 'Change stock from Inventory, so every change has a reason.',
+        tooltipValueGetter: () =>
+          'Each piece has its own SKU. Click to see them on the stock sheet.',
+        // Every piece has its own SKU (its barcode): they are listed on the stock sheet.
+        cellRenderer: (params: ICellRendererParams<GridRow>) =>
+          params.data ? (
+            <Link className="text-link" to={`/admin/inventory?model=${params.data.id}`}>
+              {params.data.available} · SKUs
+            </Link>
+          ) : null,
         cellClass: (params) =>
           params.data && params.data.available <= params.data.lowStockThreshold ? 'cell-low' : '',
       },
@@ -870,17 +860,6 @@ export function CatalogueGrid({
           </div>
         </Modal>
       )}
-      {renaming && (
-        <SkuDialog
-          row={renaming}
-          onClose={() => setRenaming(null)}
-          onSaved={(row) => {
-            original.current[row.id] = row;
-            api.current?.getRowNode(row.id)?.setData({ ...row });
-            setRenaming(null);
-          }}
-        />
-      )}
       {newCategory && (
         <CategoryDialog
           onClose={() => setNewCategory(false)}
@@ -895,68 +874,6 @@ export function CatalogueGrid({
         />
       )}
     </div>
-  );
-}
-
-function SkuDialog({
-  row,
-  onClose,
-  onSaved,
-}: {
-  row: GridRow;
-  onClose: () => void;
-  onSaved: (row: GridRow) => void;
-}) {
-  const ui = useUI();
-  const { csrfToken } = useRole();
-  const [sku, setSku] = useState(row.sku);
-  const [busy, setBusy] = useState(false);
-  return (
-    <Modal title={`Change SKU · ${row.name}`} onClose={onClose}>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          setBusy(true);
-          void ui
-            .run(async () => {
-              const result = await mutate<{ row: GridRow }>(
-                `/admin/products/${row.id}/sku`,
-                { sku: sku.trim(), version: row.version },
-                csrfToken,
-              );
-              onSaved(result.row);
-            }, 'SKU changed. Labels with the old SKU still scan.')
-            .finally(() => setBusy(false));
-        }}
-      >
-        <p className="muted">
-          The scan code {row.code} does not change. Labels already printed with {row.sku} will keep
-          scanning; past invoices keep the SKU they were issued with.
-        </p>
-        <label>
-          New SKU
-          <input
-            required
-            minLength={3}
-            maxLength={80}
-            pattern="[A-Za-z0-9._\-]+"
-            value={sku}
-            onChange={(event) => setSku(event.target.value)}
-          />
-        </label>
-        <div className="cr-editor-actions">
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            className="btn btn-primary"
-            disabled={busy || sku.trim().toUpperCase() === row.sku}
-          >
-            Change SKU
-          </button>
-        </div>
-      </form>
-    </Modal>
   );
 }
 

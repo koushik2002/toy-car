@@ -916,7 +916,7 @@ suite('storefront, account and operations features against PostgreSQL', () => {
     expect(lookup.json().items[0]).toMatchObject({
       id: productId,
       sku,
-      barcode: expect.stringMatching(/^[1-9]\d{6}$/),
+      barcode: expect.stringMatching(/^M\d{6}$/),
       pricePaise: 100000,
       available: 3,
     });

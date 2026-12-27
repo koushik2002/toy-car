@@ -1455,8 +1455,13 @@
   min-width: 140px;
   padding: 6px 8px;
 }
-.sheet td:nth-child(2) input {
-  min-width: 260px;
+.sheet td:nth-child(3) input {
+  min-width: 240px;
+}
+.sheet .sheet-sku {
+  min-width: 96px;
+  width: 104px;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
 }
 .sheet .sheet-narrow {
   min-width: 64px;
@@ -1540,7 +1545,7 @@
 }
 .stock-sheet-edit {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr 1fr 1fr auto;
   gap: 12px;
   align-items: end;
 }

@@ -370,7 +370,6 @@ test.describe('control room (super admin)', () => {
       page.locator(`.ag-row[row-id="${rowId}"] [col-id="${column}"]`).first();
     const price = cell('pricePaise');
     const name = await cell('name').innerText();
-    const code = await cell('code').innerText();
     // A selling price above MRP is refused and stays marked for fixing.
     const current = Number((await price.innerText()).replace(/[^\d.]/g, ''));
     await price.dblclick();
@@ -398,7 +397,7 @@ test.describe('control room (super admin)', () => {
     await review.getByRole('button', { name: /^Save 1 change/ }).click();
     await expect(bar).toBeHidden();
     await page.reload();
-    await page.getByLabel('Search products').fill(code);
+    await page.getByLabel('Search products').fill(name);
     await expect(cell('pricePaise')).toHaveText(`₹${Number(next).toLocaleString('en-IN')}`);
   });
 
