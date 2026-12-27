@@ -82,8 +82,8 @@ async function tx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
     client.release();
   }
 }
-export async function audit(
-  client: Pick<PoolClient, 'query'>,
+async function audit(
+  client: PoolClient,
   request: FastifyRequest,
   action: string,
   userId: string,
@@ -146,7 +146,7 @@ export async function registerAdminCatalogueRoutes(
     if (query.q?.trim()) {
       values.push(`%${query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
       where.push(
-        `(p.name ILIKE $${values.length} ESCAPE '\\' OR p.sku ILIKE $${values.length} ESCAPE '\\' OR p.brand ILIKE $${values.length} ESCAPE '\\' OR p.code ILIKE $${values.length} ESCAPE '\\')`,
+        `(p.name ILIKE $${values.length} ESCAPE '\\' OR p.sku ILIKE $${values.length} ESCAPE '\\' OR p.brand ILIKE $${values.length} ESCAPE '\\')`,
       );
     }
     if (query.brand) {
@@ -406,7 +406,7 @@ export async function registerAdminCatalogueRoutes(
         const values = entries.map(([, value]) => value);
         const setters = entries.map(([key], index) => `${fields[key]}=$${index + 2}`);
         await client.query(
-          `UPDATE catalogue_products SET ${setters.join(',')},version=version+1,updated_at=now() WHERE id=$1`,
+          `UPDATE catalogue_products SET ${setters.join(',')},updated_at=now() WHERE id=$1`,
           [request.params.id, ...values],
         );
         if (request.body.name?.trim())
@@ -510,15 +510,14 @@ export async function registerAdminCatalogueRoutes(
     { schema: { tags: ['Admin catalogue'], params: idParams } },
     async (request, reply) => {
       if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
-      const row = await pool.query<{ sku: string; code: string }>(
-        'SELECT sku,code FROM catalogue_products WHERE id=$1',
+      const row = await pool.query<{ sku: string }>(
+        'SELECT sku FROM catalogue_products WHERE id=$1',
         [request.params.id],
       );
       if (!row.rowCount) return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
-      // The short 7-digit code fits small thermal labels; the older SKU still scans as an alias.
       const svg = bwipjs.toSVG({
         bcid: 'code128',
-        text: row.rows[0].code,
+        text: row.rows[0].sku,
         scale: 2,
         height: 12,
         includetext: true,
@@ -527,7 +526,7 @@ export async function registerAdminCatalogueRoutes(
       return reply
         .header('Content-Type', 'image/svg+xml')
         .header('Cache-Control', 'private, no-store')
-        .header('Content-Disposition', `inline; filename="${row.rows[0].code}.svg"`)
+        .header('Content-Disposition', `inline; filename="${row.rows[0].sku}.svg"`)
         .send(svg);
     },
   );
@@ -541,19 +540,13 @@ export async function registerAdminCatalogueRoutes(
         request.params.id,
       ]);
       if (!exists.rowCount) return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
-      const rows = await pool.query<{
-        id: string;
-        serial_code: string;
-        code: string;
-        state: string;
-      }>(
-        'SELECT id,serial_code,code,state FROM inventory_units WHERE product_id=$1 ORDER BY created_at DESC,id DESC LIMIT 500',
+      const rows = await pool.query<{ id: string; serial_code: string; state: string }>(
+        'SELECT id,serial_code,state FROM inventory_units WHERE product_id=$1 ORDER BY created_at DESC,id DESC LIMIT 500',
         [request.params.id],
       );
       return {
         units: rows.rows.map((row) => ({
           id: row.id,
-          code: row.code,
           serialCode: row.serial_code,
           state: row.state,
         })),
@@ -566,14 +559,14 @@ export async function registerAdminCatalogueRoutes(
     { schema: { tags: ['Admin catalogue'], params: idParams } },
     async (request, reply) => {
       if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
-      const row = await pool.query<{ code: string }>(
-        'SELECT code FROM inventory_units WHERE id=$1',
+      const row = await pool.query<{ serial_code: string }>(
+        'SELECT serial_code FROM inventory_units WHERE id=$1',
         [request.params.id],
       );
       if (!row.rowCount) return fail(reply, 404, 'UNIT_NOT_FOUND', 'Physical unit not found.');
       const svg = bwipjs.toSVG({
         bcid: 'code128',
-        text: row.rows[0].code,
+        text: row.rows[0].serial_code,
         scale: 2,
         height: 12,
         includetext: true,
@@ -582,7 +575,7 @@ export async function registerAdminCatalogueRoutes(
       return reply
         .header('Content-Type', 'image/svg+xml')
         .header('Cache-Control', 'private, no-store')
-        .header('Content-Disposition', `inline; filename="${row.rows[0].code}.svg"`)
+        .header('Content-Disposition', `inline; filename="${row.rows[0].serial_code}.svg"`)
         .send(svg);
     },
   );
@@ -647,7 +640,7 @@ export async function registerAdminCatalogueRoutes(
         if (available < 0) return { kind: 'stock' };
         if (row.rows[0].serial_tracking && delta < 0) {
           const units = await client.query<{ id: string }>(
-            `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available' AND event_id IS NULL
+            `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
           ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $2`,
             [request.params.id, -delta],
           );

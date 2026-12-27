@@ -18,10 +18,10 @@ try {
   await page.goto('http://127.0.0.1:5173/billing');
   await page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' }).waitFor();
   await page.getByLabel('Customer name').fill('Production Walkthrough');
-  const picker = page.getByLabel(/Scan or search/);
+  const picker = page.getByLabel('Catalogue model 1');
   await picker.fill('482916-P000001');
+  await page.getByRole('option', { name: /Blue Sports Car/ }).waitFor();
   await picker.press('Enter');
-  await page.locator('table.pos-lines tbody tr', { hasText: 'Blue Sports Car' }).waitFor();
   await page.getByLabel('Payment received by').selectOption('upi');
   await page.getByRole('button', { name: 'Generate bill' }).click();
   await page.waitForURL('**/admin/billing/invoices/**');

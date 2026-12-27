@@ -31,20 +31,14 @@ export async function registerOperationsRoutes(
       failed_tally: number;
       failed_notifications: number;
       open_requests: number;
-      payment_reviews: number;
       customers: number;
     }>(`SELECT
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning}
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS today_orders,
       (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::bigint AS online_revenue,
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::integer AS online_orders,
-      -- Today's counter takings: voided bills count as nothing and credit notes reduce the bill.
-      (SELECT COALESCE(sum(GREATEST(i.total_paise - COALESCE((SELECT sum(c.amount_paise)
-          FROM billing_invoice_corrections c WHERE c.invoice_id=i.id AND c.kind='credit_note'),0),0)),0)
-        FROM billing_invoices i WHERE i.channel='offline'
-        AND NOT EXISTS (SELECT 1 FROM billing_invoice_corrections v
-          WHERE v.invoice_id=i.id AND v.kind='void_notice')
-        AND (i.created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS offline_revenue_today,
+      (SELECT COALESCE(sum(total_paise),0) FROM billing_invoices WHERE channel='offline'
+        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS offline_revenue_today,
       (SELECT count(*) FROM billing_invoices WHERE channel='offline'
         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS offline_bills_today,
       (SELECT count(*) FROM catalogue_products WHERE published_at IS NOT NULL AND available<=low_stock_threshold)::integer AS low_stock,
@@ -52,9 +46,6 @@ export async function registerOperationsRoutes(
       (SELECT count(*) FROM billing_tally_jobs WHERE status='failed')::integer AS failed_tally,
       (SELECT count(*) FROM commerce_notification_outbox WHERE status='failed')::integer AS failed_notifications,
       (SELECT count(*) FROM commerce_order_requests WHERE status='open')::integer AS open_requests,
-      (SELECT count(*) FROM commerce_payment_events e WHERE e.outcome='requires_review'
-        AND NOT EXISTS (SELECT 1 FROM commerce_payment_review_resolutions r
-          WHERE r.event_key=e.body_sha256))::integer AS payment_reviews,
       (SELECT count(*) FROM identity_users WHERE role='customer')::integer AS customers`);
     const daily = await pool.query<{ day: string; orders: number; revenue: number }>(
       `SELECT to_char(d.day,'YYYY-MM-DD') AS day,
@@ -92,7 +83,6 @@ export async function registerOperationsRoutes(
       failedTallyJobs: t.failed_tally,
       failedNotifications: t.failed_notifications,
       openRequests: t.open_requests,
-      paymentReviews: t.payment_reviews,
       customers: t.customers,
       daily: daily.rows.map((row) => ({
         day: row.day,

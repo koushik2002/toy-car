@@ -5,7 +5,6 @@ import { migrate } from './migrate.js';
 import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import { sendOrderConfirmations } from './commerce/notification-worker.js';
 import { expirePendingCheckouts } from './commerce/checkout.js';
-import { runEventClock } from './events/routes.js';
 
 const config = readConfig();
 const pool = new pg.Pool({
@@ -28,8 +27,6 @@ const timer = setInterval(() => {
   void expirePendingCheckouts(pool).catch((error) =>
     app.log.error({ err: error }, 'Checkout expiry worker failed'),
   );
-  // Events go live at their start time and close (unsold pieces back online) at their end.
-  void runEventClock(pool).catch((error) => app.log.error({ err: error }, 'Event clock failed'));
 }, 5000);
 timer.unref();
 const maintenance = setInterval(

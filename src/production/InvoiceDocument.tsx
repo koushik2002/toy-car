@@ -34,7 +34,7 @@ export function InvoiceDocument({
         />
         <div>
           <h2>{settings.legalName}</h2>
-          {settings.gstin && <p>GSTIN: {settings.gstin}</p>}
+          <p>{settings.gstin ? `GSTIN: ${settings.gstin}` : 'GST not registered'}</p>
         </div>
         <div>
           <h3>{settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h3>
@@ -55,27 +55,24 @@ export function InvoiceDocument({
         <table>
           <thead>
             <tr>
-              <th>Sl no</th>
-              <th>SKU</th>
-              <th>Product name</th>
+              <th>Item / code</th>
               {showHsn && <th>HSN</th>}
               <th>Qty</th>
-              <th>Price</th>
-              <th>Disc (₹)</th>
-              <th>Net price</th>
+              <th>Unit price</th>
+              <th>Amount</th>
             </tr>
           </thead>
           <tbody>
             {invoice.items.map((item, index) => (
               <tr key={index}>
-                <td>{index + 1}</td>
-                <td>{item.sku && item.sku !== 'CUSTOM' ? item.sku : '—'}</td>
-                <td>{item.name}</td>
+                <td>
+                  {item.name}
+                  {item.sku && item.sku !== 'CUSTOM' && <small>{item.sku}</small>}
+                </td>
                 {showHsn && <td>{item.hsn || '—'}</td>}
                 <td>{item.quantity}</td>
                 <td>{money(item.unit_price_paise)}</td>
-                <td>{item.discount_paise ? `−${money(item.discount_paise)}` : '—'}</td>
-                <td>{money(item.line_total_paise - (item.discount_paise ?? 0))}</td>
+                <td>{money(item.line_total_paise)}</td>
               </tr>
             ))}
           </tbody>
@@ -88,10 +85,7 @@ export function InvoiceDocument({
         </p>
         {invoice.discount_paise > 0 && (
           <p>
-            <span>
-              Discount
-              {invoice.coupon_code ? ` (incl. coupon ${invoice.coupon_code})` : ''}
-            </span>
+            <span>Discount</span>
             <b>−{money(invoice.discount_paise)}</b>
           </p>
         )}
@@ -107,22 +101,12 @@ export function InvoiceDocument({
           <span>Total</span>
           <strong>{money(invoice.total_paise)}</strong>
         </p>
-        {(invoice.payments?.length ?? 0) > 1
-          ? invoice.payments!.map((tender, index) => (
-              <p key={index}>
-                <span>
-                  Paid by {paymentWords[tender.method] || tender.method}
-                  {tender.reference ? ` · ${tender.reference}` : ''}
-                </span>
-                <b>{money(tender.amount_paise)}</b>
-              </p>
-            ))
-          : invoice.payment_method && (
-              <p>
-                <span>Payment</span>
-                <b>{paymentWords[invoice.payment_method] || invoice.payment_method}</b>
-              </p>
-            )}
+        {invoice.payment_method && (
+          <p>
+            <span>Payment</span>
+            <b>{paymentWords[invoice.payment_method] || invoice.payment_method}</b>
+          </p>
+        )}
       </div>
       {invoice.note && <p className="bill-note">{invoice.note}</p>}
       <footer>

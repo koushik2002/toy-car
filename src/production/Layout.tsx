@@ -23,7 +23,6 @@ import {
   type CatalogueResult,
 } from './api';
 import { useSession } from './session';
-import { eventLine, type EventAnnouncement } from './EventMessage';
 import { useCart } from './cart';
 import { useWishlist } from './wishlistStore';
 import { Empty, Modal, Photo, Quantity, useUI } from './ui';
@@ -43,26 +42,6 @@ export function Logo() {
       <span>DIECAST. DONE RIGHT.</span>
     </Link>
   );
-}
-
-export type { EventAnnouncement };
-/** The shop's event message for today, if a super admin switched one on. Public. */
-export function useEventAnnouncement() {
-  const [value, setValue] = useState<EventAnnouncement | null>(null);
-  useEffect(() => {
-    let live = true;
-    cached<{ announcement: EventAnnouncement | null }>(
-      '/storefront/event-announcement',
-      'public',
-    ).then(
-      (result) => live && setValue(result.announcement),
-      () => {},
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-  return value;
 }
 
 /** Catalogue data is only requested when the visitor is allowed to browse. */
@@ -148,7 +127,6 @@ export function Layout({ children }: { children: ReactNode }) {
   const offers = useOffers();
   const hasOffers = offers.length > 0;
   const offerLink = `/shop?offer=${encodeURIComponent(offers[0] || '')}`;
-  const announcement = useEventAnnouncement();
   const team = teamLink(user?.role);
   const loginTo = `/account/login?next=${encodeURIComponent(location.pathname + location.search)}`;
 
@@ -202,9 +180,7 @@ export function Layout({ children }: { children: ReactNode }) {
         <span>
           <span className="live-dot" /> LITTLE CARS. HUGE COLLECTOR ENERGY.
         </span>
-        {announcement ? (
-          <span className="announcement-event">{eventLine(announcement)}</span>
-        ) : hasOffers ? (
+        {hasOffers ? (
           <Link to={offerLink}>
             {offers[0]} offers are live <ArrowRight size={13} />
           </Link>
