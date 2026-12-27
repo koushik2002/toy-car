@@ -73,24 +73,54 @@ function ProductRow({ items, count }: { items: CatalogueProduct[] | null; count:
   );
 }
 
-function SignInPrompt() {
+function scaleRatio(scale: string) {
+  return Number(/^1:(\d+)$/.exec(scale)?.[1]) || 0;
+}
+
+function ScaleCar({ scale }: { scale: string }) {
+  const ratio = scaleRatio(scale);
+  // Compare the same 4.5 m coupe at each scale. Some catalogue entries are sets, without a ratio.
+  const length = ratio > 0 ? 450 / ratio : null;
   return (
-    <div className="home-signin panel">
-      <span className="eyebrow red">MEMBERS-ONLY GARAGE</span>
-      <h3>Sign in to see the full collection.</h3>
-      <p>
-        Prices, stock and the latest drops are shown to signed-in collectors. Creating an account
-        takes a minute.
-      </p>
-      <div className="home-signin-actions">
-        <Link className="btn btn-primary" to="/account/login">
-          Sign in <ArrowRight size={17} />
-        </Link>
-        <Link className="btn" to="/account/register">
-          Create an account
-        </Link>
-      </div>
-    </div>
+    <>
+      <span className="scale-art" aria-hidden="true">
+        <svg
+          viewBox="0 0 240 88"
+          style={{ width: length ? Math.min(100, length * 4) + '%' : '70%' }}
+        >
+          <path
+            fill="currentColor"
+            d="M4 60l4-15 8-6 49-11 32-18q7-4 19-4h32q10 0 20 6l24 15 36 5 6 8-2 19-8 6h-14a23 23 0 0 0-46 0H76a23 23 0 0 0-46 0H9z"
+          />
+          <path
+            fill="#131a25"
+            d="M75 28l28-16 10-2h20l-4 17zm61-1 3-17h9q7 0 16 6l14 10zm-58 29 78-8-8 11H80zM7 54l23-4-4 9H6zm212-17h13v6h-15z"
+          />
+          <path
+            fill="none"
+            stroke="#fff"
+            strokeWidth="2"
+            d="M10 45l20-4-9 5H10m24-9 135-7m-67-20 12-2h34"
+          />
+          <path
+            fill="none"
+            stroke="#111b2a"
+            strokeWidth="2"
+            d="M81 32l3 18m65-19-5 17m-10-12h9m59-4 6-8h22"
+          />
+          {[53, 187].map((x) => (
+            <g key={x} transform={`translate(${x} 65)`}>
+              <circle r="20" fill="#0a101a" stroke="currentColor" strokeWidth="2" />
+              <circle r="13" fill="none" stroke="#f5f7ff" strokeWidth="2" />
+              <path d="M0-13V13M-13 0H13M-9-9 9 9M9-9-9 9" stroke="#a8b6c6" strokeWidth="2" />
+              <circle r="5" fill="currentColor" />
+            </g>
+          ))}
+        </svg>
+      </span>
+      <strong>{scale}</strong>
+      {length && <small>≈ {Number(length.toFixed(1))} cm</small>}
+    </>
   );
 }
 
@@ -100,8 +130,9 @@ export function HomePage() {
   const overview = useOverview();
   const freeAbove = useCart().freeShippingAbovePaise;
   const [tab, setTab] = useState(0);
+  const [page, setPage] = useState(0);
   const [offset, setOffset] = useState(0);
-  const featuredPool = useProducts(browsable ? `${tabs[tab].query}&limit=10` : null);
+  const featuredPool = useProducts(browsable ? `${tabs[tab].query}&limit=12` : null);
   const rare = useProducts(browsable ? 'rare=true&limit=12' : null);
   const flagship = useResource<{
     items: { id: string; name: string; brand: string; pricePaise: number; photo: string | null }[];
@@ -116,14 +147,13 @@ export function HomePage() {
     ? [
         ...featuredPool.filter((p) => !podiumIds.has(p.id)),
         ...featuredPool.filter((p) => podiumIds.has(p.id)),
-      ].slice(0, 4)
+      ].slice(page * 4, page * 4 + 4)
     : null;
   const offerName = useOffers()[0] || '';
-  const shop = (path: string) => (browsable ? path : '/account/login');
 
   const emptyShop = overview?.productCount === 0;
   const availableScales = overview
-    ? overview.scales.map(({ name }) => name)
+    ? overview.scales.map(({ name }) => name).sort((a, b) => scaleRatio(b) - scaleRatio(a))
     : Object.keys(scaleWords);
   const rareItems = rare ?? [];
   const visibleRare = rareItems.slice(offset, offset + 3);
@@ -154,7 +184,7 @@ export function HomePage() {
                 className={`garage-plate garage-plate-${i + 1}`}
                 aria-hidden="true"
               >
-                {car.brand}
+                <span>{car.brand}</span>
               </span>
             ))}
             {podiumCars.map((car, i) => (
@@ -205,7 +235,7 @@ export function HomePage() {
           </Link>
         </div>
       </section>
-      <div className="promise-strip">
+      <div className="promise-strip garage-promises">
         <div className="container">
           <span>
             <ShieldCheck size={21} />
@@ -230,8 +260,8 @@ export function HomePage() {
         </div>
       </div>
       {browsable && !!overview?.brands.length && (
-        <section className="container brand-section">
-          <div className="section-kicker">THE NAMES YOU KNOW. THE MODELS YOU WANT.</div>
+        <section className="container brand-section garage-brands">
+          <div className="section-kicker">SHOP BY BRAND</div>
           <div className="brand-rail">
             {overview.brands.map((brand, i) => (
               <Link
@@ -248,8 +278,8 @@ export function HomePage() {
           </div>
         </section>
       )}
-      {!emptyShop && (
-        <section className="container drops-section">
+      {browsable && !emptyShop && (
+        <section className="container drops-section garage-drops">
           <div className="section-top">
             <div>
               <span className="eyebrow red">STRAIGHT TO YOUR SHELF</span>
@@ -257,36 +287,56 @@ export function HomePage() {
                 YOUR NEXT <em>OBSESSION.</em>
               </h2>
             </div>
-            <Link to={shop('/shop')} className="text-link">
-              Shop the collection <ArrowUpRight size={17} />
+            <Link to={`/shop?${tabs[tab].query}`} className="text-link">
+              View all {tabs[tab].label.toLowerCase()} <ArrowUpRight size={17} />
             </Link>
           </div>
-          {browsable ? (
-            <>
-              <div className="collection-tabs" role="tablist" aria-label="Featured collection">
-                {tabs.map((item, index) => (
-                  <button
-                    key={item.label}
-                    role="tab"
-                    aria-selected={tab === index}
-                    className={tab === index ? 'active' : ''}
-                    onClick={() => setTab(index)}
-                  >
-                    {item.label}
-                    {index === 0 && <span>JUST IN</span>}
-                  </button>
-                ))}
-                <span className="tabs-caption">Good things come in small scales.</span>
-              </div>
-              <div className="product-grid">
-                <ProductRow items={featured} count={4} />
-              </div>
-              {featured && !featured.length && (
-                <p className="muted">New models are being photographed. Check back soon.</p>
-              )}
-            </>
-          ) : (
-            <SignInPrompt />
+          <div className="collection-tabs" role="tablist" aria-label="Featured collection">
+            {tabs.map((item, index) => (
+              <button
+                key={item.label}
+                role="tab"
+                aria-selected={tab === index}
+                className={tab === index ? 'active' : ''}
+                onClick={() => {
+                  setTab(index);
+                  setPage(0);
+                }}
+              >
+                {item.label}
+                {index === 0 && <span>JUST IN</span>}
+              </button>
+            ))}
+          </div>
+          <div className="product-grid" aria-busy={!featured}>
+            <ProductRow items={featured} count={4} />
+          </div>
+          {featured && !featured.length && (
+            <p className="muted">New models are being photographed. Check back soon.</p>
+          )}
+          {featuredPool && featuredPool.length > 4 && (
+            <div className="garage-pager">
+              <button
+                className="icon-btn bordered"
+                aria-label="Previous models"
+                disabled={page === 0}
+                onClick={() => setPage(page - 1)}
+              >
+                <ChevronLeft />
+              </button>
+              <span role="status">
+                {page * 4 + 1}–{Math.min((page + 1) * 4, featuredPool.length)} of{' '}
+                {featuredPool.length} picks
+              </span>
+              <button
+                className="icon-btn bordered"
+                aria-label="Next models"
+                disabled={(page + 1) * 4 >= featuredPool.length}
+                onClick={() => setPage(page + 1)}
+              >
+                <ChevronRight />
+              </button>
+            </div>
           )}
         </section>
       )}
@@ -315,21 +365,22 @@ export function HomePage() {
         </section>
       )}
       {!emptyShop && availableScales.length > 0 && (
-        <section className="container scale-section">
+        <section className="container scale-section garage-scales">
           <div className="section-top">
             <div>
-              <span className="eyebrow red">FIND YOUR PERFECT FIT</span>
+              <span className="eyebrow red">THE SIZE GUIDE</span>
               <h2>
-                A WORLD IN <em>MINIATURE.</em>
+                SHOP BY <em>SCALE.</em>
               </h2>
             </div>
-            <span className="muted">The scale is small. The passion isn't.</span>
           </div>
-          <div className="scale-grid">
-            {availableScales.map((scale, i) => (
-              <Link key={scale} to={shop(`/shop?scale=${encodeURIComponent(scale)}`)}>
-                <span className="scale-no">0{i + 1}</span>
-                <strong>{scale}</strong>
+          <p className="scale-note">
+            See how a 4.5 metre car fits on your shelf. Actual lengths vary by model.
+          </p>
+          <div className="scale-guide">
+            {availableScales.map((scale) => (
+              <Link key={scale} to={`/shop?scale=${encodeURIComponent(scale)}`}>
+                <ScaleCar scale={scale} />
                 <span>
                   {scaleWords[scale] ?? 'Shop this scale'}
                   <ArrowUpRight size={17} />
@@ -338,16 +389,29 @@ export function HomePage() {
             ))}
           </div>
           <div className="budget-row">
-            <span>EVERY COLLECTOR. EVERY BUDGET.</span>
+            <span>SHOP BY BUDGET</span>
             {budgets.map((budget) => (
-              <Link key={budget} to={shop(`/shop?maxPrice=${budget * 100}`)}>
-                Under {money(budget * 100)} <ArrowUpRight size={14} />
+              <Link key={budget} to={`/shop?maxPrice=${budget * 100}`}>
+                Up to {money(budget * 100)} <ArrowUpRight size={14} />
               </Link>
             ))}
           </div>
         </section>
       )}
-      {(!browsable || rareItems.length > 0 || !rare) && (
+      {!browsable && (
+        <section className="container garage-invite">
+          <h2>Sign in to see the full collection.</h2>
+          <div className="home-signin-actions">
+            <Link className="btn btn-primary" to="/shop">
+              Sign in <ArrowRight size={17} />
+            </Link>
+            <Link className="btn" to="/account/register">
+              Create an account
+            </Link>
+          </div>
+        </section>
+      )}
+      {browsable && (rareItems.length > 0 || !rare) && (
         <section className="rare-section">
           <div className="container">
             <div className="section-top">
@@ -365,42 +429,36 @@ export function HomePage() {
                   <br />
                   When they're gone, they're gone.
                 </p>
-                {browsable && (
-                  <div>
-                    <button
-                      className="icon-btn bordered"
-                      aria-label="Previous rare models"
-                      disabled={offset === 0}
-                      onClick={() => setOffset(Math.max(0, offset - 1))}
-                    >
-                      <ChevronLeft />
-                    </button>
-                    <button
-                      className="icon-btn bordered"
-                      aria-label="Next rare models"
-                      disabled={offset >= rareItems.length - 3}
-                      onClick={() => setOffset(Math.min(rareItems.length - 3, offset + 1))}
-                    >
-                      <ChevronRight />
-                    </button>
-                    <Link className="text-link" to="/shop?rare=true">
-                      All rare finds <ArrowUpRight size={17} />
-                    </Link>
-                  </div>
-                )}
+                <div>
+                  <button
+                    className="icon-btn bordered"
+                    aria-label="Previous rare models"
+                    disabled={offset === 0}
+                    onClick={() => setOffset(Math.max(0, offset - 1))}
+                  >
+                    <ChevronLeft />
+                  </button>
+                  <button
+                    className="icon-btn bordered"
+                    aria-label="Next rare models"
+                    disabled={offset >= rareItems.length - 3}
+                    onClick={() => setOffset(Math.min(rareItems.length - 3, offset + 1))}
+                  >
+                    <ChevronRight />
+                  </button>
+                  <Link className="text-link" to="/shop?rare=true">
+                    All rare finds <ArrowUpRight size={17} />
+                  </Link>
+                </div>
               </div>
             </div>
-            {browsable ? (
-              <div className="product-grid rare-grid">
-                <ProductRow items={rare ? visibleRare : null} count={3} />
-              </div>
-            ) : (
-              <SignInPrompt />
-            )}
+            <div className="product-grid rare-grid">
+              <ProductRow items={rare ? visibleRare : null} count={3} />
+            </div>
           </div>
         </section>
       )}
-      {!emptyShop && (
+      {browsable && !emptyShop && (
         <section className="container closing-section">
           <span className="eyebrow red">MORE THAN METAL. MORE THAN MINIATURE.</span>
           <h2>
@@ -413,7 +471,7 @@ export function HomePage() {
             <br />
             Whatever drives you, there's a little something here for it.
           </p>
-          <Link className="btn btn-primary" to={user ? shop('/shop') : '/account/register'}>
+          <Link className="btn btn-primary" to={user ? '/shop' : '/account/register'}>
             {user ? 'Make some shelf space' : 'Join the collectors'} <ArrowUpRight size={18} />
           </Link>
           <div className="closing-trust">

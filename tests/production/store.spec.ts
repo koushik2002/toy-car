@@ -58,6 +58,23 @@ test.describe('guest', () => {
     await expect(page.getByRole('heading', { name: 'THE COLLECTION.' })).toBeVisible();
   });
 
+  test('remembers a guest’s scale and budget choices through sign-in', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('Sign in to see the full collection.')).toHaveCount(1);
+    await page.getByRole('link', { name: 'Up to ₹499' }).click();
+    await expect(page).toHaveURL(/login\?next=%2Fshop%3FmaxPrice%3D49900/);
+    await page.goBack();
+    const scale = page.locator('.scale-guide').getByRole('link', { name: /1:64/ });
+    await expect(scale).toContainText('≈ 7 cm');
+    await scale.click();
+    await page.getByLabel('Email address').fill('collector@tinykars.local');
+    await page.getByLabel('Password').fill('TinyKarsLocal!2026');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page).toHaveURL(/\/shop\?scale=1%3A64/);
+    await expect(page.locator('.shop-grid .product-card').first()).toContainText('1:64');
+    await expectNoHorizontalScroll(page);
+  });
+
   test('registration and password reset explain themselves', async ({ page }) => {
     await page.goto('/account/register');
     await page.getByLabel('Your name').fill('New Collector');
@@ -92,6 +109,23 @@ test.describe('guest', () => {
 
 test.describe('shopper', () => {
   test.use({ storageState: authFile('collector') });
+
+  test('pages through the garage and opens the active collection', async ({ page }) => {
+    await page.goto('/');
+    const garage = page.locator('.drops-section');
+    const cards = garage.locator('.product-name');
+    await expect(cards).toHaveCount(4);
+    const first = await cards.evaluateAll((links) => links.map((a) => a.getAttribute('href')));
+    await garage.getByRole('button', { name: 'Next models' }).click();
+    await expect(garage.getByRole('status')).toContainText('5–8');
+    const second = await cards.evaluateAll((links) => links.map((a) => a.getAttribute('href')));
+    expect(second.every((id) => !first.includes(id))).toBeTruthy();
+    await garage.getByRole('tab', { name: 'Best sellers' }).click();
+    await expect(garage.getByRole('button', { name: 'Previous models' })).toBeDisabled();
+    await expectNoHorizontalScroll(page);
+    await garage.getByRole('link', { name: 'View all best sellers' }).click();
+    await expect(page.getByLabel('Sort products')).toHaveValue('popular');
+  });
 
   test('finds a series, recovers from no matches and clears the search box', async ({ page }) => {
     await page.goto('/shop');

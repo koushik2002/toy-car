@@ -115,28 +115,6 @@
   display: none;
 }
 
-/* Sign-in prompt shown in place of product rows when browsing is login-first. */
-.home-signin {
-  text-align: center;
-  padding: 44px 24px;
-  margin-top: 24px;
-}
-.home-signin h3 {
-  font-size: 34px;
-  margin: 12px 0;
-}
-.home-signin p {
-  color: var(--muted);
-  max-width: 520px;
-  margin: 0 auto 22px;
-}
-.home-signin-actions {
-  display: flex;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-
 /* Product page additions. Real photos are shown whole so labels and edges are never cropped. */
 .detail-image > img {
   object-fit: contain;
@@ -225,9 +203,6 @@
   }
   .product-facts {
     grid-template-columns: 1fr;
-  }
-  .home-signin h3 {
-    font-size: 26px;
   }
 }
 
