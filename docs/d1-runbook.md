@@ -1,7 +1,7 @@
 # Tiny Kars on Cloudflare Workers + D1: runbook
 
 For whoever operates staging (and later production). Commands run from the repository root in
-Terminal. Nothing here is automated by CI: each step is run deliberately.
+Terminal. Database migrations and provisioning are run deliberately. Cloudflare Workers Builds deploys pushes to the staging branch using `deploy/wrangler.jsonc`.
 
 ## What runs where
 
@@ -14,8 +14,7 @@ Terminal. Nothing here is automated by CI: each step is run deliberately.
 | Photo checks and WebP conversion                               | Cloudflare Images binding `IMAGES`                                                                |
 | Emails, order confirmations, checkout expiry, event open/close | Cron Trigger every minute (`server/jobs.ts`)                                                      |
 
-No containers, no always-on server. The old container setup (`deploy/`) is kept until the switch is
-verified, then removed.
+The API runs directly on Workers. The old container entry point is retained in Git history; the current `deploy/` configuration builds and deploys the D1 Worker. The legacy Durable Object class export remains registered for deployment compatibility.
 
 ## Costs (Workers Paid, $5/month)
 
@@ -131,9 +130,8 @@ Only after the test results in the pull request are green and approved.
 4. Provision the super admin (step 3), then seed sample data (step 4).
 5. Check `https://staging.tinykars.com/api/health/ready` returns `{"status":"ready"}`, sign in,
    and walk through stock in, labels, billing, an event and checkout in Razorpay test mode.
-6. Roll back if needed: redeploy the container version from the previous commit with
-   `npx wrangler deploy --config deploy/wrangler.jsonc`. D1 data is unaffected.
-7. Once stable, remove `deploy/` and the old container settings.
+6. For future releases, apply new D1 migrations before deploying a compatible Worker. Roll back to a verified D1 Worker version if needed. The old PostgreSQL release cannot serve the new D1 data.
+7. Both Wrangler configurations target the same D1 Worker; keep their bindings synchronized.
 
 ## Local review
 

@@ -1,12 +1,12 @@
 // Tiny Kars staging on Cloudflare Workers + D1 (no containers).
 //
-// NOT DEPLOYED YET. Deploying this replaces the container-based staging Worker of the same name.
+// Staging runs directly on Workers + D1. The legacy Durable Object export is retained.
 // Before deploying: apply migrations (npm run d1:migrate:remote), set the secrets listed in
 // docs/d1-runbook.md, and provision the super admin.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "tiny-kars-staging",
-  "main": "server/worker.ts",
+  "main": "deploy/d1-worker.mjs",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
@@ -40,4 +40,5 @@
   "images": { "binding": "IMAGES" },
   // Background jobs: emails, order confirmations, checkout expiry, event open/close.
   "triggers": { "crons": ["* * * * *"] },
+  "exports": { "TinyKarsContainer": { "type": "durable-object", "storage": "sqlite" } },
 }
