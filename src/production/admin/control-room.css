@@ -1236,3 +1236,25 @@
 .pos-editing p {
   margin: 0;
 }
+
+/* Excel import: match the sheet's columns to fields. */
+.import-mapping-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 10px 0;
+}
+.import-mapping-tools label {
+  flex: 1;
+  min-width: 220px;
+}
+.import-save {
+  display: flex;
+  gap: 6px;
+}
+.import-save input {
+  flex: 1;
+}
+.import-mapping select {
+  min-width: 220px;
+}

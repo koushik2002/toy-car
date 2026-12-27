@@ -834,9 +834,10 @@ suite('storefront, account and operations features against PostgreSQL', () => {
       headers: admin.headers,
       payload: { csv: updateCsv },
     });
+    // A blank cell on an existing model means "keep it": the name is not replaced.
     expect(updateStage.json().preview[0]).toMatchObject({
       action: 'update',
-      name: '(Admin review required)',
+      name: '(unchanged)',
       errors: [],
     });
     const updateCommit = await app.inject({
@@ -853,17 +854,110 @@ suite('storefront, account and operations features against PostgreSQL', () => {
       [product.rows[0].id],
     );
     expect(updated.rows[0]).toMatchObject({
-      name: 'IMPORT-ROW-2',
+      name: 'Mustang',
       available: 4,
-      requires_review: true,
+      requires_review: false,
       variant_group: 'mustang-colours',
       variant_label: 'Red',
     });
+    // A short sheet (code and price only) changes the price and nothing else: stock, MRP and
+    // the rest stay as they are, instead of being blanked or zeroed.
+    const partial = await app.inject({
+      method: 'POST',
+      url: '/api/admin/imports',
+      headers: admin.headers,
+      payload: { csv: `sku,price\n${imported.rows[0].sku},1099` },
+    });
+    expect(partial.json().preview?.[0], partial.body).toMatchObject({
+      action: 'update',
+      stock: null,
+      errors: [],
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/admin/imports/${partial.json().jobId}/commit`,
+      headers: admin.headers,
+    });
+    const afterPartial = await pool.query(
+      'SELECT name,available,price_paise,mrp_paise,variant_label FROM catalogue_products WHERE id=$1',
+      [product.rows[0].id],
+    );
+    expect(afterPartial.rows[0]).toMatchObject({
+      name: 'Mustang',
+      available: 4,
+      price_paise: 109900,
+      mrp_paise: 149900,
+      variant_label: 'Red',
+    });
+    // The 7-digit code can identify the model, and a new category name is created.
+    const code = (
+      await pool.query<{ code: string }>('SELECT code FROM catalogue_products WHERE id=$1', [
+        product.rows[0].id,
+      ])
+    ).rows[0].code;
+    const category = `Muscle ${series}`;
+    const byCode = await app.inject({
+      method: 'POST',
+      url: '/api/admin/imports',
+      headers: admin.headers,
+      payload: { csv: `code,category,price\n${code},${category},1149\n9999990,${category},10` },
+    });
+    expect(byCode.json().preview.map((row: { errors: string[] }) => row.errors.join(' '))).toEqual([
+      '',
+      'No model has the code 9999990.',
+    ]);
+    const byCodeOk = await app.inject({
+      method: 'POST',
+      url: '/api/admin/imports',
+      headers: admin.headers,
+      payload: { csv: `code,category,price\n${code},${category},1149` },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/admin/imports/${byCodeOk.json().jobId}/commit`,
+      headers: admin.headers,
+    });
+    const categorised = await pool.query(
+      `SELECT p.price_paise,c.name AS category FROM catalogue_products p
+         JOIN catalogue_categories c ON c.id=p.category_id WHERE p.id=$1`,
+      [product.rows[0].id],
+    );
+    expect(categorised.rows[0]).toEqual({ price_paise: 114900, category });
+    // A price above the saved MRP is still refused, even when MRP is not in the sheet.
+    const tooHigh = await app.inject({
+      method: 'POST',
+      url: '/api/admin/imports',
+      headers: admin.headers,
+      payload: { csv: `sku,price\n${imported.rows[0].sku},1999` },
+    });
+    expect(tooHigh.json().preview[0].errors.join(' ')).toContain('MRP cannot be less');
+    // A new model without a name still gets a placeholder and must be reviewed before sale.
+    const nameless = await app.inject({
+      method: 'POST',
+      url: '/api/admin/imports',
+      headers: admin.headers,
+      payload: { csv: `name,brand,series,price,mrp\n,Hot Wheels,${series},100,100` },
+    });
+    expect(nameless.json().preview[0]).toMatchObject({
+      action: 'create',
+      name: '(Admin review required)',
+      errors: [],
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/admin/imports/${nameless.json().jobId}/commit`,
+      headers: admin.headers,
+    });
+    const placeholder = await pool.query<{ id: string; name: string }>(
+      "SELECT id,name FROM catalogue_products WHERE series=$1 AND name LIKE 'IMPORT-ROW-%'",
+      [series],
+    );
+    expect(placeholder.rows[0].name).toBe('IMPORT-ROW-2');
     expect(
       (
         await app.inject({
           method: 'POST',
-          url: `/api/admin/products/${product.rows[0].id}/publish`,
+          url: `/api/admin/products/${placeholder.rows[0].id}/publish`,
           headers: admin.headers,
         })
       ).json().error.code,

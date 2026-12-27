@@ -1,30 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Barcode, Download, FileSpreadsheet, Plus, Search, Upload } from 'lucide-react';
-import { apiBase, money, mutate, request, send, type CatalogueProduct } from '../api';
+import { apiBase, mutate, request, send, type CatalogueProduct } from '../api';
 import { Badge, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
 import { CatalogueGrid } from './CatalogueGrid';
+import { ExcelImportDialog } from './ExcelImport';
 
 export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
 type ProductList = { items: AdminProduct[]; total: number; brands: string[] };
-type ImportPreview = {
-  jobId: string;
-  rowCount: number;
-  errorCount: number;
-  preview: {
-    rowNumber: number;
-    action: 'create' | 'update' | 'invalid';
-    name: string;
-    sku: string;
-    brand: string;
-    series: string;
-    pricePaise: number;
-    stock: number;
-    errors: string[];
-  }[];
-};
 
 export const scales = ['1:64', '1:43', '1:32', '1:24', '1:18'];
 export const conditions = ['New', 'Pre-owned', 'Card damaged'];
@@ -187,7 +172,7 @@ export function ProductsPage() {
           <FileSpreadsheet size={15} /> Download template
         </button>
         <button className="btn btn-small" onClick={() => setImporting(true)}>
-          <Upload size={15} /> Import CSV
+          <Upload size={15} /> Import Excel / CSV
         </button>
         <Link className="btn btn-small" to="/admin/labels">
           <Barcode size={15} /> Print labels
@@ -212,7 +197,7 @@ export function ProductsPage() {
         />
       )}
       {importing && (
-        <ImportDialog
+        <ExcelImportDialog
           onClose={() => setImporting(false)}
           onDone={() => {
             setImporting(false);
@@ -650,126 +635,6 @@ function ProductEditor({
         </section>
       ) : (
         <p className="muted">Photos and stock are added after the draft is created.</p>
-      )}
-    </Modal>
-  );
-}
-
-function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const ui = useUI();
-  const { csrfToken } = useRole();
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  async function stage(file: File) {
-    setError('');
-    if (file.size > 900 * 1024) {
-      setError('Choose a CSV under 900 KB, or split the catalogue into several files.');
-      return;
-    }
-    setBusy(true);
-    try {
-      setPreview(
-        await mutate<ImportPreview>('/admin/imports', { csv: await file.text() }, csrfToken),
-      );
-    } catch (reason) {
-      setError((reason as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function commit() {
-    if (!preview) return;
-    setBusy(true);
-    if (
-      await ui.run(
-        () => mutate(`/admin/imports/${preview.jobId}/commit`, {}, csrfToken),
-        `${preview.rowCount} models imported as drafts. Add photos, then publish.`,
-      )
-    )
-      onDone();
-    setBusy(false);
-  }
-
-  return (
-    <Modal title="Import products from CSV" onClose={onClose} className="wide-modal">
-      <p>
-        Use the template columns. Prices are in rupees. Products without a code get one from their
-        series number. Imported models stay drafts until their five photos are added.
-      </p>
-      <label className="upload-label">
-        Choose CSV file
-        <input
-          type="file"
-          accept=".csv,text/csv"
-          disabled={busy}
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.target.value = '';
-            if (file) void stage(file);
-          }}
-        />
-      </label>
-      {error && (
-        <p className="form-error" role="alert">
-          {error}
-        </p>
-      )}
-      {preview && (
-        <>
-          <p role="status">
-            <b>{preview.rowCount} rows</b> ·{' '}
-            {preview.errorCount ? (
-              <span className="red">{preview.errorCount} need fixing before import</span>
-            ) : (
-              <span className="saving">ready to import</span>
-            )}
-            {preview.rowCount > preview.preview.length &&
-              ` · showing the first ${preview.preview.length}`}
-          </p>
-          <div className="table-wrap cr-import-table">
-            <table>
-              <thead>
-                <tr>
-                  <th>Row</th>
-                  <th>Model</th>
-                  <th>Brand / series</th>
-                  <th>Price</th>
-                  <th>Stock</th>
-                  <th>Code</th>
-                  <th>Action</th>
-                  <th>Problems</th>
-                </tr>
-              </thead>
-              <tbody>
-                {preview.preview.map((row) => (
-                  <tr key={row.rowNumber} className={row.errors.length ? 'cr-row-error' : ''}>
-                    <td>{row.rowNumber}</td>
-                    <td>{row.name || '—'}</td>
-                    <td>
-                      {row.brand}
-                      <small>{row.series}</small>
-                    </td>
-                    <td>{row.pricePaise !== undefined ? money(row.pricePaise) : '—'}</td>
-                    <td>{row.stock ?? 0}</td>
-                    <td>{row.sku}</td>
-                    <td>{row.action}</td>
-                    <td>{row.errors.length ? row.errors.join(' ') : '✓'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <button
-            className="btn btn-primary full"
-            disabled={busy || preview.errorCount > 0}
-            onClick={() => void commit()}
-          >
-            Import {preview.rowCount} models <ArrowRight size={17} />
-          </button>
-        </>
       )}
     </Modal>
   );

@@ -363,8 +363,8 @@ test.describe('control room (super admin)', () => {
     const suffix = unique();
     const series = `E2E ${suffix}`;
     const name = `E2E Roadster ${suffix}`;
-    await page.getByRole('button', { name: /Import CSV/ }).click();
-    const dialog = page.getByRole('dialog', { name: 'Import products from CSV' });
+    await page.getByRole('button', { name: /Import Excel \/ CSV/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Import products from Excel or CSV' });
     await dialog.locator('input[type="file"]').setInputFiles({
       name: 'catalogue.csv',
       mimeType: 'text/csv',
@@ -752,5 +752,47 @@ test.describe('purchases', () => {
       }
     ).product;
     expect(after.available).toBe(before.available + 3);
+  });
+});
+
+test.describe('excel import', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('matches the columns of an owner spreadsheet and updates only the filled cells', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const product = await findProduct(page, 'McLaren 720S');
+    const before = (
+      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
+        product: { code: string; available: number; mrpPaise: number };
+      }
+    ).product;
+    const price = Math.floor(before.mrpPaise / 100) - 1;
+    const { default: writeXlsxFile } = await import('write-excel-file/node');
+    const buffer = await writeXlsxFile([
+      ['Item Code', 'Rate', 'Category'].map((value) => ({ value })),
+      [{ value: before.code }, { value: price }, { value: `E2E Supercars ${unique()}` }],
+    ]).toBuffer();
+    await page.goto('/admin/products');
+    await page.getByRole('button', { name: /Import Excel \/ CSV/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Import products from Excel or CSV' });
+    await dialog.locator('input[type="file"]').setInputFiles({
+      name: 'owner-sheet.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer,
+    });
+    await expect(dialog.getByLabel('Field for column Item Code')).toHaveValue('code');
+    await expect(dialog.getByLabel('Field for column Rate')).toHaveValue('price');
+    await dialog.getByRole('button', { name: /Check 1 rows/ }).click();
+    await expect(dialog.getByRole('cell', { name: 'Update' })).toBeVisible();
+    await dialog.getByRole('button', { name: /Import 1 rows/ }).click();
+    await expect(dialog).toBeHidden();
+    const after = (
+      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
+        product: { pricePaise: number; available: number };
+      }
+    ).product;
+    expect(after).toMatchObject({ pricePaise: price * 100, available: before.available });
   });
 });
