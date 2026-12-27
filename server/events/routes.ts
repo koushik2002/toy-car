@@ -111,7 +111,7 @@ const eventSelect = `SELECT e.*,
  * Moves one unit of a scanned code between the store and an event, inside the caller's
  * transaction. "out" freezes it for the website (store stock goes down); "back" returns it.
  */
-async function moveOne(
+export async function moveOne(
   client: PoolClient,
   input: {
     eventId: string;
