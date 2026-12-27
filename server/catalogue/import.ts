@@ -459,7 +459,7 @@ export async function registerImportRoutes(app: FastifyInstance, pool: Pool, aut
               );
               if (b.serialTracking && delta < 0) {
                 const units = await client.query<{ id: string }>(
-                  `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+                  `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available' AND event_id IS NULL
                    ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $2`,
                   [productId, -delta],
                 );

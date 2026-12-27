@@ -511,7 +511,8 @@ test.describe('delivery staff', () => {
     await page.goto('/admin/products');
     await expect(page).toHaveURL(/\/admin\/orders$/);
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
-    await expect(nav.getByRole('link')).toHaveCount(1);
+    // Delivery staff see their orders and the events they pack for, nothing else.
+    await expect(nav.getByRole('link')).toHaveText(['Orders & delivery', 'Events']);
     await expect(nav.getByRole('link', { name: /Orders & delivery/ })).toBeVisible();
 
     test.skip(testInfo.project.name === 'mobile', desktopOnly);
@@ -533,7 +534,8 @@ test.describe('seller billing desk', () => {
     await expect(page).toHaveURL(/\/admin\/billing$/);
     await expect(page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' })).toBeVisible();
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
-    await expect(nav.getByRole('link')).toHaveCount(1);
+    // Sellers see the billing desk and events (to scan stall stock), nothing else.
+    await expect(nav.getByRole('link')).toHaveText(['Billing desk', 'Events']);
     await expect(page.getByLabel(/discount/i)).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Add custom item/ })).toHaveCount(0);
     await expect(page.getByRole('heading', { name: /INVOICE A PAID ONLINE ORDER/ })).toHaveCount(0);
@@ -633,5 +635,54 @@ test.describe('phone layout for the billing desk', () => {
     await page.goto('/admin/billing');
     await expect(page.getByRole('heading', { name: 'BILLS, MADE SIMPLE.' })).toBeVisible();
     await expectNoHorizontalScroll(page);
+  });
+});
+
+test.describe('events', () => {
+  test.use({ storageState: authFile('superadmin') });
+
+  test('taking stock to an event freezes it online and bringing it back unfreezes it', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const product = await findProduct(page, '1969 Chevrolet Camaro');
+    const code = (
+      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
+        product: { code: string; available: number };
+      }
+    ).product;
+    const name = `E2E Fair ${unique()}`;
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    await page.goto('/admin/events');
+    await page.getByRole('button', { name: 'New event' }).click();
+    const dialog = page.getByRole('dialog', { name: 'New event' });
+    await dialog.getByLabel('Event name').fill(name);
+    await dialog.getByLabel('First day').fill(today);
+    await dialog.getByLabel('Last day').fill(today);
+    await dialog.getByRole('button', { name: 'Create event' }).click();
+    await page.getByRole('link', { name }).click();
+
+    const scan = page.getByLabel(/Scan items to take out/);
+    for (let index = 0; index < code.available; index += 1) {
+      await scan.fill(code.code);
+      await scan.press('Enter');
+      await expect(page.locator('.pos-feedback')).toContainText(`${index + 1} at the stall`);
+    }
+    await page.goto(`/product/${product.id}`);
+    await expect(page.getByText(`At event · ${name}`)).toBeVisible();
+
+    await page.goBack();
+    await page.getByRole('radio', { name: /Bring back/ }).click();
+    const back = page.getByLabel(/Scan items coming back/);
+    for (let index = 0; index < code.available; index += 1) {
+      await back.fill(code.code);
+      await back.press('Enter');
+      await expect(page.locator('.pos-feedback')).toContainText('brought back');
+      await expect(page.locator('.pos-feedback')).toContainText(`${index + 1} in the store`);
+    }
+    await page.getByRole('button', { name: 'Close event' }).click();
+    await expect(page.getByText('Closed', { exact: true })).toBeVisible();
+    await page.goto(`/product/${product.id}`);
+    await expect(page.getByText(`At event · ${name}`)).toHaveCount(0);
   });
 });

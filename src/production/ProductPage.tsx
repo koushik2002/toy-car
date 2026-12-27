@@ -236,7 +236,9 @@ export function ProductPage() {
           <p className={`detail-stock ${isLowStock(product) || !product.available ? 'low' : ''}`}>
             {product.available
               ? `● ${isLowStock(product) ? `Only ${product.available} left. This one's a keeper.` : 'In stock & ready for your shelf.'}`
-              : '● Sold out. The hunt isn’t over.'}
+              : product.atEvent
+                ? `● At event · ${product.atEvent}. Back online after the event.`
+                : '● Sold out. The hunt isn’t over.'}
           </p>
           {product.offer && (
             <div className="detail-offer">

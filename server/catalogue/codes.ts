@@ -22,6 +22,10 @@ export type ScannedCode = {
     onSale: boolean;
     serialTracking: boolean;
     image: string | null;
+    /** Quantity at the event asked about, when an event was given. */
+    eventQuantity?: number;
+    /** The open event holding stock of this model, if any (for "At event" messages). */
+    atEvent: string | null;
   };
   unit: {
     id: string;
@@ -31,6 +35,9 @@ export type ScannedCode = {
     soldAt: string | null;
     /** Invoice number for counter sales, order number for online sales. */
     soldOn: string | null;
+    /** The event this unit is at, if it was taken to one. */
+    eventId: string | null;
+    eventName: string | null;
   } | null;
 };
 
@@ -38,7 +45,11 @@ export type ScannedCode = {
 export const normaliseCode = (raw: string) => raw.trim().toUpperCase();
 
 /** Resolves any scanned code (7-digit code, SKU or older serial) to its product or unit. */
-export async function resolveCode(db: Pool | PoolClient, raw: string): Promise<ScannedCode | null> {
+export async function resolveCode(
+  db: Pool | PoolClient,
+  raw: string,
+  eventId?: string,
+): Promise<ScannedCode | null> {
   const code = normaliseCode(raw);
   if (!code || code.length > 80) return null;
   const result = await db.query<Record<string, unknown>>(
@@ -46,14 +57,18 @@ export async function resolveCode(db: Pool | PoolClient, raw: string): Promise<S
         p.id,p.code,p.sku,p.name,p.brand,p.series,p.scale,p.price_paise,p.mrp_paise,p.available,
         p.published_at IS NOT NULL AS on_sale,p.serial_tracking,
         (SELECT url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY slot LIMIT 1) AS image,
-        u.code AS unit_code,u.serial_code,u.state,u.sold_at,
-        COALESCE(o.order_number,u.sale_reference) AS sold_on
+        u.code AS unit_code,u.serial_code,u.state,u.sold_at,u.event_id,ue.name AS event_name,
+        COALESCE(o.order_number,u.sale_reference) AS sold_on,
+        (SELECT quantity FROM event_stock es WHERE es.product_id=p.id AND es.event_id=$2::uuid) AS event_quantity,
+        (SELECT e.name FROM event_stock es JOIN events e ON e.id=es.event_id
+          WHERE es.product_id=p.id AND es.quantity>0 AND e.status<>'closed' ORDER BY e.starts_on LIMIT 1) AS at_event
        FROM catalogue_codes c
        JOIN catalogue_products p ON p.id=c.product_id
        LEFT JOIN inventory_units u ON u.id=c.unit_id
+       LEFT JOIN events ue ON ue.id=u.event_id
        LEFT JOIN commerce_orders o ON o.id::text=u.sale_reference
       WHERE c.code=$1`,
-    [code],
+    [code, eventId ?? null],
   );
   if (!result.rowCount) return null;
   const row = result.rows[0];
@@ -74,6 +89,8 @@ export async function resolveCode(db: Pool | PoolClient, raw: string): Promise<S
       onSale: row.on_sale as boolean,
       serialTracking: row.serial_tracking as boolean,
       image: (row.image as string | null) ?? null,
+      ...(eventId ? { eventQuantity: (row.event_quantity as number | null) ?? 0 } : {}),
+      atEvent: (row.at_event as string | null) ?? null,
     },
     unit: row.unit_id
       ? {
@@ -83,13 +100,15 @@ export async function resolveCode(db: Pool | PoolClient, raw: string): Promise<S
           state: row.state as UnitState,
           soldAt: (row.sold_at as Date | null)?.toISOString() ?? null,
           soldOn: (row.sold_on as string | null) ?? null,
+          eventId: (row.event_id as string | null) ?? null,
+          eventName: (row.event_name as string | null) ?? null,
         }
       : null,
   };
 }
 
 export async function registerCodeRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
-  app.get<{ Params: { code: string } }>(
+  app.get<{ Params: { code: string }; Querystring: { event?: string } }>(
     '/api/codes/:code',
     {
       schema: {
@@ -98,6 +117,11 @@ export async function registerCodeRoutes(app: FastifyInstance, pool: Pool, auth:
           type: 'object',
           required: ['code'],
           properties: { code: { type: 'string', minLength: 1, maxLength: 80 } },
+        },
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { event: { type: 'string', format: 'uuid' } },
         },
       },
     },
@@ -110,7 +134,7 @@ export async function registerCodeRoutes(app: FastifyInstance, pool: Pool, auth:
       ]);
       if (!session) return reply;
       // An unknown code is an ordinary answer at a counter, not an error.
-      const found = await resolveCode(pool, request.params.code);
+      const found = await resolveCode(pool, request.params.code, request.query.event);
       return reply
         .header('Cache-Control', 'no-store')
         .send(

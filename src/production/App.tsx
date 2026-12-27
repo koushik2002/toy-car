@@ -55,6 +55,10 @@ const InvoicePage = lazy(() => import('./admin/Billing').then((m) => ({ default:
 const TallyPage = lazy(() => import('./admin/Tally').then((m) => ({ default: m.TallyPage })));
 const LabelsPage = lazy(() => import('./admin/Labels').then((m) => ({ default: m.LabelsPage })));
 const TeamPage = lazy(() => import('./admin/Team').then((m) => ({ default: m.TeamPage })));
+const EventsPage = lazy(() => import('./admin/Events').then((m) => ({ default: m.EventsPage })));
+const EventDetailPage = lazy(() =>
+  import('./admin/Events').then((m) => ({ default: m.EventDetailPage })),
+);
 const AuditLogsPage = lazy(() =>
   import('./admin/AuditLogs').then((m) => ({ default: m.AuditLogsPage })),
 );
@@ -201,6 +205,8 @@ function AppRoutes() {
           <Route path="labels" element={<LabelsPage />} />
           <Route path="team" element={<TeamPage />} />
           <Route path="audit" element={<AuditLogsPage />} />
+          <Route path="events" element={<EventsPage />} />
+          <Route path="events/:id" element={<EventDetailPage />} />
         </Route>
         <Route path="/billing" element={<Navigate replace to="/admin/billing" />} />
         <Route path="/billing/invoices/:id" element={<LegacyInvoice />} />

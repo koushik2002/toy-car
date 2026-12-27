@@ -517,7 +517,7 @@ export async function registerCheckoutRoutes(
               `UPDATE inventory_units SET state='reserved',sale_reference=$2
                 WHERE id IN (
                   SELECT id FROM inventory_units
-                   WHERE product_id=$1 AND state='available'
+                   WHERE product_id=$1 AND state='available' AND event_id IS NULL
                    ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3
                 ) RETURNING id`,
               [product.id, orderId, item.quantity],

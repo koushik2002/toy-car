@@ -68,8 +68,11 @@ type ScanResult = {
     code: string;
     state: 'available' | 'reserved' | 'sold' | 'quarantine';
     soldOn: string | null;
+    eventId?: string | null;
+    eventName?: string | null;
   } | null;
 };
+type PosProductWithEvent = PosProduct & { eventQuantity?: number; atEvent?: string | null };
 type Line = {
   key: string;
   product: PosProduct | null;
@@ -187,6 +190,15 @@ export function BillingPage() {
   const drafts = useResource<{ items: HeldBill[] }>('/billing/drafts');
   const [held, setHeld] = useState<{ id: string; version: number; label: string } | null>(null);
   const [recalling, setRecalling] = useState(false);
+  // An event desk sells from the stall's stock; the choice is remembered on this device.
+  const events = useResource<{ items: { id: string; name: string; status: string }[] }>('/events');
+  const liveEvents = (events.data?.items ?? []).filter((item) => item.status === 'live');
+  const [sellFrom, setSellFrom] = useState(() => localStorage.getItem('tinykars-sell-from') ?? '');
+  const eventName = liveEvents.find((item) => item.id === sellFrom)?.name ?? '';
+  useEffect(() => {
+    if (events.data && sellFrom && !eventName) setSellFrom('');
+    localStorage.setItem('tinykars-sell-from', sellFrom);
+  }, [events.data, sellFrom, eventName]);
   const [shipping, setShipping] = useState('0');
   const [discount, setDiscount] = useState('0');
   const [note, setNote] = useState('Thank you for collecting with Tiny Kars!');
@@ -387,8 +399,29 @@ export function BillingPage() {
   }
 
   function add(result: ScanResult) {
-    const product = result.product;
+    const scannedProduct = result.product as PosProductWithEvent;
+    // At an event desk the stall's stock is what can be sold.
+    const product: PosProduct = sellFrom
+      ? { ...scannedProduct, available: scannedProduct.eventQuantity ?? 0 }
+      : scannedProduct;
     if (!product.onSale) return say(false, `${product.name} is not on sale (draft or archived).`);
+    if (result.unit && result.unit.state === 'available') {
+      if (sellFrom && result.unit.eventId !== sellFrom)
+        return say(
+          false,
+          `Unit ${result.unit.code} is not at ${eventName}${result.unit.eventName ? ` (it is at ${result.unit.eventName})` : ' (it is in the store)'}.`,
+        );
+      if (!sellFrom && result.unit.eventId)
+        return say(
+          false,
+          `Unit ${result.unit.code} is at ${result.unit.eventName ?? 'an event'}. Sell it from that event's desk, or scan it back first.`,
+        );
+    }
+    if (!result.unit && !sellFrom && product.available < 1 && scannedProduct.atEvent)
+      return say(
+        false,
+        `${product.name}: none left in the store; the rest are at ${scannedProduct.atEvent}.`,
+      );
     const current = linesRef.current;
     const existing = current.find((line) => !line.custom && line.product?.id === product.id);
     if (result.unit) {
@@ -443,9 +476,13 @@ export function BillingPage() {
     if (quantity > product.available)
       return say(
         false,
-        product.available
-          ? `Only ${product.available} × ${product.name} in stock.`
-          : `${product.name} is sold out.`,
+        sellFrom
+          ? product.available
+            ? `Only ${product.available} × ${product.name} at ${eventName}.`
+            : `No ${product.name} at ${eventName}. Scan it out to the event first.`
+          : product.available
+            ? `Only ${product.available} × ${product.name} in stock.`
+            : `${product.name} is sold out.`,
       );
     if (existing) {
       commit(
@@ -467,6 +504,18 @@ export function BillingPage() {
     say(true, `${product.name} added.`, line.key);
   }
 
+  const lookup = (code: string) =>
+    request<({ found: true } & ScanResult) | { found: false }>(
+      `/codes/${encodeURIComponent(code)}${sellFrom ? `?event=${sellFrom}` : ''}`,
+    );
+  // A model picked by name is looked up by its code, so event desks see the stall's stock.
+  async function pickModel(item: BillingProduct) {
+    if (!sellFrom)
+      return add({ code: item.code, match: 'product', product: fromSearch(item), unit: null });
+    const scanned = await lookup(item.code);
+    if (scanned.found) add(scanned);
+  }
+
   async function submitScan() {
     const code = scan.trim();
     if (!code) return;
@@ -474,16 +523,13 @@ export function BillingPage() {
     setResults([]);
     searchTicket.current += 1;
     try {
-      const scanned = await request<({ found: true } & ScanResult) | { found: false }>(
-        `/codes/${encodeURIComponent(code)}`,
-      );
+      const scanned = await lookup(code);
       if (scanned.found) return add(scanned);
       // Not a code: treat it as a name typed at the counter.
       const found = await request<{ items: BillingProduct[] }>(
         `/billing/products?q=${encodeURIComponent(code)}`,
       );
-      if (found.items.length === 1)
-        return add({ code, match: 'product', product: fromSearch(found.items[0]), unit: null });
+      if (found.items.length === 1) return pickModel(found.items[0]);
       if (found.items.length) {
         setScan(code);
         setResults(found.items);
@@ -570,6 +616,7 @@ export function BillingPage() {
               }
             : { paymentMethod: payment }),
           ...(held ? { draftId: held.id } : {}),
+          ...(sellFrom ? { eventId: sellFrom } : {}),
           note: note.trim(),
           shippingPaise: totals.shippingPaise,
           ...(manager && totals.discountPaise ? { discountPaise: totals.discountPaise } : {}),
@@ -647,6 +694,24 @@ export function BillingPage() {
             ) : null}{' '}
             <kbd>F7</kbd>
           </button>
+          {liveEvents.length > 0 && (
+            <label>
+              Selling from
+              <select
+                value={sellFrom}
+                disabled={lines.length > 0}
+                title={lines.length ? 'Finish or hold this bill before switching' : undefined}
+                onChange={(event) => setSellFrom(event.target.value)}
+              >
+                <option value="">The store (website and shop)</option>
+                {liveEvents.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    Event: {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             Saved bills <kbd>F9</kbd>
             <select
@@ -673,6 +738,7 @@ export function BillingPage() {
                 <label htmlFor="pos-scan-input">
                   Scan or search <kbd>F2</kbd>
                   {held && <span className="pos-held-tag">Recalled: {held.label}</span>}
+                  {eventName && <span className="pos-event-tag">Event: {eventName}</span>}
                 </label>
                 <span className="search-input">
                   <ScanBarcode size={18} />
@@ -701,18 +767,12 @@ export function BillingPage() {
                         role="option"
                         aria-selected="false"
                         key={item.id}
-                        disabled={item.available < 1}
+                        disabled={!sellFrom && item.available < 1}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => {
                           setScan('');
                           setResults([]);
-                          add({
-                            code: item.code,
-                            match: 'product',
-                            product: fromSearch(item),
-                            unit: null,
-                          });
-                          focusScan();
+                          void pickModel(item).finally(focusScan);
                         }}
                       >
                         <span>

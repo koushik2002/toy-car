@@ -958,3 +958,112 @@
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* Events: scan out / back, live board. */
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.event-scan {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.event-scan label {
+  font-weight: 700;
+}
+.event-scan .search-input {
+  max-width: none;
+  width: 100%;
+}
+.event-scan .search-input input {
+  font-size: 18px;
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+.event-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.event-modes button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 700;
+  font-size: 15px;
+}
+.event-modes button.active {
+  border-color: var(--red);
+  background: #2a1216;
+}
+.event-kpis {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.event-kpis span {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+}
+.event-kpis b {
+  display: block;
+  font-size: 22px;
+  color: var(--text);
+}
+.event-kpis .bad b {
+  color: var(--red);
+}
+.table-panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.event-recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.event-recent li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+  font-size: 13px;
+}
+.event-recent small {
+  color: var(--muted);
+}
+@media (max-width: 760px) {
+  .event-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.pos-event-tag {
+  margin-left: 10px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: #13281e;
+  border: 1px solid #2d6b4a;
+  color: #b7e2c8;
+  font-size: 12px;
+  font-weight: 400;
+}

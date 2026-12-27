@@ -2907,6 +2907,222 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).rejects.toThrow('immutable');
   });
 
+  it('freezes stock online while it is at an event, sells it there and brings it back', async () => {
+    const password = 'event stock password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), seller: randomUUID() };
+    const emails = {
+      admin: `event-admin-${randomUUID()}@example.com`,
+      seller: `event-seller-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Event Admin',$2,$5,'admin',now()),($3,'Event Seller',$4,$5,'seller',now())`,
+      [ids.admin, emails.admin, ids.seller, emails.seller, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), ids.admin],
+    );
+    const bulk = randomUUID();
+    const numbered = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
+       VALUES($1,$2,'Event Bulk Car','Acme','Event',20000,20000,3,now(),false),
+             ($3,$4,'Event Numbered Car','Acme','Event',90000,90000,2,now(),true)`,
+      [bulk, `EVT-${randomUUID()}`, numbered, `EVT-${randomUUID()}`],
+    );
+    for (const id of [randomUUID(), randomUUID()])
+      await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+        id,
+        numbered,
+        `EVT-UNIT-${randomUUID()}`,
+      ]);
+    const codes = await pool.query<{ id: string; code: string }>(
+      `SELECT p.code, p.id FROM catalogue_products p WHERE p.id=ANY($1::uuid[])
+       UNION ALL SELECT u.code, u.id FROM inventory_units u WHERE u.product_id=$2 ORDER BY 1`,
+      [[bulk, numbered], numbered],
+    );
+    const codeOf = (id: string) => codes.rows.find((row) => row.id === id)!.code;
+    const unitIds = (
+      await pool.query<{ id: string }>(
+        'SELECT id FROM inventory_units WHERE product_id=$1 ORDER BY created_at,id',
+        [numbered],
+      )
+    ).rows.map((row) => row.id);
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const seller = await headersFor(emails.seller);
+    const today = (
+      await pool.query<{ d: string }>(
+        "SELECT to_char((now() AT TIME ZONE 'Asia/Kolkata')::date,'YYYY-MM-DD') AS d",
+      )
+    ).rows[0].d;
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/events',
+      headers: admin,
+      payload: {
+        name: 'Comic Con Hyderabad',
+        venue: 'HITEX Hall 3',
+        startsOn: today,
+        endsOn: today,
+        homeMessage: 'Find us at Comic Con Hyderabad, Hall 3, Stall 12!',
+        showMessage: true,
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const event = created.json().event as { id: string; version: number };
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/events',
+          headers: seller,
+          payload: { name: 'Not allowed', startsOn: today, endsOn: today },
+        })
+      ).statusCode,
+    ).toBe(403);
+    const announcement = await app.inject({
+      method: 'GET',
+      url: '/api/storefront/event-announcement',
+    });
+    expect(announcement.json().announcement).toMatchObject({
+      name: 'Comic Con Hyderabad',
+      homeMessage: 'Find us at Comic Con Hyderabad, Hall 3, Stall 12!',
+    });
+
+    const scan = (code: string, direction: 'out' | 'back', key = randomUUID()) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/events/${event.id}/scan`,
+        headers: seller,
+        payload: { code, direction, idempotencyKey: key },
+      });
+    const store = async (id: string) =>
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [id])).rows[0]
+        .available as number;
+    // Packing: two bulk cars and one numbered unit go to the stall.
+    const firstKey = randomUUID();
+    expect((await scan(codeOf(bulk), 'out', firstKey)).json()).toMatchObject({
+      atEvent: 1,
+      storeAvailable: 2,
+    });
+    expect((await scan(codeOf(bulk), 'out', firstKey)).json()).toEqual({ replay: true });
+    expect((await scan(codeOf(bulk), 'out')).json()).toMatchObject({
+      atEvent: 2,
+      storeAvailable: 1,
+    });
+    expect((await scan(codeOf(unitIds[1]), 'out')).statusCode).toBe(200);
+    expect(await store(bulk)).toBe(1);
+    expect(await store(numbered)).toBe(1);
+    expect((await scan(codeOf(unitIds[1]), 'out')).json().error.code).toBe('UNIT_AT_EVENT');
+    // The website now offers only what is left in the store, and says where the rest is.
+    const shop = (
+      await app.inject({ method: 'GET', url: `/api/products/${bulk}`, headers: seller })
+    ).json();
+    expect(shop.product ?? shop).toMatchObject({ available: 1, atEvent: 'Comic Con Hyderabad' });
+
+    const bill = (items: Record<string, unknown>[], extra: Record<string, unknown> = {}) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers: seller,
+        payload: {
+          channel: 'offline',
+          idempotencyKey: randomUUID(),
+          customerName: 'Event visitor',
+          paymentMethod: 'upi',
+          items,
+          ...extra,
+        },
+      });
+    // The unit at the event cannot be sold at the shop counter, nor billed before the event opens.
+    expect(
+      (await bill([{ productId: numbered, quantity: 1, unitCodes: [codeOf(unitIds[1])] }])).json()
+        .error.code,
+    ).toBe('UNIT_NOT_AVAILABLE');
+    expect(
+      (await bill([{ productId: bulk, quantity: 1 }], { eventId: event.id })).json().error.code,
+    ).toBe('EVENT_NOT_LIVE');
+    const live = await app.inject({
+      method: 'PATCH',
+      url: `/api/events/${event.id}`,
+      headers: admin,
+      payload: { status: 'live', version: event.version },
+    });
+    expect(live.json().event).toMatchObject({ status: 'live', atStall: 3 });
+    // Selling at the event uses the stall's stock; the store is untouched.
+    const sold = await bill(
+      [
+        { productId: bulk, quantity: 1 },
+        { productId: numbered, quantity: 1, unitCodes: [codeOf(unitIds[1])] },
+      ],
+      { eventId: event.id },
+    );
+    expect(sold.statusCode, sold.body).toBe(201);
+    expect(sold.json().invoice.event_id).toBe(event.id);
+    expect(await store(bulk)).toBe(1);
+    expect(await store(numbered)).toBe(1);
+    expect(
+      (await bill([{ productId: bulk, quantity: 2 }], { eventId: event.id })).json().error.code,
+    ).toBe('INSUFFICIENT_STOCK');
+
+    // Bringing the last bulk car back puts it on sale online again.
+    expect((await scan(codeOf(bulk), 'back')).json()).toMatchObject({
+      atEvent: 0,
+      storeAvailable: 2,
+    });
+    expect((await scan(codeOf(bulk), 'back')).json().error.code).toBe('NOT_AT_EVENT');
+    const board = await app.inject({
+      method: 'GET',
+      url: `/api/events/${event.id}`,
+      headers: seller,
+    });
+    expect(
+      (board.json().board as { productId: string }[]).find((row) => row.productId === bulk),
+    ).toMatchObject({ taken: 2, returned: 1, sold: 1, atStall: 0, store: 2 });
+
+    // Closing needs an empty stall; "return everything" settles the rest with a reason.
+    await scan(codeOf(bulk), 'out');
+    const close = () =>
+      app.inject({ method: 'POST', url: `/api/events/${event.id}/close`, headers: admin });
+    expect((await close()).json().error.code).toBe('EVENT_STOCK_LEFT');
+    const returned = await app.inject({
+      method: 'POST',
+      url: `/api/events/${event.id}/return-all`,
+      headers: admin,
+      payload: { reason: 'End of day, counted by hand' },
+    });
+    expect(returned.json()).toEqual({ returned: 1 });
+    expect(await store(bulk)).toBe(2);
+    expect((await close()).json()).toEqual({ closed: true });
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/storefront/event-announcement' })).json()
+        .announcement,
+    ).toBeNull();
+    expect((await scan(codeOf(bulk), 'out')).json().error.code).toBe('EVENT_CLOSED');
+    const audit = await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM event_movements WHERE event_id=$1',
+      [event.id],
+    );
+    expect(audit.rows[0].n).toBe(8);
+  });
+
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',

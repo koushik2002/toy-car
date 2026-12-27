@@ -12,3 +12,15 @@
   font-size: 0.8rem;
   text-align: center;
 }
+
+/* Event message for shoppers: top strip and the once-a-day home pop-up. */
+.announcement-event {
+  font-weight: 700;
+  text-align: center;
+}
+.event-popup {
+  max-width: 440px;
+}
+.event-popup p {
+  margin: 0 0 10px;
+}

@@ -7,6 +7,10 @@ export interface StoreConfig {
 export interface CatalogueProduct {
   id: string;
   sku: string;
+  /** 7-digit scan code. */
+  code?: string;
+  /** Name of the open event holding stock of this model, shown when the website has none left. */
+  atEvent?: string | null;
   name: string;
   brand: string;
   series: string;

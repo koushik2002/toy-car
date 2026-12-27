@@ -580,6 +580,7 @@ export async function registerBillingRoutes(
         reference?: string;
       }[];
       draftId?: string;
+      eventId?: string;
       note?: string;
       shippingPaise?: number;
       discountPaise?: number;
@@ -627,6 +628,8 @@ export async function registerBillingRoutes(
               },
             },
             draftId: { type: 'string', format: 'uuid' },
+            // Sell from a live event's stall stock instead of the store.
+            eventId: { type: 'string', format: 'uuid' },
             note: { type: 'string', maxLength: 500 },
             shippingPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
             discountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
@@ -735,6 +738,7 @@ export async function registerBillingRoutes(
         let taxPaise = 0;
         let totalPaise = 0;
         let paymentMethod = b.paymentMethod || '';
+        const eventSales: { productId: string; quantity: number }[] = [];
         const lines: {
           orderItemId?: string;
           productId: string | null;
@@ -822,13 +826,37 @@ export async function registerBillingRoutes(
               publicCode: 'PRODUCT_UNAVAILABLE',
             });
           const byId = new Map(products.rows.map((product) => [product.id, product]));
+          if (b.eventId) {
+            const event = await client.query<{ status: string }>(
+              'SELECT status FROM events WHERE id=$1 FOR SHARE',
+              [b.eventId],
+            );
+            if (event.rows[0]?.status !== 'live')
+              throw Object.assign(new Error('Sales can be billed only while the event is live.'), {
+                httpStatus: 409,
+                publicCode: 'EVENT_NOT_LIVE',
+              });
+          }
           for (const item of catalogueItems) {
             const product = byId.get(item.productId!)!;
-            if (product.available < item.quantity)
-              throw Object.assign(new Error(`${product.name} does not have enough stock.`), {
-                httpStatus: 409,
-                publicCode: 'INSUFFICIENT_STOCK',
-              });
+            // At an event the bill draws on the stall's stock; otherwise on the store's.
+            const atHand = b.eventId
+              ? ((
+                  await client.query<{ quantity: number }>(
+                    'SELECT quantity FROM event_stock WHERE event_id=$1 AND product_id=$2 FOR UPDATE',
+                    [b.eventId, product.id],
+                  )
+                ).rows[0]?.quantity ?? 0)
+              : product.available;
+            if (atHand < item.quantity)
+              throw Object.assign(
+                new Error(
+                  b.eventId
+                    ? `Only ${atHand} × ${product.name} at this event.`
+                    : `${product.name} does not have enough stock.`,
+                ),
+                { httpStatus: 409, publicCode: 'INSUFFICIENT_STOCK' },
+              );
             lines.push({
               productId: product.id,
               sku: product.sku,
@@ -839,23 +867,31 @@ export async function registerBillingRoutes(
               units: [],
             });
             subtotalPaise += product.price_paise * item.quantity;
-            const updated = await client.query<{ available: number }>(
-              'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
-              [product.id, item.quantity],
-            );
-            await client.query(
-              `INSERT INTO inventory_movements
-                (id,product_id,delta,after_available,reason,source_key,actor_id)
-               VALUES($1,$2,$3,$4,'Offline invoice sale',$5,$6)`,
-              [
-                randomUUID(),
-                product.id,
-                -item.quantity,
-                updated.rows[0].available,
-                `invoice:${invoiceId}:${product.id}`,
-                session.user.id,
-              ],
-            );
+            if (b.eventId) {
+              await client.query(
+                'UPDATE event_stock SET quantity=quantity-$3 WHERE event_id=$1 AND product_id=$2',
+                [b.eventId, product.id, item.quantity],
+              );
+              eventSales.push({ productId: product.id, quantity: item.quantity });
+            } else {
+              const updated = await client.query<{ available: number }>(
+                'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
+                [product.id, item.quantity],
+              );
+              await client.query(
+                `INSERT INTO inventory_movements
+                  (id,product_id,delta,after_available,reason,source_key,actor_id)
+                 VALUES($1,$2,$3,$4,'Offline invoice sale',$5,$6)`,
+                [
+                  randomUUID(),
+                  product.id,
+                  -item.quantity,
+                  updated.rows[0].available,
+                  `invoice:${invoiceId}:${product.id}`,
+                  session.user.id,
+                ],
+              );
+            }
             const scanned = (item.unitCodes ?? []).map((code) => code.trim().toUpperCase());
             if (scanned.length && (!product.serial_tracking || scanned.length !== item.quantity))
               throw Object.assign(
@@ -865,14 +901,23 @@ export async function registerBillingRoutes(
             if (scanned.length) {
               // Sell exactly the units the cashier scanned, so the label in the customer's hand
               // matches the unit marked sold.
-              const units = await client.query<{ id: string; code: string; state: string }>(
-                `SELECT u.id,u.code,u.state FROM catalogue_codes c
+              const units = await client.query<{
+                id: string;
+                code: string;
+                state: string;
+                event_id: string | null;
+              }>(
+                `SELECT u.id,u.code,u.state,u.event_id FROM catalogue_codes c
                    JOIN inventory_units u ON u.id=c.unit_id
                   WHERE c.code=ANY($1::text[]) AND u.product_id=$2
                   ORDER BY u.id FOR UPDATE OF u`,
                 [scanned, product.id],
               );
-              const unavailable = units.rows.filter((unit) => unit.state !== 'available');
+              // A unit at an event can be sold only at that event, and vice versa.
+              const unavailable = units.rows.filter(
+                (unit) =>
+                  unit.state !== 'available' || (unit.event_id ?? null) !== (b.eventId ?? null),
+              );
               if (units.rowCount !== scanned.length || unavailable.length)
                 throw Object.assign(
                   new Error(
@@ -889,12 +934,18 @@ export async function registerBillingRoutes(
                   ? `UPDATE inventory_units u SET state='sold',sold_at=now(),sale_reference=$2
                       FROM catalogue_codes c
                       WHERE c.unit_id=u.id AND c.code=ANY($3::text[]) AND u.product_id=$1
-                        AND u.state='available'
+                        AND u.state='available' AND u.event_id IS NOT DISTINCT FROM $4::uuid
                       RETURNING u.id,u.serial_code`
                   : `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
                       WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+                        AND event_id IS NOT DISTINCT FROM $4::uuid
                         ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id,serial_code`,
-                [product.id, number.rows[0].value, scanned.length ? scanned : item.quantity],
+                [
+                  product.id,
+                  number.rows[0].value,
+                  scanned.length ? scanned : item.quantity,
+                  b.eventId ?? null,
+                ],
               );
               if (sold.rowCount !== item.quantity)
                 throw Object.assign(
@@ -955,8 +1006,8 @@ export async function registerBillingRoutes(
           `INSERT INTO billing_invoices
             (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
              customer_phone,subtotal_paise,shipping_paise,discount_paise,tax_paise,total_paise,
-             settings_snapshot,created_by,customer_address,payment_method,note)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+             settings_snapshot,created_by,customer_address,payment_method,note,event_id)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
           [
             invoiceId,
             b.idempotencyKey,
@@ -977,8 +1028,23 @@ export async function registerBillingRoutes(
             customerAddress,
             paymentMethod,
             b.note?.trim() || '',
+            b.channel === 'offline' ? (b.eventId ?? null) : null,
           ],
         );
+        for (const sale of eventSales)
+          await client.query(
+            `INSERT INTO event_movements(id,event_id,product_id,kind,quantity,invoice_id,source_key,actor_id)
+             VALUES($1,$2,$3,'sold',$4,$5,$6,$7)`,
+            [
+              randomUUID(),
+              b.eventId,
+              sale.productId,
+              sale.quantity,
+              invoiceId,
+              `invoice:${invoiceId}:${sale.productId}`,
+              session.user.id,
+            ],
+          );
         for (const line of lines) {
           const invoiceItemId = randomUUID();
           await client.query(
