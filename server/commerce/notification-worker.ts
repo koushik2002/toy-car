@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Pool } from 'pg';
+import { nowIso, type Db } from '../db/d1.js';
 import type { ServerConfig } from '../config.js';
 
 interface Job {
@@ -44,7 +44,7 @@ function orderEmail(kind: Job['kind'], value: EmailOrder, link: string) {
 }
 
 export async function sendOrderConfirmations(
-  pool: Pool,
+  db: Db,
   config: ServerConfig,
   transport: typeof fetch = fetch,
 ) {
@@ -59,20 +59,24 @@ export async function sendOrderConfirmations(
     availableKinds.push('whatsapp_payment_confirmed');
   if (!availableKinds.length) return 0;
   const leaseOwner = randomUUID();
-  const claimed = await pool.query<Job>(
+  const now = nowIso();
+  // One statement claims the jobs with a 2-minute lease. D1 runs writes one at a time, so two
+  // overlapping cron runs can never claim the same job: the second sees it as 'processing'.
+  // A job whose lease ran out (the Worker died mid-send) is claimed again.
+  const claimed = await db.query<Job>(
     `UPDATE commerce_notification_outbox SET status='processing',attempts=attempts+1,
-       lease_until=now()+interval '2 minutes',lease_owner=$1
+       lease_until=$3,lease_owner=$1
      WHERE id IN (
        SELECT id FROM commerce_notification_outbox
-       WHERE kind=ANY($2::text[]) AND ((status='pending' AND available_at<=now())
-          OR (status='processing' AND lease_until<now()))
-       ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 5
+       WHERE kind IN (SELECT value FROM json_each($2)) AND ((status='pending' AND available_at<=$4)
+          OR (status='processing' AND lease_until<$4))
+       ORDER BY created_at LIMIT 5
      ) RETURNING id,order_id,kind,attempts`,
-    [leaseOwner, availableKinds],
+    [leaseOwner, availableKinds, new Date(Date.now() + 2 * 60 * 1000).toISOString(), now],
   );
   for (const job of claimed.rows) {
     try {
-      const order = await pool.query<
+      const order = await db.query<
         EmailOrder & {
           status: string;
           email: string;
@@ -80,18 +84,18 @@ export async function sendOrderConfirmations(
         }
       >(
         `SELECT o.id,o.order_number,o.status,o.total_paise,u.email,u.name,o.courier,o.tracking_number,
-           COALESCE(o.address_snapshot->>'phone','') AS phone
+           COALESCE(json_extract(o.address_snapshot,'$.phone'),'') AS phone
          FROM commerce_orders o JOIN identity_users u ON u.id=o.customer_id
          WHERE o.id=$1 AND o.channel='online'`,
         [job.order_id],
       );
       if (
-        !order.rowCount ||
+        !order.rows.length ||
         !['paid', 'processing', 'shipped', 'out_for_delivery', 'delivered'].includes(
           order.rows[0].status,
         )
       ) {
-        await pool.query(
+        await db.query(
           `UPDATE commerce_notification_outbox SET status='failed',lease_until=NULL,
            lease_owner=NULL,last_error='order_not_paid' WHERE id=$1 AND lease_owner=$2`,
           [job.id, leaseOwner],
@@ -151,11 +155,11 @@ export async function sendOrderConfirmations(
             : new Response('{}', { status: 422 });
       if (!response.ok) throw new Error(`provider_http_${response.status}`);
       const result = (await response.json()) as { id?: string; messages?: { id?: string }[] };
-      await pool.query(
-        `UPDATE commerce_notification_outbox SET status='sent',sent_at=now(),
+      await db.query(
+        `UPDATE commerce_notification_outbox SET status='sent',sent_at=$4,
          lease_until=NULL,lease_owner=NULL,provider_id=$2,last_error=NULL
          WHERE id=$1 AND status='processing' AND lease_owner=$3`,
-        [job.id, result.id || result.messages?.[0]?.id || null, leaseOwner],
+        [job.id, result.id || result.messages?.[0]?.id || null, leaseOwner, nowIso()],
       );
     } catch (error) {
       const code =
@@ -164,20 +168,20 @@ export async function sendOrderConfirmations(
           : error instanceof Error && error.name === 'TimeoutError'
             ? 'provider_timeout'
             : 'delivery_error';
-      await pool.query(
+      await db.query(
         `UPDATE commerce_notification_outbox SET status=$2,
-         available_at=now()+($3::integer * interval '1 minute'),
+         available_at=$3,
          lease_until=NULL,lease_owner=NULL,last_error=$5
          WHERE id=$1 AND status='processing' AND lease_owner=$4`,
         [
           job.id,
           job.attempts >= 8 ? 'failed' : 'pending',
-          Math.min(60, 2 ** job.attempts),
+          new Date(Date.now() + Math.min(60, 2 ** job.attempts) * 60 * 1000).toISOString(),
           leaseOwner,
           code,
         ],
       );
     }
   }
-  return claimed.rowCount ?? 0;
+  return claimed.rows.length;
 }
