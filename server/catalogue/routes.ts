@@ -45,6 +45,7 @@ export function product(row: Row) {
   return {
     id: row.id,
     sku: row.sku,
+    code: row.code,
     name: row.name,
     brand: row.brand,
     series: row.series,

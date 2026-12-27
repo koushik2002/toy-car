@@ -287,18 +287,21 @@ export async function registerBillingRoutes(
       const query = request.query.q.trim();
       const contains = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
       const result = await pool.query(
-        `SELECT id,sku,name,brand,series,price_paise,available,serial_tracking
-           FROM catalogue_products
+        `SELECT id,sku,code,name,brand,series,price_paise,available,serial_tracking,
+            (SELECT url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY slot LIMIT 1) AS image
+           FROM catalogue_products p
           WHERE published_at IS NOT NULL
-            AND (sku ILIKE $1 ESCAPE '\\' OR name ILIKE $2 ESCAPE '\\')
-          ORDER BY CASE WHEN upper(sku)=upper($3) THEN 0 ELSE 1 END,name,id LIMIT 12`,
+            AND (sku ILIKE $1 ESCAPE '\\' OR name ILIKE $2 ESCAPE '\\' OR code=upper($3))
+          ORDER BY CASE WHEN upper(sku)=upper($3) OR code=upper($3) THEN 0 ELSE 1 END,name,id LIMIT 12`,
         [contains, contains, query],
       );
       return reply.header('Cache-Control', 'private, no-store').send({
         items: result.rows.map((row) => ({
           id: row.id,
           sku: row.sku,
-          barcode: row.sku,
+          code: row.code,
+          barcode: row.code,
+          image: row.image ?? null,
           name: row.name,
           brand: row.brand,
           series: row.series,
@@ -452,7 +455,12 @@ export async function registerBillingRoutes(
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        // Lock the invoice so two corrections cannot both use up the same remaining amount.
+        // Lock the invoice so two corrections cannot both use up the same remaining amount. The
+        // totals are read by a second statement: under READ COMMITTED a statement that waited
+        // for the lock still sees its earlier snapshot, which would miss the other correction.
+        await client.query('SELECT 1 FROM billing_invoices WHERE id=$1 FOR UPDATE', [
+          request.params.id,
+        ]);
         const totals = await client.query<{
           total_paise: number;
           credited: number;
@@ -463,7 +471,7 @@ export async function registerBillingRoutes(
                WHERE invoice_id=i.id AND kind IN ('credit_note','void_notice')),0)::integer AS credited,
              EXISTS (SELECT 1 FROM billing_invoice_corrections
                WHERE invoice_id=i.id AND kind='void_notice') AS voided
-            FROM billing_invoices i WHERE i.id=$1 FOR UPDATE`,
+            FROM billing_invoices i WHERE i.id=$1`,
           [request.params.id],
         );
         const { total_paise: total, credited, voided } = totals.rows[0];
@@ -558,6 +566,7 @@ export async function registerBillingRoutes(
         unitPricePaise?: number;
         quantity: number;
         hsn?: string;
+        unitCodes?: string[];
       }[];
       idempotencyKey: string;
     };
@@ -596,6 +605,13 @@ export async function registerBillingRoutes(
                   unitPricePaise: { type: 'integer', minimum: 0, maximum: 10000000 },
                   quantity: { type: 'integer', minimum: 1, maximum: 100 },
                   hsn: { type: 'string', pattern: '^$|^[0-9]{4,8}$' },
+                  // The exact units scanned at the counter, for serial-tracked models.
+                  unitCodes: {
+                    type: 'array',
+                    maxItems: 100,
+                    uniqueItems: true,
+                    items: { type: 'string', minLength: 1, maxLength: 80 },
+                  },
                 },
               },
             },
@@ -800,12 +816,45 @@ export async function registerBillingRoutes(
                 session.user.id,
               ],
             );
+            const scanned = (item.unitCodes ?? []).map((code) => code.trim().toUpperCase());
+            if (scanned.length && (!product.serial_tracking || scanned.length !== item.quantity))
+              throw Object.assign(
+                new Error(`Scan one unit label for each ${product.name} on the bill.`),
+                { httpStatus: 400, publicCode: 'UNIT_CODES_INVALID' },
+              );
+            if (scanned.length) {
+              // Sell exactly the units the cashier scanned, so the label in the customer's hand
+              // matches the unit marked sold.
+              const units = await client.query<{ id: string; code: string; state: string }>(
+                `SELECT u.id,u.code,u.state FROM catalogue_codes c
+                   JOIN inventory_units u ON u.id=c.unit_id
+                  WHERE c.code=ANY($1::text[]) AND u.product_id=$2
+                  ORDER BY u.id FOR UPDATE OF u`,
+                [scanned, product.id],
+              );
+              const unavailable = units.rows.filter((unit) => unit.state !== 'available');
+              if (units.rowCount !== scanned.length || unavailable.length)
+                throw Object.assign(
+                  new Error(
+                    unavailable.length
+                      ? `Unit ${unavailable.map((unit) => unit.code).join(', ')} is no longer available.`
+                      : `A scanned unit does not belong to ${product.name}.`,
+                  ),
+                  { httpStatus: 409, publicCode: 'UNIT_NOT_AVAILABLE' },
+                );
+            }
             if (product.serial_tracking) {
               const sold = await client.query<{ id: string; serial_code: string }>(
-                `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
-                  WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
-                    ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id,serial_code`,
-                [product.id, number.rows[0].value, item.quantity],
+                scanned.length
+                  ? `UPDATE inventory_units u SET state='sold',sold_at=now(),sale_reference=$2
+                      FROM catalogue_codes c
+                      WHERE c.unit_id=u.id AND c.code=ANY($3::text[]) AND u.product_id=$1
+                        AND u.state='available'
+                      RETURNING u.id,u.serial_code`
+                  : `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
+                      WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+                        ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id,serial_code`,
+                [product.id, number.rows[0].value, scanned.length ? scanned : item.quantity],
               );
               if (sold.rowCount !== item.quantity)
                 throw Object.assign(

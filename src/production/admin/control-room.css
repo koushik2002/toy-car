@@ -517,3 +517,273 @@
     font-size: 22px;
   }
 }
+
+/* Shared helpers for staff screens. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.link-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  background: none;
+  border: 0;
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.link-button:hover {
+  color: var(--text);
+}
+.staff-shell kbd {
+  display: inline-block;
+  width: auto;
+  align-self: flex-start;
+  justify-self: start;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 10px;
+  font-family: inherit;
+  color: var(--muted);
+  vertical-align: middle;
+}
+
+/* Billing desk: scan first, items as rows, the total always in view. */
+.pos-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.pos-scan {
+  position: relative;
+}
+.pos-scan label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 700;
+}
+.pos-scan .search-input {
+  width: 100%;
+  max-width: none;
+}
+.pos-scan .search-input input {
+  font-size: 18px;
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+.pos-scan .cr-picker-results {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 20;
+}
+.pos-feedback {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 14px;
+}
+.pos-feedback.ok {
+  color: #b7e2c8;
+  border-color: #2d6b4a;
+  background: #13281e;
+}
+.pos-feedback.bad {
+  color: #ffd2d5;
+  border-color: var(--red);
+  background: #2a1216;
+}
+.pos-lines td {
+  vertical-align: middle;
+}
+.pos-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 180px;
+}
+.pos-item > img,
+.pos-item > .photo-missing {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border-radius: 4px;
+  object-fit: cover;
+}
+.pos-item span {
+  display: flex;
+  flex-direction: column;
+}
+.pos-item small {
+  color: var(--muted);
+}
+.pos-item input {
+  width: 100%;
+}
+.pos-units {
+  flex-direction: row !important;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.pos-units button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.pos-qty {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pos-qty button {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+}
+.pos-qty button:disabled {
+  opacity: 0.4;
+}
+.pos-qty input {
+  width: 56px;
+  text-align: center;
+}
+.pos-price {
+  width: 100px;
+}
+.pos-hsn {
+  width: 64px;
+}
+.pos-flash td {
+  animation: pos-flash 0.7s ease-out;
+}
+@keyframes pos-flash {
+  from {
+    background: rgba(74, 222, 128, 0.22);
+  }
+  to {
+    background: transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pos-flash td {
+    animation: none;
+    background: rgba(74, 222, 128, 0.12);
+  }
+}
+.pos-empty {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 22px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+}
+.pos-empty p {
+  margin: 0;
+}
+.pos-details {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+/* The total stays in view beside the items; once the layout stacks it scrolls normally. */
+@media (min-width: 1101px) {
+  .billing-summary {
+    position: sticky;
+    top: 72px;
+    align-self: start;
+  }
+}
+.pos-main .table-wrap {
+  overflow-x: auto;
+}
+/* On phones each bill line is a small card: item and remove on top, then quantity, rate and
+   amount. The HSN column is left to desktop, where accountants enter it. */
+@media (max-width: 760px) {
+  .pos-lines thead {
+    display: none;
+  }
+  .pos-lines,
+  .pos-lines tbody {
+    display: block;
+    width: 100%;
+  }
+  .pos-lines tr {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .pos-lines td {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+  .pos-lines td:nth-child(1),
+  .pos-lines td:nth-child(6) {
+    display: none;
+  }
+  .pos-lines td:nth-child(2) {
+    grid-column: 1 / 3;
+    grid-row: 1;
+  }
+  .pos-lines td:nth-child(7) {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .pos-lines td:nth-child(3) {
+    grid-column: 1;
+  }
+  .pos-lines td:nth-child(4) {
+    grid-column: 2;
+    color: var(--muted);
+  }
+  .pos-lines td:nth-child(5) {
+    grid-column: 3;
+    text-align: right;
+  }
+  .pos-item {
+    min-width: 0;
+  }
+  .pos-scan .search-input input {
+    font-size: 16px;
+  }
+}
+@media (max-width: 760px) {
+  /* Phones have no function keys. */
+  .staff-shell kbd {
+    display: none;
+  }
+}

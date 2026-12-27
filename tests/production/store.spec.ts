@@ -493,13 +493,26 @@ test.describe('seller billing desk', () => {
       fullPage: true,
     });
 
+    // The scan box is ready on arrival, so the first scan needs no click.
+    const scan = page.getByLabel(/Scan or search/);
+    await expect(scan).toBeFocused();
     await page.getByLabel('Customer name').fill(`Walk-in ${unique()}`);
-    const picker = page.getByLabel('Catalogue model 1');
-    await picker.click();
-    await picker.fill('482916-P000001');
-    await expect(page.getByRole('option', { name: /Blue Sports Car/ })).toBeVisible();
-    await picker.press('Enter');
-    await expect(page.getByText(/₹1,299 each/)).toBeVisible();
+    // A scanner types the code and presses Enter in one burst; the desk adds it at once.
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    const lines = page.locator('table.pos-lines tbody tr');
+    await expect(lines).toHaveCount(1);
+    await expect(lines.first()).toContainText('Blue Sports Car');
+    // Scanning the same model again adds one more instead of a second line.
+    await scan.fill('482916-P000001');
+    await scan.press('Enter');
+    await expect(page.getByLabel('Quantity of Blue Sports Car')).toHaveValue('2');
+    await expect(lines).toHaveCount(1);
+    await scan.fill('NO-SUCH-CODE-1');
+    await scan.press('Enter');
+    await expect(page.getByRole('alert')).toContainText('No product or unit has the code');
+    await page.getByRole('button', { name: 'One fewer Blue Sports Car' }).click();
+    await expect(page.getByLabel('Quantity of Blue Sports Car')).toHaveValue('1');
     await page.getByLabel('Payment received by').selectOption('upi');
     await page.getByRole('button', { name: /Generate bill/ }).click();
     await expect(page).toHaveURL(/\/admin\/billing\/invoices\//);

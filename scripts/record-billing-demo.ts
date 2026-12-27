@@ -132,13 +132,12 @@ try {
   const customer = page.getByLabel('Customer name');
   await focus(page, customer);
   await customer.pressSequentially('Walk-in Collector', { delay: 40 });
-  const picker = page.getByLabel('Catalogue model 1');
+  const picker = page.getByLabel(/Scan or search/);
   await focus(page, picker);
   await picker.pressSequentially('482916-P000001', { delay: 55 });
-  await page.getByRole('option', { name: /Blue Sports Car/ }).waitFor();
-  await caption(page, 'Scan or enter the unique SKU / barcode');
+  await caption(page, 'Scan a label: the code, SKU or unit serial');
   await picker.press('Enter');
-  await page.getByText(/₹1,299 each/).waitFor();
+  await page.locator('table.pos-lines tbody tr', { hasText: 'Blue Sports Car' }).waitFor();
 
   const method = page.getByLabel('Payment received by');
   await focus(page, method);

@@ -2101,7 +2101,8 @@ suite('production catalogue and identity against PostgreSQL', () => {
       expect.objectContaining({
         id: productId,
         sku: productSku,
-        barcode: productSku,
+        // Labels carry the short 7-digit code; the SKU still finds the product.
+        barcode: expect.stringMatching(/^[1-9]\d{6}$/),
         pricePaise: 10000,
         available: 3,
       }),
@@ -2450,6 +2451,149 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(await counterToday()).toBe(before);
     expect((await correct(invoice.id, 'credit_note', 1)).json().error.code).toBe('INVOICE_VOID');
     expect((await correct(invoice.id, 'note', 0)).statusCode).toBe(201);
+  });
+
+  it('resolves 7-digit codes, SKUs and old serials and sells exactly the scanned unit', async () => {
+    const password = 'scan codes password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const sellerId = randomUUID();
+    const buyerId = randomUUID();
+    const sellerEmail = `scan-seller-${randomUUID()}@example.com`;
+    const buyerEmail = `scan-buyer-${randomUUID()}@example.com`;
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Scan Seller',$2,$5,'seller',now()),($3,'Scan Buyer',$4,$5,'customer',now())`,
+      [sellerId, sellerEmail, buyerId, buyerEmail, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), sellerId],
+    );
+    const serialProduct = randomUUID();
+    const bulkProduct = randomUUID();
+    const serialSku = `SCAN-${randomUUID()}`;
+    await pool.query(
+      `INSERT INTO catalogue_products
+        (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
+       VALUES($1,$2,'Numbered Car','Acme','Scan',50000,50000,3,now(),true),
+             ($3,$4,'Bulk Car','Acme','Scan',10000,10000,5,now(),false)`,
+      [serialProduct, serialSku, bulkProduct, `SCAN-${randomUUID()}`],
+    );
+    const unitIds = [randomUUID(), randomUUID(), randomUUID()];
+    for (const [index, id] of unitIds.entries())
+      await pool.query(
+        `INSERT INTO inventory_units(id,product_id,serial_code,created_at)
+         VALUES($1,$2,$3,now() + make_interval(secs => $4))`,
+        [id, serialProduct, `OLD-SERIAL-${randomUUID()}`, index],
+      );
+    const codes = await pool.query<{ id: string; code: string; serial_code: string }>(
+      'SELECT id,code,serial_code FROM inventory_units WHERE product_id=$1 ORDER BY created_at',
+      [serialProduct],
+    );
+    const productCode = (
+      await pool.query<{ code: string }>('SELECT code FROM catalogue_products WHERE id=$1', [
+        serialProduct,
+      ])
+    ).rows[0].code;
+    expect(productCode).toMatch(/^[1-9]\d{6}$/);
+    expect(Number(productCode)).toBeGreaterThanOrEqual(1000001);
+    for (const unit of codes.rows) expect(unit.code).toMatch(/^[1-9]\d{6}$/);
+
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const seller = await headersFor(sellerEmail);
+    const buyer = await headersFor(buyerEmail);
+    const scan = (code: string, headers = seller) =>
+      app.inject({ method: 'GET', url: `/api/codes/${encodeURIComponent(code)}`, headers });
+
+    // The 7-digit code, the SKU (any case) and an old serial label all resolve.
+    expect((await scan(productCode)).json()).toMatchObject({
+      match: 'product',
+      product: { id: serialProduct, code: productCode, serialTracking: true, available: 3 },
+    });
+    expect((await scan(serialSku.toLowerCase())).json().product.id).toBe(serialProduct);
+    const second = codes.rows[1];
+    expect((await scan(second.serial_code)).json()).toMatchObject({
+      match: 'unit',
+      unit: { id: second.id, code: second.code, state: 'available' },
+    });
+    expect((await scan('9999999')).json()).toEqual({ found: false, code: '9999999' });
+    expect((await scan(productCode, buyer)).statusCode).toBe(403);
+
+    const bill = (items: Record<string, unknown>[]) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers: seller,
+        payload: {
+          channel: 'offline',
+          idempotencyKey: randomUUID(),
+          customerName: 'Walk-in customer',
+          paymentMethod: 'cash',
+          items,
+        },
+      });
+    // The second unit is sold, not the oldest one.
+    const issued = await bill([
+      { productId: serialProduct, quantity: 1, unitCodes: [second.code] },
+    ]);
+    expect(issued.statusCode, issued.body).toBe(201);
+    const invoiceNumber = issued.json().invoice.invoice_number as string;
+    expect(issued.json().invoice.items[0].serial_codes).toEqual([second.serial_code]);
+    const states = await pool.query<{ id: string; state: string }>(
+      'SELECT id,state FROM inventory_units WHERE product_id=$1 ORDER BY created_at',
+      [serialProduct],
+    );
+    expect(states.rows.map((row) => row.state)).toEqual(['available', 'sold', 'available']);
+    // Scanning the sold unit again says where it went and cannot be sold twice.
+    expect((await scan(second.code)).json().unit).toMatchObject({
+      state: 'sold',
+      soldOn: invoiceNumber,
+    });
+    const again = await bill([{ productId: serialProduct, quantity: 1, unitCodes: [second.code] }]);
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error.code).toBe('UNIT_NOT_AVAILABLE');
+    // Unit codes must match the quantity and only apply to serial-tracked models.
+    expect(
+      (
+        await bill([{ productId: serialProduct, quantity: 2, unitCodes: [codes.rows[0].code] }])
+      ).json().error.code,
+    ).toBe('UNIT_CODES_INVALID');
+    expect(
+      (
+        await bill([{ productId: bulkProduct, quantity: 1, unitCodes: [codes.rows[0].code] }])
+      ).json().error.code,
+    ).toBe('UNIT_CODES_INVALID');
+    // A unit of a different model is refused.
+    const otherUnit = (
+      await pool.query<{ code: string }>(
+        `SELECT u.code FROM inventory_units u WHERE u.product_id<>$1 AND u.state='available' LIMIT 1`,
+        [serialProduct],
+      )
+    ).rows[0];
+    if (otherUnit)
+      expect(
+        (
+          await bill([{ productId: serialProduct, quantity: 1, unitCodes: [otherUnit.code] }])
+        ).json().error.code,
+      ).toBe('UNIT_NOT_AVAILABLE');
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [serialProduct]))
+        .rows[0].available,
+    ).toBe(2);
   });
 
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
