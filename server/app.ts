@@ -14,6 +14,7 @@ import { registerVoucherRoutes } from './commerce/vouchers.js';
 import { registerRazorpayWebhook } from './commerce/webhook.js';
 import { registerCheckoutRoutes } from './commerce/checkout.js';
 import { registerFinanceRoutes } from './commerce/finance.js';
+import { registerPaymentReviewRoutes } from './commerce/payment-reviews.js';
 import { registerBillingRoutes } from './billing/routes.js';
 import { registerStorefrontRoutes } from './commerce/storefront.js';
 import { registerOperationsRoutes } from './commerce/operations.js';
@@ -44,7 +45,8 @@ export async function createApp(
               'req.body.token',
             ],
           },
-    trustProxy: (_address: string, hop: number) => hop === 0,
+    // Trust exactly the configured proxy hops; X-Forwarded-For beyond them is visitor-controlled.
+    trustProxy: (_address: string, hop: number) => hop < (config.trustProxyHops ?? 0),
     bodyLimit: 16384,
     ajv: { customOptions: { removeAdditional: false } },
   });
@@ -208,6 +210,7 @@ export async function createApp(
   await registerTestPaymentRoutes(app, pool, identity, config);
   await registerOperationsRoutes(app, pool, identity);
   await registerAuditRoutes(app, pool, identity);
+  await registerPaymentReviewRoutes(app, pool, identity);
   await registerRazorpayWebhook(app, pool, config, dependencies.razorpayTransport);
   return app;
 }

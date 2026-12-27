@@ -452,6 +452,34 @@ export async function registerBillingRoutes(
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        // Lock the invoice so two corrections cannot both use up the same remaining amount.
+        const totals = await client.query<{
+          total_paise: number;
+          credited: number;
+          voided: boolean;
+        }>(
+          `SELECT i.total_paise,
+             COALESCE((SELECT sum(amount_paise) FROM billing_invoice_corrections
+               WHERE invoice_id=i.id AND kind IN ('credit_note','void_notice')),0)::integer AS credited,
+             EXISTS (SELECT 1 FROM billing_invoice_corrections
+               WHERE invoice_id=i.id AND kind='void_notice') AS voided
+            FROM billing_invoices i WHERE i.id=$1 FOR UPDATE`,
+          [request.params.id],
+        );
+        const { total_paise: total, credited, voided } = totals.rows[0];
+        const amount = request.body.amountPaise ?? 0;
+        if (voided && request.body.kind !== 'note')
+          throw Object.assign(new Error('This bill is already void.'), {
+            httpStatus: 409,
+            publicCode: 'INVOICE_VOID',
+          });
+        if (request.body.kind !== 'note' && amount > total - credited)
+          throw Object.assign(
+            new Error(
+              `The amount can be at most ₹${((total - credited) / 100).toFixed(2)}, what is left on this bill.`,
+            ),
+            { httpStatus: 400, publicCode: 'CORRECTION_TOO_LARGE' },
+          );
         const number = await client.query<{ value: string }>(
           `SELECT $1 || '-C' || lpad(nextval('billing_correction_number_seq')::text,4,'0') AS value`,
           [invoice.rows[0].invoice_number],
@@ -497,6 +525,14 @@ export async function registerBillingRoutes(
           );
           if (prior.rowCount) return reply.send({ correction: prior.rows[0] });
         }
+        const known = error as Error & { httpStatus?: number; publicCode?: string };
+        if (known.httpStatus)
+          return fail(
+            reply,
+            known.httpStatus,
+            known.publicCode || 'CORRECTION_FAILED',
+            known.message,
+          );
         throw error;
       } finally {
         client.release();
@@ -719,11 +755,13 @@ export async function registerBillingRoutes(
             serial_tracking: boolean;
           }>(
             `SELECT id,sku,name,price_paise,available,serial_tracking
-               FROM catalogue_products WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
+               FROM catalogue_products WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL
+              ORDER BY id FOR UPDATE`,
             [ids],
           );
+          // Draft and archived products are not on sale at the counter either.
           if (products.rowCount !== ids.length)
-            throw Object.assign(new Error('An offline product was not found.'), {
+            throw Object.assign(new Error('A product on this bill is not on sale.'), {
               httpStatus: 409,
               publicCode: 'PRODUCT_UNAVAILABLE',
             });

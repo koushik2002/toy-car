@@ -141,6 +141,8 @@ const config = readConfig({
   ALLOWED_ORIGINS: `http://127.0.0.1:${webPort}`,
   OUTBOX_ENCRYPTION_KEY: '11'.repeat(32),
   PAYMENT_TEST_MODE: '1',
+  // The browser reaches this API through the Vite dev proxy: exactly one proxy hop.
+  TRUST_PROXY_HOPS: '1',
 });
 const app = await createApp(pool, config);
 await app.listen({ host: '127.0.0.1', port: apiPort });

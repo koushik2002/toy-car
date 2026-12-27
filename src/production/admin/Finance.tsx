@@ -44,8 +44,123 @@ export function FinancePage() {
           Loyalty rules and manual point or credit adjustments are managed by the super admin.
         </Notice>
       )}
+      <PaymentReviews />
       <Refunds />
     </>
+  );
+}
+
+type PaymentReview = {
+  key: string;
+  paymentId: string;
+  reason: string;
+  receivedAt: string;
+  orderId: string | null;
+  orderNumber: string | null;
+  orderStatus: string | null;
+  totalPaise: number | null;
+  customerName: string | null;
+  customerEmail: string | null;
+};
+
+/** Captured payments that could not be applied to an order (late, mismatched or duplicate). */
+function PaymentReviews() {
+  const ui = useUI();
+  const { csrfToken } = useRole();
+  const reviews = useResource<{ items: PaymentReview[] }>('/admin/payment-reviews');
+  const [busyKey, setBusyKey] = useState('');
+
+  async function resolve(event: FormEvent<HTMLFormElement>, review: PaymentReview) {
+    event.preventDefault();
+    const note = String(new FormData(event.currentTarget).get('note') || '').trim();
+    setBusyKey(review.key);
+    if (
+      await ui.run(
+        () => mutate(`/admin/payment-reviews/${review.key}/resolve`, { note }, csrfToken),
+        'Marked as resolved.',
+      )
+    )
+      reviews.reload();
+    setBusyKey('');
+  }
+
+  if (reviews.data && !reviews.data.items.length) return null;
+  return (
+    <div className="panel" aria-live="polite">
+      <h2>
+        <Wallet size={19} /> PAYMENTS NEEDING REVIEW
+      </h2>
+      <p className="muted">
+        Razorpay took these payments but they could not be applied automatically, usually because
+        the payment arrived after the order had expired. Refund or settle each one in the Razorpay
+        dashboard, then record what you did.
+      </p>
+      {reviews.error && (
+        <p className="form-error">
+          {reviews.error.message}{' '}
+          <button className="btn btn-small" onClick={reviews.reload}>
+            Try again
+          </button>
+        </p>
+      )}
+      {reviews.data && (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Collector</th>
+                <th>Amount</th>
+                <th>Razorpay payment</th>
+                <th>Why</th>
+                <th>Received</th>
+                <th>Resolution</th>
+              </tr>
+            </thead>
+            <tbody>
+              {reviews.data.items.map((review) => (
+                <tr key={review.key}>
+                  <td>
+                    {review.orderNumber ?? '—'}
+                    {review.orderStatus && (
+                      <>
+                        {' '}
+                        <Badge status="pending" label={review.orderStatus.replaceAll('_', ' ')} />
+                      </>
+                    )}
+                  </td>
+                  <td>{review.customerName ?? review.customerEmail ?? '—'}</td>
+                  <td>{review.totalPaise === null ? '—' : <b>{money(review.totalPaise)}</b>}</td>
+                  <td>
+                    <code>{review.paymentId}</code>
+                  </td>
+                  <td>{review.reason}</td>
+                  <td>{new Date(review.receivedAt).toLocaleString('en-IN')}</td>
+                  <td>
+                    <form
+                      className="cr-inline-form"
+                      onSubmit={(event) => void resolve(event, review)}
+                    >
+                      <input
+                        name="note"
+                        required
+                        minLength={3}
+                        maxLength={500}
+                        aria-label={`What was done about payment ${review.paymentId}`}
+                        placeholder="e.g. Refunded in Razorpay"
+                      />
+                      <button className="btn btn-small" disabled={busyKey === review.key}>
+                        Resolve
+                      </button>
+                    </form>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -275,23 +390,25 @@ function Refunds() {
     const form = event.currentTarget;
     const data = new FormData(form);
     setBusy(true);
+    let warning = '';
     if (
-      await ui.run(
-        () =>
-          mutate(
-            '/admin/refunds',
-            {
-              orderId,
-              amountPaise: rupeesToPaise(data.get('amount')),
-              method: String(data.get('method')),
-              reason: String(data.get('reason') || '').trim(),
-              idempotencyKey: newKey(),
-            },
-            csrfToken,
-          ),
-        'Refund recorded.',
-      )
+      await ui.run(async () => {
+        const result = await mutate<{ warning?: string }>(
+          '/admin/refunds',
+          {
+            orderId,
+            amountPaise: rupeesToPaise(data.get('amount')),
+            method: String(data.get('method')),
+            reason: String(data.get('reason') || '').trim(),
+            idempotencyKey: newKey(),
+          },
+          csrfToken,
+        );
+        warning = result.warning ?? '';
+      })
     ) {
+      // Razorpay may not have answered: say so plainly so nobody submits the refund twice.
+      ui.toast(warning || 'Refund recorded.', Boolean(warning));
       form.reset();
       refunds.reload();
       orders.reload();
@@ -388,7 +505,7 @@ function Refunds() {
                   <td>
                     <Badge
                       status={
-                        refund.status === 'processed'
+                        refund.status === 'succeeded'
                           ? 'delivered'
                           : refund.status === 'failed'
                             ? 'failed'

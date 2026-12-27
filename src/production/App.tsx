@@ -18,6 +18,7 @@ import { UIProvider, Empty, ErrorPanel, PageLoading } from './ui';
 import { CartProvider } from './cart';
 import { WishlistProvider } from './wishlistStore';
 import { Layout } from './Layout';
+import { StaffShell } from './StaffShell';
 import { HomePage } from './Home';
 import { ShopPage } from './Shop';
 import { ProductPage } from './ProductPage';
@@ -108,8 +109,12 @@ function NotFound() {
 }
 
 function AppRoutes() {
+  const location = useLocation();
+  // Staff screens get their own slim frame; the shop chrome is only for customers.
+  const Frame =
+    location.pathname === '/admin' || location.pathname.startsWith('/admin/') ? StaffShell : Layout;
   return (
-    <Layout>
+    <Frame>
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route
@@ -201,7 +206,7 @@ function AppRoutes() {
         <Route path="/billing/invoices/:id" element={<LegacyInvoice />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
-    </Layout>
+    </Frame>
   );
 }
 

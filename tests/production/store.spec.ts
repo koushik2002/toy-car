@@ -15,7 +15,7 @@ import {
 const desktopOnly = 'Moves a shared seeded order one way; covered once on desktop.';
 const browserProblems = new WeakMap<Page, string[]>();
 
-// The API rate-limits per shopper address and trusts the dev proxy's forwarded address. Each test
+// The API rate-limits per shopper address and trusts the one dev-proxy hop's forwarded address. Each test
 // acts as its own shopper so a full run is not throttled as if it were one very busy person.
 test.beforeEach(async ({ context, page }) => {
   const octet = () => Math.floor(Math.random() * 250) + 1;

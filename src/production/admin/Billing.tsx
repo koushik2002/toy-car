@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -204,39 +204,18 @@ export function BillingPage() {
 
   return (
     <>
-      <PageHeading title="BILLS, MADE SIMPLE." />
+      <PageHeading title="BILLS, MADE SIMPLE.">
+        <span className={`billing-tax-state ${taxBps ? 'enabled' : ''}`}>
+          {active.data?.settings === null
+            ? 'Billing not set up yet'
+            : taxBps === null
+              ? 'Tax added at the active rate'
+              : taxBps
+                ? `Tax ${taxBps / 100}% · ${active.data!.settings!.invoicePrefix}`
+                : `No tax charged · ${active.data!.settings!.invoicePrefix}`}
+        </span>
+      </PageHeading>
       <div className="billing-page">
-        <div className="billing-intro">
-          <div>
-            <span className="eyebrow">TINY KARS / BILLING DESK</span>
-            <h2>From your garage to their shelf.</h2>
-            <p>
-              {manager
-                ? 'Create a bill for a counter sale or a paid online order.'
-                : 'Create a bill for a counter sale using current catalogue prices and stock.'}{' '}
-              Issued bills get the next invoice number and can’t be edited; print or save them as
-              PDF.
-            </p>
-          </div>
-          <img
-            className="billing-mascot"
-            src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
-            alt=""
-            aria-hidden="true"
-            width="720"
-            height="1080"
-            loading="lazy"
-          />
-          <span className={`billing-tax-state ${taxBps ? 'enabled' : ''}`}>
-            {active.data?.settings === null
-              ? 'Billing not set up yet'
-              : taxBps === null
-                ? 'Tax added at the active rate'
-                : taxBps
-                  ? `Tax ${taxBps / 100}% · ${active.data!.settings!.invoicePrefix}`
-                  : `No tax charged · ${active.data!.settings!.invoicePrefix}`}
-          </span>
-        </div>
         <div className="billing-actions">
           <button className="btn" type="button" onClick={reset}>
             <Plus size={16} /> New bill
@@ -521,23 +500,77 @@ function BillLine({
 }) {
   const [q, setQ] = useState('');
   const [results, setResults] = useState<BillingProduct[]>([]);
+  const [search, setSearch] = useState<'idle' | 'loading' | 'done' | 'failed'>('idle');
+  const [scanMessage, setScanMessage] = useState('');
   const [open, setOpen] = useState(false);
+  // Only the newest search may update the list, so a slow partial search cannot overwrite it.
+  const latest = useRef(0);
+  const find = (term: string) => {
+    const ticket = ++latest.current;
+    setSearch('loading');
+    return request<{ items: BillingProduct[] }>(
+      `/billing/products?q=${encodeURIComponent(term)}`,
+    ).then(
+      (result) => {
+        if (ticket === latest.current) {
+          setResults(result.items);
+          setSearch('done');
+        }
+        return result.items;
+      },
+      () => {
+        if (ticket === latest.current) setSearch('failed');
+        return null;
+      },
+    );
+  };
   useEffect(() => {
     if (line.custom || !open) return;
-    const id = setTimeout(() => {
-      if (!q.trim()) {
-        setResults([]);
-        return;
-      }
-      void request<{ items: BillingProduct[] }>(
-        `/billing/products?q=${encodeURIComponent(q.trim())}`,
-      ).then(
-        (result) => setResults(result.items),
-        () => setResults([]),
-      );
-    }, 250);
+    if (!q.trim()) {
+      latest.current += 1;
+      setResults([]);
+      setSearch('idle');
+      return;
+    }
+    const id = setTimeout(() => void find(q.trim()), 250);
     return () => clearTimeout(id);
   }, [q, open, line.custom]);
+  const pick = (product: BillingProduct) => {
+    onChange({ product, quantity: 1 });
+    setScanMessage('');
+    setOpen(false);
+  };
+  // A barcode scanner types the whole code and presses Enter at once, faster than the typing
+  // search. Look the code up immediately instead of relying on the delayed results.
+  async function scan(input: HTMLInputElement) {
+    const code = q.trim();
+    if (!code) return;
+    const items = await find(code);
+    if (!items) {
+      setScanMessage('Search failed. Check the connection and scan again.');
+      return;
+    }
+    const exact = items.find(
+      (p) =>
+        p.sku.toUpperCase() === code.toUpperCase() ||
+        p.barcode.toUpperCase() === code.toUpperCase(),
+    );
+    const match = exact || (items.length === 1 ? items[0] : null);
+    if (!match) {
+      setScanMessage(
+        items.length
+          ? `Several models match “${code}”. Choose one.`
+          : `No model has the code “${code}”.`,
+      );
+      return;
+    }
+    if (match.available < 1) {
+      setScanMessage(`${match.name} is sold out.`);
+      return;
+    }
+    pick(match);
+    input.blur();
+  }
   const number = String(index + 1).padStart(2, '0');
   return (
     <div className="billing-line">
@@ -592,58 +625,60 @@ function BillLine({
                 aria-label={`Catalogue model ${index + 1}`}
                 placeholder="Type a name or scan a code"
                 value={open ? q : line.product ? `${line.product.name} · ${line.product.sku}` : q}
+                aria-describedby={scanMessage ? `scan-message-${line.key}` : undefined}
                 onFocus={() => {
                   setOpen(true);
                   setQ('');
+                  setScanMessage('');
                 }}
                 onBlur={() => setTimeout(() => setOpen(false), 150)}
-                onChange={(e) => setQ(e.target.value)}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setScanMessage('');
+                }}
                 onKeyDown={(event) => {
-                  // A barcode scanner types the code and presses Enter: pick the exact match.
                   if (event.key === 'Enter') {
                     event.preventDefault();
-                    const exact = results.find(
-                      (p) =>
-                        p.sku.toUpperCase() === q.trim().toUpperCase() ||
-                        p.barcode.toUpperCase() === q.trim().toUpperCase(),
-                    );
-                    const pick = exact || (results.length === 1 ? results[0] : null);
-                    if (pick) {
-                      onChange({ product: pick, quantity: 1 });
-                      setOpen(false);
-                      (event.target as HTMLInputElement).blur();
-                    }
+                    void scan(event.currentTarget);
                   }
                 }}
               />
             </span>
           </label>
-          {open && (
-            <div className="cr-picker-results" role="listbox">
-              {results.length ? (
-                results.map((product) => (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={line.product?.id === product.id}
-                    key={product.id}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => {
-                      onChange({ product, quantity: 1 });
-                      setOpen(false);
-                    }}
-                  >
-                    <span>
-                      <b>{product.name}</b>
-                      <small>
-                        {product.sku} · {product.available} in stock
-                      </small>
-                    </span>
-                    <strong>{money(product.pricePaise)}</strong>
-                  </button>
-                ))
-              ) : (
-                <p className="muted">No in-stock model matches.</p>
+          {scanMessage && (
+            <p className="form-error" id={`scan-message-${line.key}`} role="alert">
+              {scanMessage}
+            </p>
+          )}
+          {open && q.trim() && !scanMessage && (
+            <div className="cr-picker-results" role="listbox" aria-busy={search === 'loading'}>
+              {results.map((product) => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={line.product?.id === product.id}
+                  aria-disabled={product.available < 1}
+                  disabled={product.available < 1}
+                  key={product.id}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => pick(product)}
+                >
+                  <span>
+                    <b>{product.name}</b>
+                    <small>
+                      {product.sku} ·{' '}
+                      {product.available < 1 ? 'Sold out' : `${product.available} in stock`}
+                    </small>
+                  </span>
+                  <strong>{money(product.pricePaise)}</strong>
+                </button>
+              ))}
+              {search === 'loading' && !results.length && <p className="muted">Searching…</p>}
+              {search === 'failed' && (
+                <p className="form-error">Search failed. Check the connection and try again.</p>
+              )}
+              {search === 'done' && !results.length && (
+                <p className="muted">No model matches “{q.trim()}”.</p>
               )}
             </div>
           )}

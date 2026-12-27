@@ -28,6 +28,7 @@
     "verify:client-demo": "node --import tsx scripts/verify-client-demo.ts",
     "demo:record-billing": "node --import tsx scripts/record-billing-demo.ts",
     "verify:persistence": "node --import tsx scripts/verify-persistence-restart.ts",
+    "db:restore-drill": "node --import tsx scripts/restore-drill.ts",
     "test:e2e": "npm run test:production-ui",
     "test:production-ui": "playwright test -c playwright.production.config.ts",
     "lint": "eslint . --max-warnings=0",

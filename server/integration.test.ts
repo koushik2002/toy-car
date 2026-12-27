@@ -16,6 +16,15 @@ import { expirePendingCheckouts } from './commerce/checkout.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const suite = describe.skipIf(!url);
+// The local PGlite adapter serves one connection at a time, so truly simultaneous requests are
+// only exercised against real PostgreSQL (CI); locally the same requests run one after another.
+const simultaneously = <T>(tasks: (() => Promise<T>)[]): Promise<T[]> =>
+  process.env.TEST_DATABASE_ISOLATED === '1'
+    ? tasks.reduce<Promise<T[]>>(
+        async (done, task) => [...(await done), await task()],
+        Promise.resolve([]),
+      )
+    : Promise.all(tasks.map((task) => task()));
 suite('production catalogue and identity against PostgreSQL', () => {
   const schema = `tinykars_test_${randomBytes(5).toString('hex')}`;
   const config: ServerConfig = {
@@ -1558,6 +1567,143 @@ suite('production catalogue and identity against PostgreSQL', () => {
     }
   });
 
+  it('opens the provider payment without holding stock locks and releases stock when it fails', async () => {
+    const buyerId = randomUUID();
+    const buyerEmail = `slow-checkout-${randomUUID()}@example.com`;
+    const password = 'slow checkout password 123';
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Slow Checkout Buyer',$2,$3,'customer',now())`,
+      [buyerId, buyerEmail, await argon2.hash(password, { type: argon2.argon2id })],
+    );
+    const productId = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products
+        (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
+       VALUES($1,$2,'Slow Checkout Car','Acme','Road',12000,12000,3,now())`,
+      [productId, `SLOW-${randomUUID()}`],
+    );
+    await pool.query('UPDATE commerce_shipping_policies SET active=false WHERE active=true');
+    await pool.query(
+      `INSERT INTO commerce_shipping_policies
+        (id,mode,base_paise,free_above_paise,created_by,active,activated_at)
+       VALUES($1,'flat',600,NULL,$2,true,now())`,
+      [randomUUID(), buyerId],
+    );
+    let mode: 'slow' | 'fail' | 'ok' = 'slow';
+    let release!: () => void;
+    let calledResolve!: () => void;
+    const called = new Promise<void>((resolve) => (calledResolve = resolve));
+    const provider = vi.fn(async (_url: string, init: RequestInit) => {
+      if (mode === 'fail') return new Response('{}', { status: 500 });
+      if (mode === 'slow') {
+        calledResolve();
+        await new Promise<void>((resolve) => (release = resolve));
+      }
+      const body = JSON.parse(String(init.body)) as { amount: number };
+      return new Response(
+        JSON.stringify({
+          id: `order_${randomBytes(8).toString('hex')}`,
+          amount: body.amount,
+          currency: 'INR',
+          status: 'created',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+    const checkoutApp = await createApp(
+      pool,
+      {
+        ...config,
+        razorpayKeyId: 'rzp_test_slow',
+        razorpayKeySecret: 'slow-secret',
+        razorpayWebhookSecret: 'slow-webhook-secret',
+      },
+      { razorpayTransport: provider },
+    );
+    try {
+      const login = await checkoutApp.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email: buyerEmail, password },
+      });
+      const headers = {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+      const order = (checkoutKey: string) =>
+        checkoutApp.inject({
+          method: 'POST',
+          url: '/api/checkout/orders',
+          headers,
+          payload: {
+            checkoutKey,
+            items: [{ productId, quantity: 1 }],
+            address: {
+              recipientName: 'Slow Buyer',
+              phone: '919876543210',
+              line1: '10 Collector Street',
+              city: 'Hyderabad',
+              state: 'Telangana',
+              postalCode: '500001',
+            },
+          },
+        });
+      const available = async () =>
+        (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [productId]))
+          .rows[0].available;
+
+      // While the provider is still answering, the product row is free for the counter desk.
+      const slow = order(randomUUID());
+      await called;
+      const probe = await pool.connect();
+      try {
+        await probe.query('BEGIN');
+        await probe.query('SELECT 1 FROM catalogue_products WHERE id=$1 FOR UPDATE NOWAIT', [
+          productId,
+        ]);
+        await probe.query('ROLLBACK');
+      } finally {
+        probe.release();
+      }
+      expect(await available()).toBe(2);
+      release();
+      expect((await slow).statusCode).toBe(201);
+
+      // The provider refuses: the reservation is released at once, not after 15 minutes.
+      mode = 'fail';
+      const failedKey = randomUUID();
+      const failed = await order(failedKey);
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json().error.code).toBe('CHECKOUT_RESTART');
+      expect(await available()).toBe(2);
+      // Retrying the released attempt asks for a fresh checkout instead of reusing it.
+      mode = 'ok';
+      const callsBefore = (provider as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
+      expect((await order(failedKey)).json().error.code).toBe('CHECKOUT_RESTART');
+      expect((provider as unknown as { mock: { calls: unknown[] } }).mock.calls.length).toBe(
+        callsBefore,
+      );
+      const fresh = await order(randomUUID());
+      expect(fresh.statusCode).toBe(201);
+      expect(await available()).toBe(1);
+      const statuses = await pool.query<{ status: string }>(
+        `SELECT o.status FROM commerce_orders o JOIN commerce_order_items i ON i.order_id=o.id
+          WHERE i.product_id=$1 ORDER BY o.created_at`,
+        [productId],
+      );
+      expect(statuses.rows.map((row) => row.status)).toEqual([
+        'pending_payment',
+        'cancelled',
+        'pending_payment',
+      ]);
+    } finally {
+      await checkoutApp.close();
+    }
+  });
+
   it('configures loyalty, exposes customer balances and issues idempotent store-credit refunds', async () => {
     const password = 'finance workflow password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });
@@ -1700,6 +1846,154 @@ suite('production catalogue and identity against PostgreSQL', () => {
       (await pool.query('SELECT status FROM commerce_orders WHERE id=$1', [orderId])).rows[0]
         .status,
     ).toBe('refunded');
+  });
+
+  it('never sends a source refund to Razorpay twice and recovers a lost provider response', async () => {
+    const password = 'source refund password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ownerId = randomUUID();
+    const buyerId = randomUUID();
+    const ownerEmail = `refund-owner-${randomUUID()}@example.com`;
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Refund Owner',$2,$5,'super_admin',now()),
+         ($3,'Refund Buyer',$4,$5,'customer',now())`,
+      [ownerId, ownerEmail, buyerId, `refund-buyer-${randomUUID()}@example.com`, hash],
+    );
+    const orderId = randomUUID();
+    const paymentId = `pay_${randomBytes(6).toString('hex')}`;
+    await pool.query(
+      `INSERT INTO commerce_orders(id,customer_id,channel,status,subtotal_paise,
+        shipping_paise,tax_paise,discount_paise,total_paise,gateway_payment_id)
+       VALUES($1,$2,'online','paid',10000,0,0,0,10000,$3)`,
+      [orderId, buyerId, paymentId],
+    );
+    // A fake Razorpay that keeps the refunds it created, can lose its reply, or can refuse.
+    const created: {
+      id: string;
+      payment_id: string;
+      amount: number;
+      status: string;
+      receipt: string;
+    }[] = [];
+    let mode: 'ok' | 'lose-reply' | 'refuse' = 'ok';
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const transport = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/v1', '');
+      if (init?.method === 'POST' && path === `/payments/${paymentId}/refund`) {
+        if (mode === 'refuse') return json({ error: { code: 'BAD_REQUEST_ERROR' } }, 400);
+        const body = JSON.parse(String(init.body)) as { amount: number; receipt: string };
+        const refund = {
+          id: `rfnd_${randomBytes(6).toString('hex')}`,
+          payment_id: paymentId,
+          amount: body.amount,
+          status: 'processed',
+          receipt: body.receipt,
+        };
+        created.push(refund);
+        if (mode === 'lose-reply') throw new Error('socket hang up');
+        return json(refund);
+      }
+      if (path === `/payments/${paymentId}/refunds`) return json({ items: created });
+      const fetched = created.find((refund) => path === `/refunds/${refund.id}`);
+      return fetched ? json(fetched) : json({}, 404);
+    }) as unknown as typeof fetch;
+    const refundApp = await createApp(
+      pool,
+      {
+        ...config,
+        razorpayKeyId: 'rzp_test_refunds',
+        razorpayKeySecret: 'refund-secret',
+        razorpayWebhookSecret: 'refund-webhook-secret',
+      },
+      { razorpayTransport: transport },
+    );
+    try {
+      const login = await refundApp.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email: ownerEmail, password },
+      });
+      const headers = {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+      const refund = (amountPaise: number, idempotencyKey: string) =>
+        refundApp.inject({
+          method: 'POST',
+          url: '/api/admin/refunds',
+          headers,
+          payload: {
+            orderId,
+            amountPaise,
+            method: 'source',
+            reason: 'Damaged on arrival',
+            idempotencyKey,
+          },
+        });
+
+      // 1. Razorpay refunds the money but its reply is lost.
+      mode = 'lose-reply';
+      const lostKey = randomUUID();
+      const lost = await refund(4000, lostKey);
+      expect(lost.statusCode, lost.body).toBe(202);
+      expect(lost.json().refund).toMatchObject({ status: 'processing', providerRefundId: null });
+      // 2. Staff retry the same request: refused before Razorpay is called again.
+      mode = 'ok';
+      expect((await refund(4000, lostKey)).statusCode).toBe(409);
+      expect(created).toHaveLength(1);
+      // 3. Refresh finds the refund by its receipt and records it.
+      const refreshed = await refundApp.inject({
+        method: 'POST',
+        url: `/api/admin/refunds/${lost.json().refund.id}/refresh`,
+        headers,
+      });
+      expect(refreshed.statusCode, refreshed.body).toBe(200);
+      expect(refreshed.json().refund).toMatchObject({
+        status: 'succeeded',
+        providerRefundId: created[0].id,
+      });
+      // 4. A double-click sends two identical requests at once: only one reaches Razorpay.
+      const doubleKey = randomUUID();
+      const both = await simultaneously([
+        () => refund(3000, doubleKey),
+        () => refund(3000, doubleKey),
+      ]);
+      expect(both.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+      expect(created).toHaveLength(2);
+      // 5. A definite refusal releases the amount instead of reserving it.
+      mode = 'refuse';
+      const refused = await refund(3000, randomUUID());
+      expect(refused.statusCode).toBe(502);
+      mode = 'ok';
+      const last = await refund(3000, randomUUID());
+      expect(last.statusCode, last.body).toBe(201);
+      expect(last.json().refund.status).toBe('succeeded');
+      expect(created).toHaveLength(3);
+      expect(created.reduce((sum, item) => sum + item.amount, 0)).toBe(10000);
+      // Nothing beyond the paid amount can be refunded, and the order is closed out.
+      expect((await refund(1, randomUUID())).json().error.code).toBe('REFUND_TOO_LARGE');
+      const rows = await pool.query<{ status: string; n: number }>(
+        `SELECT status,count(*)::int AS n FROM commerce_refunds WHERE order_id=$1 GROUP BY status ORDER BY status`,
+        [orderId],
+      );
+      expect(rows.rows).toEqual([
+        { status: 'failed', n: 1 },
+        { status: 'succeeded', n: 3 },
+      ]);
+      expect(
+        (await pool.query('SELECT status FROM commerce_orders WHERE id=$1', [orderId])).rows[0]
+          .status,
+      ).toBe('refunded');
+    } finally {
+      await refundApp.close();
+    }
   });
 
   it('lets a seller issue an offline invoice and safely hands it to a Tally connector', async () => {
@@ -2051,6 +2345,113 @@ suite('production catalogue and identity against PostgreSQL', () => {
     }
   });
 
+  it('keeps counter bills to on-sale stock and corrections within the bill', async () => {
+    const password = 'billing rules password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const sellerId = randomUUID();
+    const adminId = randomUUID();
+    const sellerEmail = `rules-seller-${randomUUID()}@example.com`;
+    const adminEmail = `rules-admin-${randomUUID()}@example.com`;
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Rules Seller',$2,$5,'seller',now()),($3,'Rules Admin',$4,$5,'admin',now())`,
+      [sellerId, sellerEmail, adminId, adminEmail, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), adminId],
+    );
+    const onSale = randomUUID();
+    const draft = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products
+        (id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
+       VALUES($1,$2,'On Sale Car','Acme','Rules',10000,10000,5,now()),
+             ($3,$4,'Draft Car','Acme','Rules',10000,10000,5,NULL)`,
+      [onSale, `RULES-${randomUUID()}`, draft, `RULES-${randomUUID()}`],
+    );
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const seller = await headersFor(sellerEmail);
+    const admin = await headersFor(adminEmail);
+    const bill = (headers: Record<string, string>, extra: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers,
+        payload: {
+          channel: 'offline',
+          idempotencyKey: randomUUID(),
+          customerName: 'Walk-in customer',
+          paymentMethod: 'cash',
+          items: [{ productId: onSale, quantity: 1 }],
+          ...extra,
+        },
+      });
+    const correct = (invoiceId: string, kind: string, amountPaise: number) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/billing/invoices/${invoiceId}/corrections`,
+        headers: admin,
+        payload: {
+          kind,
+          reason: 'Customer returned the car',
+          amountPaise,
+          idempotencyKey: randomUUID(),
+        },
+      });
+    const counterToday = async () =>
+      (await app.inject({ method: 'GET', url: '/api/admin/dashboard', headers: admin })).json()
+        .offlineRevenueTodayPaise as number;
+
+    // Nobody can bill a product that is not on sale.
+    const unpublished = await bill(seller, { items: [{ productId: draft, quantity: 1 }] });
+    expect(unpublished.statusCode).toBe(409);
+    expect(unpublished.json().error.code).toBe('PRODUCT_UNAVAILABLE');
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [draft])).rows[0]
+        .available,
+    ).toBe(5);
+
+    const before = await counterToday();
+    const issued = await bill(seller, {});
+    expect(issued.statusCode, issued.body).toBe(201);
+    const invoice = issued.json().invoice as { id: string; total_paise: number };
+    const total = invoice.total_paise;
+    expect(await counterToday()).toBe(before + total);
+
+    // A correction can never exceed what is left on the bill, even when two arrive together.
+    expect((await correct(invoice.id, 'credit_note', total + 1)).json().error.code).toBe(
+      'CORRECTION_TOO_LARGE',
+    );
+    const part = Math.ceil(total * 0.6);
+    const together = await simultaneously([
+      () => correct(invoice.id, 'credit_note', part),
+      () => correct(invoice.id, 'credit_note', part),
+    ]);
+    expect(together.map((response) => response.statusCode).sort()).toEqual([201, 400]);
+    expect(await counterToday()).toBe(before + total - part);
+
+    // A voided bill drops out of today's takings and accepts no further money corrections.
+    expect((await correct(invoice.id, 'void_notice', total - part)).statusCode).toBe(201);
+    expect(await counterToday()).toBe(before);
+    expect((await correct(invoice.id, 'credit_note', 1)).json().error.code).toBe('INVOICE_VOID');
+    expect((await correct(invoice.id, 'note', 0)).statusCode).toBe(201);
+  });
+
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',
@@ -2107,6 +2508,163 @@ suite('production catalogue and identity against PostgreSQL', () => {
         )
       ).rows[0],
     ).toEqual({ status: 'sent', provider_id: 'wamid.test-1' });
+  });
+
+  it('confirms a paid checkout from the signed browser callback and lists late payments for review', async () => {
+    const password = 'payment review password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const buyerId = randomUUID();
+    const adminId = randomUUID();
+    const buyerEmail = `confirm-buyer-${randomUUID()}@example.com`;
+    const adminEmail = `confirm-admin-${randomUUID()}@example.com`;
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Confirm Buyer',$2,$5,'customer',now()),($3,'Confirm Admin',$4,$5,'admin',now())`,
+      [buyerId, buyerEmail, adminId, adminEmail, hash],
+    );
+    const keySecret = 'confirm-secret';
+    const paidOrder = randomUUID();
+    const lateOrder = randomUUID();
+    const paidGateway = `order_${randomBytes(8).toString('hex')}`;
+    const lateGateway = `order_${randomBytes(8).toString('hex')}`;
+    const paidPayment = `pay_${randomBytes(8).toString('hex')}`;
+    const latePayment = `pay_${randomBytes(8).toString('hex')}`;
+    await pool.query(
+      `INSERT INTO commerce_orders(id,customer_id,channel,status,subtotal_paise,
+       shipping_paise,tax_paise,discount_paise,total_paise,gateway_order_id)
+       VALUES($1,$3,'online','pending_payment',12000,500,0,0,12500,$2),
+             ($4,$3,'online','cancelled',12000,500,0,0,12500,$5)`,
+      [paidOrder, paidGateway, buyerId, lateOrder, lateGateway],
+    );
+    const payments: Record<string, string> = {
+      [paidPayment]: paidGateway,
+      [latePayment]: lateGateway,
+    };
+    const transport = vi.fn(async (input: string | URL | Request) => {
+      const id = new URL(String(input)).pathname.split('/').pop()!;
+      return new Response(
+        JSON.stringify({
+          id,
+          order_id: payments[id],
+          amount: 12500,
+          currency: 'INR',
+          status: 'captured',
+          captured: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+    const paymentApp = await createApp(
+      pool,
+      {
+        ...config,
+        razorpayKeyId: 'rzp_test_confirm',
+        razorpayKeySecret: keySecret,
+        razorpayWebhookSecret: 'confirm-webhook-secret',
+      },
+      { razorpayTransport: transport },
+    );
+    try {
+      const headersFor = async (loginEmail: string) => {
+        const login = await paymentApp.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          headers: origin,
+          payload: { email: loginEmail, password },
+        });
+        return {
+          ...origin,
+          cookie: String(login.headers['set-cookie']).split(';')[0],
+          'x-csrf-token': login.json().csrfToken,
+        };
+      };
+      const buyer = await headersFor(buyerEmail);
+      const admin = await headersFor(adminEmail);
+      const sign = (gateway: string, payment: string) =>
+        createHmac('sha256', keySecret).update(`${gateway}|${payment}`).digest('hex');
+      const confirm = (order: string, gateway: string, payment: string, signature: string) =>
+        paymentApp.inject({
+          method: 'POST',
+          url: `/api/checkout/orders/${order}/confirm`,
+          headers: buyer,
+          payload: { paymentId: payment, providerOrderId: gateway, signature },
+        });
+
+      // A forged callback is rejected; the genuine one marks the order paid immediately.
+      const forged = await confirm(paidOrder, paidGateway, paidPayment, 'ab'.repeat(32));
+      expect(forged.statusCode).toBe(400);
+      const genuine = await confirm(
+        paidOrder,
+        paidGateway,
+        paidPayment,
+        sign(paidGateway, paidPayment),
+      );
+      expect(genuine.statusCode, genuine.body).toBe(200);
+      expect(genuine.json()).toMatchObject({ status: 'paid', outcome: 'paid' });
+      const again = await confirm(
+        paidOrder,
+        paidGateway,
+        paidPayment,
+        sign(paidGateway, paidPayment),
+      );
+      expect(again.json()).toMatchObject({ status: 'paid' });
+
+      // A payment for an order that already expired is never applied, but staff can see it.
+      const late = await confirm(
+        lateOrder,
+        lateGateway,
+        latePayment,
+        sign(lateGateway, latePayment),
+      );
+      expect(late.json()).toMatchObject({ status: 'cancelled', outcome: 'requires_review' });
+      const reviews = await paymentApp.inject({
+        method: 'GET',
+        url: '/api/admin/payment-reviews',
+        headers: admin,
+      });
+      expect(reviews.statusCode).toBe(200);
+      const review = (
+        reviews.json().items as { key: string; paymentId: string; orderStatus: string }[]
+      ).find((item) => item.paymentId === latePayment);
+      expect(review).toMatchObject({ orderStatus: 'cancelled' });
+      expect(
+        (
+          await paymentApp.inject({
+            method: 'GET',
+            url: '/api/admin/payment-reviews',
+            headers: buyer,
+          })
+        ).statusCode,
+      ).toBe(403);
+      const dashboard = async () =>
+        (
+          await paymentApp.inject({ method: 'GET', url: '/api/admin/dashboard', headers: admin })
+        ).json().paymentReviews as number;
+      const open = await dashboard();
+      expect(open).toBeGreaterThanOrEqual(1);
+      const resolve = () =>
+        paymentApp.inject({
+          method: 'POST',
+          url: `/api/admin/payment-reviews/${review!.key}/resolve`,
+          headers: admin,
+          payload: { note: 'Refunded in the Razorpay dashboard' },
+        });
+      expect((await resolve()).statusCode).toBe(201);
+      expect((await resolve()).statusCode).toBe(409);
+      expect(await dashboard()).toBe(open - 1);
+      const resolved = await paymentApp.inject({
+        method: 'GET',
+        url: '/api/admin/payment-reviews?resolved=true',
+        headers: admin,
+      });
+      expect(
+        (resolved.json().items as { paymentId: string; resolution: { note: string } }[]).find(
+          (item) => item.paymentId === latePayment,
+        )?.resolution.note,
+      ).toBe('Refunded in the Razorpay dashboard');
+    } finally {
+      await paymentApp.close();
+    }
   });
 
   it('reconciles only signed captured Razorpay payments and handles retries safely', async () => {

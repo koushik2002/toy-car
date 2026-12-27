@@ -25,6 +25,12 @@ export interface ServerConfig {
   tallyConnectorSecret?: string;
   /** Lets signed-out visitors browse the catalogue. Off until the client decides (login-first). */
   publicBrowsing?: boolean;
+  /**
+   * How many reverse proxies sit in front of the API (e.g. Railway's edge = 1, Cloudflare in
+   * front of Railway = 2). The client IP is read that many hops from the right of
+   * X-Forwarded-For, where a visitor cannot forge it. 0 means use the socket address.
+   */
+  trustProxyHops?: number;
 }
 
 export function readConfig(env = process.env): ServerConfig {
@@ -77,6 +83,13 @@ export function readConfig(env = process.env): ServerConfig {
   ];
   if (whatsappValues.some(Boolean) && !whatsappValues.every(Boolean))
     throw new Error('All Meta WhatsApp settings must be configured together.');
+  // Rate limits key on the client IP; a wrong proxy setting either lets anyone forge their IP
+  // or puts every shopper in one bucket, so production must state it explicitly.
+  if (production && env.TRUST_PROXY_HOPS === undefined)
+    throw new Error('TRUST_PROXY_HOPS is required in production (number of proxies in front).');
+  const trustProxyHops = Number(env.TRUST_PROXY_HOPS || 0);
+  if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0 || trustProxyHops > 5)
+    throw new Error('TRUST_PROXY_HOPS must be a whole number from 0 to 5.');
   const port = Number(env.PORT || 3001);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT is invalid.');
   return {
@@ -104,5 +117,6 @@ export function readConfig(env = process.env): ServerConfig {
     metaGraphApiVersion: env.META_GRAPH_API_VERSION || 'v24.0',
     tallyConnectorSecret: env.TALLY_CONNECTOR_SECRET,
     publicBrowsing: env.PUBLIC_BROWSING === '1',
+    trustProxyHops,
   };
 }
