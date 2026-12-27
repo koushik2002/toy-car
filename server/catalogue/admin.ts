@@ -148,6 +148,80 @@ export async function registerAdminCatalogueRoutes(
   auth: IdentityConfig,
 ) {
   const roles = ['admin', 'super_admin'] as const;
+
+  const garageQuery = `SELECT p.id,p.name,p.brand,p.price_paise AS "pricePaise",
+    (SELECT i.url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY i.slot LIMIT 1) AS photo
+    FROM catalogue_homepage_features f JOIN catalogue_products p ON p.id=f.product_id`;
+  // The rest of the catalogue still follows the site's sign-in rule.
+  app.get('/api/homepage/featured', async (_request, reply) => {
+    const { rows } = await pool.query(`${garageQuery}
+      WHERE p.published_at IS NOT NULL AND p.requires_review=0 AND p.available>0
+        AND EXISTS (SELECT 1 FROM catalogue_product_images i WHERE i.product_id=p.id AND i.url<>'')
+      ORDER BY f.position LIMIT 6`);
+    return reply.header('Cache-Control', 'no-store').send({ items: rows });
+  });
+  app.get('/api/admin/homepage/featured', async (request, reply) => {
+    if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
+    const { rows } = await pool.query(`${garageQuery} ORDER BY f.position`);
+    return reply.header('Cache-Control', 'private, no-store').send({ items: rows });
+  });
+  app.put<{ Body: { productIds: string[] } }>(
+    '/api/admin/homepage/featured',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['productIds'],
+          properties: {
+            productIds: {
+              type: 'array',
+              maxItems: 6,
+              uniqueItems: true,
+              items: { type: 'string', format: 'uuid' },
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
+      if (!session) return reply;
+      const ids = request.body.productIds;
+      const statements: Statement[] = [
+        { sql: 'DELETE FROM catalogue_homepage_features', params: [] },
+      ];
+      for (const [index, id] of ids.entries()) {
+        statements.push(
+          {
+            sql: `INSERT INTO catalogue_homepage_features(product_id,position)
+          SELECT id,$2 FROM catalogue_products WHERE id=$1 AND published_at IS NOT NULL AND requires_review=0
+            AND EXISTS (SELECT 1 FROM catalogue_product_images WHERE product_id=$1 AND url<>'')`,
+            params: [id, index + 1],
+          },
+          assertChanges(1, 'FEATURE_UNAVAILABLE'),
+        );
+      }
+      statements.push(
+        auditStatement(request, 'homepage.featured_updated', session.user.id, session.user.id, {
+          productIds: ids,
+        }),
+      );
+      try {
+        await pool.batch(statements);
+      } catch (error) {
+        if (error instanceof BusinessRuleError && error.rule === 'FEATURE_UNAVAILABLE')
+          return fail(
+            reply,
+            409,
+            'FEATURE_UNAVAILABLE',
+            'Select published models with photos. Remove any drafts from the list.',
+          );
+        throw error;
+      }
+      return { saved: true };
+    },
+  );
   app.get(
     '/api/admin/series-codes',
     { schema: { tags: ['Admin catalogue'] } },

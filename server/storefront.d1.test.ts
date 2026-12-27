@@ -179,6 +179,48 @@ describe('storefront, account and operations features (D1)', () => {
     }
   });
 
+  it('only exposes selected, published cars and keeps the previous selection on an invalid edit', async () => {
+    const owner = await account('super_admin');
+    const collector = await account('customer');
+    const first = await publishedProduct({ price: 12300 });
+    const second = await publishedProduct({ price: 24500 });
+    for (const id of [first, second])
+      await pool.query(
+        "INSERT INTO catalogue_product_images(product_id,slot,url,alt) VALUES($1,1,'assets/photo.webp','First view')",
+        [id],
+      );
+    const save = (productIds: string[], headers = owner.headers) =>
+      app.inject({
+        method: 'PUT',
+        url: '/api/admin/homepage/featured',
+        headers,
+        payload: { productIds },
+      });
+    const read = async () =>
+      (await app.inject({ method: 'GET', url: '/api/homepage/featured' })).json().items;
+    expect(await read()).toEqual([]);
+    expect((await save([first], collector.headers)).statusCode).toBe(403);
+    expect((await save([first, first])).statusCode).toBe(400);
+    expect((await save([second, first])).statusCode).toBe(200);
+    expect(await read()).toEqual(
+      [second, first].map((id, i) => ({
+        id,
+        brand: 'Storefront Brand',
+        name: 'Test Car',
+        pricePaise: i ? 12300 : 24500,
+        photo: 'assets/photo.webp',
+      })),
+    );
+    expect((await save([first, randomUUID()])).statusCode).toBe(409);
+    expect(await read()).toHaveLength(2);
+    await pool.query('UPDATE catalogue_products SET published_at=NULL WHERE id=$1', [second]);
+    expect((await save([second])).statusCode).toBe(409);
+    expect(await read()).toHaveLength(1);
+    await pool.query('UPDATE catalogue_products SET available=0 WHERE id=$1', [first]);
+    expect(await read()).toEqual([]);
+    expect((await save([])).statusCode).toBe(200);
+  });
+
   it('summarises brands, series, scales and free shipping for menus', async () => {
     const customer = await account('customer');
     const brand = `Overview ${randomUUID().slice(0, 6)}`;

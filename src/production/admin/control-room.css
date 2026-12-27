@@ -2807,3 +2807,27 @@ body.staff-light .modal {
   grid-column: 1 / -1;
   min-height: 48px;
 }
+.garage-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.garage-settings-row > img {
+  width: 48px;
+  height: 44px;
+  object-fit: contain;
+  border-radius: 5px;
+}
+.garage-settings-row > :is(strong,span) {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.garage-settings-row small {
+  display: block;
+  color: var(--muted);
+}
+.garage-settings label {
+  margin-top: 20px;
+}

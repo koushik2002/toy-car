@@ -37,7 +37,8 @@ export default defineConfig({
   webServer: {
     command: `${JSON.stringify(process.execPath)} --import tsx scripts/dev-local.ts`,
     env: { LOCAL_API_PORT: String(apiPort), LOCAL_WEB_PORT: String(webPort) },
-    url: baseURL,
+    // Vite can accept connections before the Worker is ready for the first login.
+    url: baseURL + '/api/health/ready',
     reuseExistingServer: false,
     timeout: 120000,
   },

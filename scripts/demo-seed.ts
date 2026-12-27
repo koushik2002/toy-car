@@ -75,6 +75,12 @@ export async function seedDemo(
         ],
       );
     const sampleProducts = await seedSampleCatalogue(db, sellerId);
+    await db.batch(
+      [productId, ...sampleProducts.slice(0, 5)].map((id, index) => ({
+        sql: 'INSERT INTO catalogue_homepage_features(product_id,position) VALUES(?1,?2)',
+        params: [id, index + 1],
+      })),
+    );
     await seedSampleOrders(db, collectorId, sampleProducts);
   }
 

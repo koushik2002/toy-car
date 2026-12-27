@@ -5,6 +5,7 @@ import { apiBase, mutate, request, send, type CatalogueProduct } from '../api';
 import { Badge, Modal, Photo, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import { GarageSettings } from './GarageSettings';
 import { CatalogueGrid } from './CatalogueGrid';
 
 export type AdminProduct = CatalogueProduct & { published: boolean; serialTracking: boolean };
@@ -22,7 +23,8 @@ export const viewNames = [
 ];
 export function ProductsPage() {
   const ui = useUI();
-  const { csrfToken } = useRole();
+  const { csrfToken, superAdmin } = useRole();
+  const [garageOpen, setGarageOpen] = useState(false);
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [brand, setBrand] = useState('');
@@ -69,7 +71,13 @@ export function ProductsPage() {
 
   return (
     <>
+      {superAdmin && garageOpen && <GarageSettings close={() => setGarageOpen(false)} />}
       <PageHeading title="PRODUCTS.">
+        {superAdmin && (
+          <button className="btn btn-small" onClick={() => setGarageOpen(true)}>
+            Homepage cars
+          </button>
+        )}
         <button className="btn btn-primary btn-small" onClick={() => setEditing('new')}>
           <Plus size={16} /> Add model
         </button>

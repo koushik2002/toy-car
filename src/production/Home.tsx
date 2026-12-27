@@ -8,15 +8,17 @@ import {
   PackageCheck,
   ShieldCheck,
   Sparkles,
-  Star,
+  ShoppingCart,
   Truck,
 } from 'lucide-react';
-import { money, request, type CatalogueProduct, type CatalogueResult } from './api';
+import { imageUrl, money, request, type CatalogueProduct, type CatalogueResult } from './api';
 import { useSession } from './session';
 import { useCart } from './cart';
 import { ProductCard } from './ProductCard';
 import { useBrowsable, useEventAnnouncement, useOffers, useOverview } from './Layout';
 import { Modal } from './ui';
+import { useResource } from './useResource';
+import './garage.css';
 import { EventMessage } from './EventMessage';
 
 const tabs = [
@@ -99,11 +101,24 @@ export function HomePage() {
   const freeAbove = useCart().freeShippingAbovePaise;
   const [tab, setTab] = useState(0);
   const [offset, setOffset] = useState(0);
-  const featured = useProducts(browsable ? `${tabs[tab].query}&limit=4` : null);
+  const featuredPool = useProducts(browsable ? `${tabs[tab].query}&limit=10` : null);
   const rare = useProducts(browsable ? 'rare=true&limit=12' : null);
-  const spotlightList = useProducts(browsable ? 'sort=popular&limit=1' : null);
+  const flagship = useResource<{
+    items: { id: string; name: string; brand: string; pricePaise: number; photo: string | null }[];
+  }>('/homepage/featured');
+
+  const [brokenPhotos, setBrokenPhotos] = useState<string[]>([]);
+  const podiumCars = (flagship.data?.items ?? [])
+    .filter((car) => imageUrl(car.photo) && !brokenPhotos.includes(car.id))
+    .slice(0, 6);
+  const podiumIds = new Set(podiumCars.map((car) => car.id));
+  const featured = featuredPool
+    ? [
+        ...featuredPool.filter((p) => !podiumIds.has(p.id)),
+        ...featuredPool.filter((p) => podiumIds.has(p.id)),
+      ].slice(0, 4)
+    : null;
   const offerName = useOffers()[0] || '';
-  const spotlight = spotlightList?.[0];
   const shop = (path: string) => (browsable ? path : '/account/login');
 
   const emptyShop = overview?.productCount === 0;
@@ -116,103 +131,78 @@ export function HomePage() {
   return (
     <>
       <EventPopup />
-      <section className="hero">
-        <img
-          className="hero-image"
-          src={`${import.meta.env.BASE_URL}assets/hero.webp`}
-          srcSet={`${import.meta.env.BASE_URL}assets/hero-mobile.webp 1100w, ${import.meta.env.BASE_URL}assets/hero.webp 1600w`}
-          sizes="(max-width: 640px) 145vw, 100vw"
-          alt="Cherry-red miniature muscle car with black racing stripes under studio lights"
-          fetchPriority="high"
-          width="1774"
-          height="887"
-        />
-        <div className="hero-shade" />
-        <img
-          className="hero-mascot"
-          src={`${import.meta.env.BASE_URL}assets/brand/mascot.webp`}
-          alt=""
-          aria-hidden="true"
-          width="720"
-          height="1080"
-          fetchPriority="high"
-        />
-        <div className="container hero-inner">
-          <div className="hero-copy">
-            <div className="eyebrow">
-              <span className="live-dot" /> FOR THE LOVE OF THE LITTLE THINGS
-            </div>
-            <h1>
-              SMALL CARS.
-              <br />
-              <em>BIG OBSESSION.</em>
-            </h1>
-            <p>
-              Some see a toy. You see the details.
-              <br />
-              Discover diecast icons, rare finds, and the next
-              <br className="desktop-break" /> story for your collection.
-            </p>
-            <div className="hero-cta">
-              <Link className="btn btn-primary" to={shop('/shop')}>
-                {emptyShop
-                  ? 'View collection update'
-                  : browsable
-                    ? 'Find your next collectible'
-                    : 'Sign in to your garage'}{' '}
-                <ArrowUpRight size={20} />
-              </Link>
-              {browsable ? (
-                overview?.rareCount !== 0 && (
-                  <Link className="hero-secondary" to="/shop?rare=true">
-                    Explore rare finds <ArrowRight size={17} />
-                  </Link>
-                )
-              ) : (
-                <Link className="hero-secondary" to="/account/register">
-                  New collector? Create an account <ArrowRight size={17} />
-                </Link>
-              )}
-            </div>
-            <div className="collector-proof">
-              <div className="avatar-stack" aria-hidden="true">
-                <span>AM</span>
-                <span>PS</span>
-                <span>KR</span>
-                <span>+</span>
-              </div>
-              <div>
-                <div className="stars" aria-hidden="true">
-                  {[1, 2, 3, 4, 5].map((i) => (
-                    <Star key={i} size={12} fill="currentColor" />
-                  ))}
-                </div>
-                <small>For collectors. By collectors.</small>
-              </div>
-            </div>
-          </div>
-          {spotlight && (
-            <Link className="hero-model" to={`/product/${spotlight.id}`}>
-              <span className="model-label">IN THE SPOTLIGHT</span>
-              <strong>{spotlight.name}</strong>
-              <span>
-                {[spotlight.scale && spotlight.scale + ' scale', spotlight.brand]
-                  .filter(Boolean)
-                  .join(' · ')}{' '}
-                <ArrowUpRight size={17} />
-              </span>
-            </Link>
-          )}
-          <div className="hero-bottom">
-            <span>
-              01 <i /> THE COLLECTOR EDIT
+      <section className="garage-hero" aria-labelledby="garage-hero-title">
+        <h1 id="garage-hero-title" className="garage-hero-title">
+          Welcome to Tiny Kars
+        </h1>
+        <div className="garage-hero-art">
+          <div className="garage-stage">
+            <img
+              src={`${import.meta.env.BASE_URL}assets/tiny-kars-garage.webp`}
+              alt="Sprint D, the Tiny Kars crew captain, in the collector's garage"
+              width="1600"
+              height="900"
+              fetchPriority="high"
+            />
+            <span className="garage-stage-mask" aria-hidden="true" />
+            <span className="garage-logo" aria-hidden="true">
+              <img src={`${import.meta.env.BASE_URL}assets/brand/logo.jpg`} alt="" />
             </span>
-            <div>
-              <span>METAL BODIES</span>
-              <span>ICONIC DETAILS</span>
-              <span>ENDLESS STORIES</span>
-            </div>
+            {podiumCars.map((car, i) => (
+              <span
+                key={`plate-${car.id}`}
+                className={`garage-plate garage-plate-${i + 1}`}
+                aria-hidden="true"
+              >
+                {car.brand}
+              </span>
+            ))}
+            {podiumCars.map((car, i) => (
+              <Link
+                key={car.id}
+                to={`/product/${car.id}`}
+                className={`garage-podium garage-podium-${i + 1}`}
+                aria-label={`${car.name} by ${car.brand}, ${money(car.pricePaise)}`}
+              >
+                <img
+                  src={imageUrl(car.photo)}
+                  onError={() => setBrokenPhotos((ids) => [...ids, car.id])}
+                  alt=""
+                  loading="eager"
+                />
+                <span className="garage-podium-price">{money(car.pricePaise)}</span>
+                <span className="garage-podium-name">{car.name}</span>
+              </Link>
+            ))}
+            <Link className="garage-shop-link garage-stage-shop" to="/shop">
+              <ShoppingCart aria-hidden="true" /> Shop Now <ArrowRight aria-hidden="true" />
+            </Link>
           </div>
+        </div>
+        {podiumCars.length > 0 && (
+          <div className="garage-mobile-cars" aria-label="Flagship cars">
+            {podiumCars.map((car) => (
+              <Link key={car.id} to={`/product/${car.id}`}>
+                <img
+                  src={imageUrl(car.photo)}
+                  onError={() => setBrokenPhotos((ids) => [...ids, car.id])}
+                  alt=""
+                  loading="lazy"
+                />
+                <span>
+                  <small>{car.brand}</small>
+                  <strong>{car.name}</strong>
+                  <b>{money(car.pricePaise)}</b>
+                </span>
+              </Link>
+            ))}
+          </div>
+        )}
+        <div className="garage-hero-actions">
+          <Link className="garage-shop-link" to="/shop">
+            <ShoppingCart size={21} aria-hidden="true" /> Shop Now{' '}
+            <ArrowRight size={18} aria-hidden="true" />
+          </Link>
         </div>
       </section>
       <div className="promise-strip">

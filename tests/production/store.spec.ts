@@ -44,13 +44,12 @@ test.describe('guest', () => {
     page,
   }) => {
     await page.goto('/');
-    await expect(
-      page.getByRole('heading', { name: /SMALL CARS\.\s*BIG OBSESSION\./ }),
-    ).toBeVisible();
-    await expect(page.getByRole('link', { name: /Sign in to your garage/ })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Welcome to Tiny Kars/i })).toBeVisible();
+    await expect(page.getByRole('link', { name: /Shop Now/i })).toBeVisible();
     await expect(page.getByText('Sign in to see the full collection.').first()).toBeVisible();
 
-    await page.goto('/shop');
+    await expect(page.locator('.garage-podium')).toHaveCount(6);
+    await page.getByRole('link', { name: /shop now/i }).click();
     await expect(page).toHaveURL(/\/account\/login\?next=%2Fshop/);
     await page.getByLabel('Email address').fill('collector@tinykars.local');
     await page.getByLabel('Password').fill('TinyKarsLocal!2026');
@@ -141,7 +140,7 @@ test.describe('shopper', () => {
     await expect(page.getByRole('search')).toHaveCount(0);
     await expectNoHorizontalScroll(page);
     await page.getByRole('link', { name: 'Back to home' }).click();
-    await expect(page.getByRole('link', { name: 'View collection update' })).toBeVisible();
+    await expect(page.getByRole('link', { name: /Shop Now/i })).toBeVisible();
     await expect(page.locator('.scale-section')).toHaveCount(0);
   });
 
