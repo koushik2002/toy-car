@@ -3384,6 +3384,187 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(refused.json().error.code).toBe('PURCHASE_STOCK_SOLD');
   });
 
+  it('keeps one stock sheet row per SKU with purchase, sticker and sold price and profit', async () => {
+    const password = 'stock sheet password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), owner: randomUUID(), seller: randomUUID() };
+    const emails = {
+      admin: `sheet-admin-${randomUUID()}@example.com`,
+      owner: `sheet-owner-${randomUUID()}@example.com`,
+      seller: `sheet-seller-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Sheet Admin',$2,$7,'admin',now()),($3,'Sheet Owner',$4,$7,'super_admin',now()),
+             ($5,'Sheet Seller',$6,$7,'seller',now())`,
+      [ids.admin, emails.admin, ids.owner, emails.owner, ids.seller, emails.seller, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), ids.admin],
+    );
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const owner = await headersFor(emails.owner);
+    const seller = await headersFor(emails.seller);
+    const name = `Sheet Car ${randomUUID().slice(0, 8)}`;
+    const saved = await app.inject({
+      method: 'POST',
+      url: '/api/admin/stock-in',
+      headers: admin,
+      payload: {
+        supplierName: `Sheet Supplier ${randomUUID().slice(0, 6)}`,
+        rows: [
+          { name, brand: 'Acme', purchasePricePaise: 30000, stickerPricePaise: 50000 },
+          { name, brand: 'Acme', purchasePricePaise: 30000, stickerPricePaise: 50000 },
+        ],
+      },
+    });
+    expect(saved.statusCode, saved.body).toBe(201);
+    const [first, second] = saved.json().receipt.pieces as { code: string; productId: string }[];
+    await pool.query('UPDATE catalogue_products SET published_at=now() WHERE id=$1', [
+      first.productId,
+    ]);
+    const sheet = async (query: string, headers = admin) =>
+      app.inject({ method: 'GET', url: `/api/admin/stock-sheet?${query}`, headers });
+    expect((await sheet(`q=${first.code}`, seller)).statusCode).toBe(403);
+    const before = (await sheet(`q=${encodeURIComponent(name)}`)).json();
+    expect(before.total, JSON.stringify(before)).toBe(2);
+    expect(before.items[0]).toMatchObject({
+      name,
+      brand: 'Acme',
+      purchasePricePaise: 30000,
+      stickerPricePaise: 50000,
+      soldPricePaise: null,
+      profitPaise: null,
+      status: 'in_stock',
+    });
+
+    // Sold on a bill with a discount, paid partly in cash and partly by UPI. Earlier tests may
+    // have switched on GST; the bill total follows whatever rate is active.
+    const taxBps = (
+      await pool.query<{ default_tax_bps: number }>(
+        'SELECT default_tax_bps FROM billing_settings WHERE active',
+      )
+    ).rows[0].default_tax_bps;
+    const billTotal = 45000 + Math.floor((45000 * taxBps) / 10000);
+    const issued = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: admin,
+      payload: {
+        channel: 'offline',
+        idempotencyKey: randomUUID(),
+        customerName: 'Walk-in customer',
+        discountPaise: 5000,
+        payments: [
+          { method: 'cash', amountPaise: 20000 },
+          { method: 'upi', amountPaise: billTotal - 20000 },
+        ],
+        items: [{ productId: first.productId, quantity: 1, unitCodes: [first.code] }],
+      },
+    });
+    expect(issued.statusCode, issued.body).toBe(201);
+    const invoice = issued.json().invoice as {
+      invoice_number: string;
+      subtotal_paise: number;
+      discount_paise: number;
+    };
+    const soldPrice = invoice.subtotal_paise - invoice.discount_paise;
+    const sold = (await sheet(`q=${first.code}`)).json();
+    expect(sold.items[0]).toMatchObject({
+      code: first.code,
+      status: 'sold',
+      soldVia: 'counter',
+      soldPricePaise: soldPrice,
+      profitPaise: soldPrice - 30000,
+      billNo: invoice.invoice_number,
+      payment: `CASH ₹200.00 + UPI ₹${((billTotal - 20000) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`,
+    });
+    expect(sold.items[0].soldAt).toBeTruthy();
+    // Filters and totals: the bill number finds the piece; status narrows the rows.
+    expect((await sheet(`q=${invoice.invoice_number}`)).json().total).toBe(1);
+    const totals = (await sheet(`q=${encodeURIComponent(name)}`)).json().totals;
+    expect(totals).toEqual({
+      pieces: 2,
+      soldPieces: 1,
+      purchasePaise: 60000,
+      soldPaise: soldPrice,
+      profitPaise: soldPrice - 30000,
+    });
+    expect(
+      (await sheet(`q=${encodeURIComponent(name)}&status=in_stock`))
+        .json()
+        .items.map((row: { code: string }) => row.code),
+    ).toEqual([second.code]);
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    expect(
+      (await sheet(`q=${encodeURIComponent(name)}&soldFrom=${today}&soldTo=${today}`)).json().total,
+    ).toBe(1);
+
+    // Cancelling the bill puts the piece back and clears its sale.
+    const cancelled = await app.inject({
+      method: 'POST',
+      url: `/api/billing/invoices/${issued.json().invoice.id}/cancel`,
+      headers: owner,
+      payload: { reason: 'Customer changed their mind' },
+    });
+    expect(cancelled.statusCode, cancelled.body).toBe(201);
+    expect((await sheet(`q=${first.code}`)).json().items[0]).toMatchObject({
+      status: 'in_stock',
+      soldPricePaise: null,
+      billNo: null,
+    });
+
+    // Only the super admin corrects prices or takes a piece out.
+    const patch = (headers: Record<string, string>, payload: Record<string, unknown>) =>
+      app.inject({ method: 'PATCH', url: `/api/admin/units/${second.code}`, headers, payload });
+    expect((await patch(admin, { stickerPricePaise: 45000 })).statusCode).toBe(403);
+    const repriced = await patch(owner, { stickerPricePaise: 45000 });
+    expect(repriced.statusCode, repriced.body).toBe(200);
+    expect(repriced.json().unit).toMatchObject({
+      stickerPricePaise: 45000,
+      purchasePricePaise: 30000,
+    });
+    expect(
+      (
+        await pool.query('SELECT price_paise FROM catalogue_products WHERE id=$1', [
+          first.productId,
+        ])
+      ).rows[0].price_paise,
+    ).toBe(45000);
+    const remove = (headers: Record<string, string>) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/units/${second.code}/remove`,
+        headers,
+        payload: { reason: 'Box crushed' },
+      });
+    expect((await remove(admin)).statusCode).toBe(403);
+    const removed = await remove(owner);
+    expect(removed.statusCode, removed.body).toBe(200);
+    expect(removed.json().unit).toMatchObject({ status: 'removed', removedReason: 'Box crushed' });
+    expect((await remove(owner)).json().error.code).toBe('UNIT_NOT_IN_STOCK');
+    expect(
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [first.productId]))
+        .rows[0].available,
+    ).toBe(1);
+  });
+
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {
     const password = 'bill edit password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });

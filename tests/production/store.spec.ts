@@ -433,6 +433,7 @@ test.describe('control room (super admin)', () => {
   test('adjusts stock and sees it in the movement log', async ({ page }) => {
     const note = `E2E delivery ${unique()}`;
     await page.goto('/admin/inventory');
+    await page.getByRole('tab', { name: /Stock by model/ }).click();
     await page.getByLabel('Search inventory').fill('Blue Sports');
     const adjust = page.getByRole('button', { name: /^Adjust .* stock$/ }).first();
     await adjust.click();
@@ -802,6 +803,16 @@ test.describe('purchases', () => {
       'href',
       /\/admin\/labels\?codes=\d{7},\d{7},\d{7}$/,
     );
+
+    // The stock sheet lists the three pieces, ready to tick for labels.
+    await page.goto('/admin/inventory');
+    await page.getByLabel('Search stock sheet').fill(brand);
+    const rows = page.locator('table.stock-sheet tbody tr');
+    await expect(rows).toHaveCount(3);
+    await expect(rows.first()).toContainText('In stock');
+    await expect(page.locator('.stock-sheet-bar')).toContainText('3 pieces');
+    await page.getByLabel('Tick every row on this page').check();
+    await expect(page.getByRole('link', { name: 'Print 3 labels' })).toBeVisible();
   });
 });
 

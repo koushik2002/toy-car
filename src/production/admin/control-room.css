@@ -1416,3 +1416,52 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Stock sheet: one row per SKU. */
+.stock-sheet-filters {
+  flex-wrap: wrap;
+}
+.stock-sheet-date {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.stock-sheet-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.stock-sheet-bar p {
+  margin: 0;
+}
+.stock-sheet td {
+  padding: 8px;
+  white-space: nowrap;
+}
+.stock-sheet td small {
+  display: block;
+  color: var(--muted);
+}
+.stock-sheet-edit {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 12px;
+  align-items: end;
+}
+.stock-sheet-remove {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.stock-sheet-remove h3 {
+  margin: 0 0 4px;
+}
+@media (max-width: 768px) {
+  .stock-sheet-edit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

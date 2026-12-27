@@ -1124,6 +1124,22 @@ export async function registerBillingRoutes(
           [invoiceItemId, unit.id, unit.serialCode],
         );
     }
+    // Each piece keeps what it really sold for: its line price less its share of the bill
+    // discount. The stock sheet's profit per SKU reads this.
+    if (b.channel === 'offline')
+      await client.query(
+        `UPDATE inventory_units u SET sold_via=$3,
+           sold_price_paise=round(i.unit_price_paise * ($4::numeric - $5) / GREATEST($4, 1))
+          FROM billing_invoice_item_units iu JOIN billing_invoice_items i ON i.id=iu.invoice_item_id
+         WHERE i.invoice_id=$1 AND iu.unit_id=u.id AND u.state='sold' AND u.sale_reference=$2`,
+        [
+          invoiceId,
+          number.rows[0].value,
+          b.eventId ? 'event' : 'counter',
+          subtotalPaise,
+          discountPaise,
+        ],
+      );
     for (const [index, tender] of tenders.entries())
       await client.query(
         `INSERT INTO billing_invoice_payments(id,invoice_id,method,amount_paise,reference,position)

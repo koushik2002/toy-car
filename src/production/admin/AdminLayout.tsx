@@ -28,7 +28,7 @@ const managers: Role[] = ['admin', 'super_admin'];
 const sections: [path: string, label: string, Icon: LucideIcon, roles: Role[]][] = [
   ['', 'Dashboard', LayoutDashboard, managers],
   ['products', 'Products', Package, managers],
-  ['inventory', 'Inventory', Boxes, managers],
+  ['inventory', 'Stock sheet', Boxes, managers],
   ['purchases', 'Stock in', Truck, managers],
   ['orders', 'Orders & delivery', ShoppingBag, ['staff', ...managers]],
   ['billing', 'Billing desk', ReceiptText, ['seller', ...managers]],
