@@ -12,7 +12,10 @@ const configPath = new URL('./wrangler.test.jsonc', import.meta.url).pathname;
 
 export async function createTestDatabase() {
   const persistTo = await mkdtemp(join(tmpdir(), 'tinykars-d1-'));
-  const proxy = await getPlatformProxy<{ DB: D1Like; FILES: R2BucketLike }>({ configPath, persist: { path: persistTo } });
+  const proxy = await getPlatformProxy<{ DB: D1Like; FILES: R2BucketLike }>({
+    configPath,
+    persist: { path: persistTo },
+  });
   const db = new Db(proxy.env.DB);
   await applyMigrations(db);
   return {

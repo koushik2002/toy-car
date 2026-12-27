@@ -50,7 +50,7 @@ export async function createApp(db: Db, config: ServerConfig, dependencies: AppD
     // A storefront page makes several reads (session, menus, cart, wishlist) and shoppers on a
     // shared mobile network share an IP, so the general ceiling is generous; sign-in has its own
     // throttle.
-    rateLimit: { max: 600, timeWindowMs: 60_000 },
+    rateLimit: { max: config.rateLimitPerMinute ?? 600, timeWindowMs: 60_000 },
     openapi: { title: 'Tiny Kars API', version: '0.1.0' },
   });
   const app = http.instance;

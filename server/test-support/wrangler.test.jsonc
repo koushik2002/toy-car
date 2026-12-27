@@ -4,7 +4,11 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
-    { "binding": "DB", "database_name": "tiny-kars-test", "database_id": "00000000-0000-0000-0000-000000000000" }
+    {
+      "binding": "DB",
+      "database_name": "tiny-kars-test",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+    },
   ],
-  "r2_buckets": [{ "binding": "FILES", "bucket_name": "tiny-kars-test-files" }]
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "tiny-kars-test-files" }],
 }

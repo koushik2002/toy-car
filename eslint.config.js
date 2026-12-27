@@ -7,6 +7,8 @@ export default tseslint.config(
   {
     ignores: [
       'dist/**',
+      '.wrangler/**',
+      '.local/**',
       'node_modules/**',
       'test-results/**',
       'playwright-report/**',

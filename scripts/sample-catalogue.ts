@@ -2,7 +2,7 @@
 // so every screen can be reviewed before Gopal Sagar's real catalogue and photographs arrive.
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import type pg from 'pg';
+import type { Db } from '../server/db/d1.js';
 import { nextProductCode, nextUnitCodes } from '../server/catalogue/series-codes.js';
 
 type DemoProduct = {
@@ -34,14 +34,14 @@ const viewNames = [
   'roof and interior',
 ];
 
-export async function seedSampleCatalogue(pool: pg.Pool, ownerId: string) {
+export async function seedSampleCatalogue(pool: Db, ownerId: string) {
   const products = JSON.parse(
     await readFile(new URL('../src/data/products.json', import.meta.url), 'utf8'),
   ) as DemoProduct[];
-  const client = await pool.connect();
+  // A local seed: statements run one by one (a failed seed is simply re-created).
+  const client = pool;
   const ids: string[] = [];
-  try {
-    await client.query('BEGIN');
+  {
     for (const [index, item] of products.entries()) {
       const id = randomUUID();
       ids.push(id);
@@ -106,30 +106,24 @@ export async function seedSampleCatalogue(pool: pg.Pool, ownerId: string) {
     // Demo shop rules: ₹79 delivery, free from ₹1,499, and the TINY10 code. Only if none exist.
     await client.query(
       `INSERT INTO commerce_shipping_policies(id,mode,base_paise,free_above_paise,created_by,active,activated_at)
-       SELECT $1,'flat',7900,149900,$2,true,now()
+       SELECT $1,'flat',7900,149900,$2,1,$3
         WHERE NOT EXISTS (SELECT 1 FROM commerce_shipping_policies WHERE active)`,
-      [randomUUID(), ownerId],
+      [randomUUID(), ownerId, new Date().toISOString()],
     );
     await client.query(
       `INSERT INTO commerce_vouchers(id,code,kind,value,minimum_subtotal_paise,use_scope,expires_at,created_by)
        VALUES
-        ($1,'TINY10','percent',1000,49900,'once_per_customer',now()+interval '1 year',$3),
-        ($2,'DEMO10','percent',1000,49900,'once_per_customer',now()+interval '1 year',$3)
+        ($1,'TINY10','percent',1000,49900,'once_per_customer',$4,$3),
+        ($2,'DEMO10','percent',1000,49900,'once_per_customer',$4,$3)
        ON CONFLICT (code) DO NOTHING`,
-      [randomUUID(), randomUUID(), ownerId],
+      [randomUUID(), randomUUID(), ownerId, new Date(Date.now() + 365 * 86400000).toISOString()],
     );
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
   }
   return ids;
 }
 
 /** Adds a few past orders for one customer so order history, tracking and the dashboard have data. */
-export async function seedSampleOrders(pool: pg.Pool, customerId: string, productIds: string[]) {
+export async function seedSampleOrders(pool: Db, customerId: string, productIds: string[]) {
   const address = {
     recipientName: 'Local Collector',
     phone: '9876500001',
@@ -141,7 +135,7 @@ export async function seedSampleOrders(pool: pg.Pool, customerId: string, produc
   };
   await pool.query(
     `INSERT INTO customer_addresses(id,customer_id,recipient_name,phone,line1,line2,city,state,postal_code,is_default)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,true)`,
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1)`,
     [
       randomUUID(),
       customerId,
@@ -173,9 +167,10 @@ export async function seedSampleOrders(pool: pg.Pool, customerId: string, produc
       sku: string;
       name: string;
       price_paise: number;
-    }>('SELECT id,sku,name,price_paise FROM catalogue_products WHERE id=ANY($1::uuid[])', [
-      plan.items.map((index) => productIds[index]),
-    ]);
+    }>(
+      'SELECT id,sku,name,price_paise FROM catalogue_products WHERE id IN (SELECT value FROM json_each($1))',
+      [plan.items.map((index) => productIds[index])],
+    );
     const subtotal = products.rows.reduce((sum, row) => sum + row.price_paise, 0);
     const shipping = subtotal >= 149900 ? 0 : 7900;
     await pool.query(

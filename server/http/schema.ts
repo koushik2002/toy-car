@@ -165,7 +165,10 @@ function check(schema: Schema, input: unknown, path: string, context: string): u
         if (!(error instanceof SchemaError)) throw error;
       }
     }
-    if (matches === 0) fail(schema.anyOf ? 'must match a schema in anyOf' : 'must match exactly one schema in oneOf');
+    if (matches === 0)
+      fail(
+        schema.anyOf ? 'must match a schema in anyOf' : 'must match exactly one schema in oneOf',
+      );
     if (schema.oneOf && matches > 1) fail('must match exactly one schema in oneOf');
     value = result;
   }
@@ -203,8 +206,10 @@ function check(schema: Schema, input: unknown, path: string, context: string): u
       fail(`must match format "${schema.format}"`);
   }
   if (typeof value === 'number') {
-    if (schema.minimum !== undefined && value < schema.minimum) fail(`must be >= ${schema.minimum}`);
-    if (schema.maximum !== undefined && value > schema.maximum) fail(`must be <= ${schema.maximum}`);
+    if (schema.minimum !== undefined && value < schema.minimum)
+      fail(`must be >= ${schema.minimum}`);
+    if (schema.maximum !== undefined && value > schema.maximum)
+      fail(`must be <= ${schema.maximum}`);
     if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum)
       fail(`must be > ${schema.exclusiveMinimum}`);
     if (schema.exclusiveMaximum !== undefined && value >= schema.exclusiveMaximum)
@@ -215,13 +220,16 @@ function check(schema: Schema, input: unknown, path: string, context: string): u
       fail(`must NOT have fewer than ${schema.minItems} items`);
     if (schema.maxItems !== undefined && value.length > schema.maxItems)
       fail(`must NOT have more than ${schema.maxItems} items`);
-    if (schema.items) value = value.map((item, index) => check(schema.items!, item, `${path}/${index}`, context));
+    if (schema.items)
+      value = value.map((item, index) => check(schema.items!, item, `${path}/${index}`, context));
     if (schema.uniqueItems) {
       const seen = new Map<string, number>();
       (value as unknown[]).forEach((item, index) => {
         const key = JSON.stringify(item);
         if (seen.has(key))
-          fail(`must NOT have duplicate items (items ## ${seen.get(key)} and ${index} are identical)`);
+          fail(
+            `must NOT have duplicate items (items ## ${seen.get(key)} and ${index} are identical)`,
+          );
         seen.set(key, index);
       });
     }
@@ -260,7 +268,8 @@ function structuredCloneSafe<T>(value: T): T {
 // properties the schema does not list. Keep that behaviour for the few routes that use it.
 export function filterResponse(schema: Schema | undefined, value: unknown): unknown {
   if (!schema || value === null || value === undefined) return value;
-  if (Array.isArray(value)) return schema.items ? value.map((item) => filterResponse(schema.items, item)) : value;
+  if (Array.isArray(value))
+    return schema.items ? value.map((item) => filterResponse(schema.items, item)) : value;
   if (typeof value === 'object' && schema.properties && schema.additionalProperties !== true) {
     const output: Record<string, unknown> = {};
     for (const [key, property] of Object.entries(schema.properties)) {

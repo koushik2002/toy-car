@@ -35,7 +35,10 @@ export interface RouteSchema {
 export interface RouteShorthandOptions {
   schema?: RouteSchema;
   bodyLimit?: number;
-  config?: { rateLimit?: { max: number; timeWindow: string | number } | false; [key: string]: unknown };
+  config?: {
+    rateLimit?: { max: number; timeWindow: string | number } | false;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -111,12 +114,21 @@ type Handler<G extends RouteGenericInterface> = (
   reply: FastifyReply,
 ) => unknown;
 type Hook = (request: FastifyRequest, reply: FastifyReply) => unknown;
-type HookName = 'onRequest' | 'preParsing' | 'preValidation' | 'preHandler' | 'onSend' | 'onResponse';
+type HookName =
+  'onRequest' | 'preParsing' | 'preValidation' | 'preHandler' | 'onSend' | 'onResponse';
 type Parser = {
   parseAs: 'buffer' | 'string';
-  parse: (request: FastifyRequest, body: Buffer | string, done: (error: Error | null, value?: unknown) => void) => void;
+  parse: (
+    request: FastifyRequest,
+    body: Buffer | string,
+    done: (error: Error | null, value?: unknown) => void,
+  ) => void;
 };
-type ErrorHandler = (error: Error & { statusCode?: number }, request: FastifyRequest, reply: FastifyReply) => unknown;
+type ErrorHandler = (
+  error: Error & { statusCode?: number },
+  request: FastifyRequest,
+  reply: FastifyReply,
+) => unknown;
 
 type RouteMethod = <G extends RouteGenericInterface = RouteGenericInterface>(
   path: string,
@@ -209,7 +221,10 @@ function createLogger(enabled: boolean, bindings: Record<string, unknown> = {}):
         : typeof object === 'object' && object !== null
           ? redact(object as Record<string, unknown>)
           : { msg: object };
-    const line = JSON.stringify({ level, ...bindings, ...detail, ...(message ? { msg: message } : {}) }, errorReplacer);
+    const line = JSON.stringify(
+      { level, ...bindings, ...detail, ...(message ? { msg: message } : {}) },
+      errorReplacer,
+    );
     if (level === 'error' || level === 'fatal') console.error(line);
     else if (level === 'warn') console.warn(line);
     else console.log(line);
@@ -232,7 +247,10 @@ function errorReplacer(_key: string, value: unknown) {
 const redactedKeys = new Set(['authorization', 'cookie', 'set-cookie', 'password', 'token']);
 function redact(object: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
-    Object.entries(object).map(([key, value]) => [key, redactedKeys.has(key.toLowerCase()) ? '[Redacted]' : value]),
+    Object.entries(object).map(([key, value]) => [
+      key,
+      redactedKeys.has(key.toLowerCase()) ? '[Redacted]' : value,
+    ]),
   );
 }
 
@@ -256,7 +274,12 @@ function parseCookies(header: string | null) {
   return cookies;
 }
 
-function serializeCookie(name: string, value: string, options: CookieOptions, secureRequest: boolean) {
+function serializeCookie(
+  name: string,
+  value: string,
+  options: CookieOptions,
+  secureRequest: boolean,
+) {
   const parts = [`${name}=${encodeURIComponent(value)}`];
   if (options.maxAge !== undefined) parts.push(`Max-Age=${Math.floor(options.maxAge)}`);
   if (options.domain) parts.push(`Domain=${options.domain}`);
@@ -305,7 +328,12 @@ class RateLimiter {
       if (this.hits.size > 50_000) this.sweep(now);
     }
     entry.count++;
-    return { allowed: entry.count <= this.max, remaining: Math.max(0, this.max - entry.count), reset: entry.reset, max: this.max };
+    return {
+      allowed: entry.count <= this.max,
+      remaining: Math.max(0, this.max - entry.count),
+      reset: entry.reset,
+      max: this.max,
+    };
   }
   private sweep(now: number) {
     for (const [key, entry] of this.hits) if (entry.reset <= now) this.hits.delete(key);
@@ -320,7 +348,9 @@ export function createHttpApp(options: AppOptions = {}) {
   const rootScope: Scope = { parent: null, hooks: new Map(), parsers: new Map() };
   const log = createLogger(options.logger ?? false);
   const bodyLimit = options.bodyLimit ?? 1024 * 1024;
-  const globalLimiter = options.rateLimit ? new RateLimiter(options.rateLimit.max, options.rateLimit.timeWindowMs) : null;
+  const globalLimiter = options.rateLimit
+    ? new RateLimiter(options.rateLimit.max, options.rateLimit.timeWindowMs)
+    : null;
   const routeLimiters = new Map<Route, RateLimiter>();
   let errorHandler: ErrorHandler | null = null;
 
@@ -329,9 +359,19 @@ export function createHttpApp(options: AppOptions = {}) {
     const add =
       (method: Method): RouteMethod =>
       (path, optionsOrHandler, maybeHandler) => {
-        const handler = (typeof optionsOrHandler === 'function' ? optionsOrHandler : maybeHandler) as Handler<RouteGenericInterface>;
+        const handler = (
+          typeof optionsOrHandler === 'function' ? optionsOrHandler : maybeHandler
+        ) as Handler<RouteGenericInterface>;
         const routeOptions = typeof optionsOrHandler === 'function' ? {} : optionsOrHandler;
-        routes.push({ method, path, segments: path.split('/'), options: routeOptions, handler, scope, instance });
+        routes.push({
+          method,
+          path,
+          segments: path.split('/'),
+          options: routeOptions,
+          handler,
+          scope,
+          instance,
+        });
         return instance;
       };
     instance.get = add('GET');
@@ -368,7 +408,8 @@ export function createHttpApp(options: AppOptions = {}) {
 
   function hooksFor(scope: Scope, name: HookName) {
     const chain: Scope[] = [];
-    for (let current: Scope | null = scope; current; current = current.parent) chain.unshift(current);
+    for (let current: Scope | null = scope; current; current = current.parent)
+      chain.unshift(current);
     return chain.flatMap((item) => item.hooks.get(name) ?? []);
   }
 
@@ -414,7 +455,9 @@ export function createHttpApp(options: AppOptions = {}) {
       if (route.method !== method && !(method === 'HEAD' && route.method === 'GET')) continue;
       if (!best || score > best.score) best = { route, params, score };
     }
-    return best ? { route: best.route, params: best.params, allowed } : { route: null, params: {}, allowed };
+    return best
+      ? { route: best.route, params: best.params, allowed }
+      : { route: null, params: {}, allowed };
   }
 
   function clientIp(request: Request, remoteAddress: string) {
@@ -519,7 +562,12 @@ export function createHttpApp(options: AppOptions = {}) {
       },
       clearCookie(name, cookieOptions = {}) {
         setCookies.push(
-          serializeCookie(name, '', { ...cookieOptions, expires: new Date(0), maxAge: undefined }, request.protocol === 'https'),
+          serializeCookie(
+            name,
+            '',
+            { ...cookieOptions, expires: new Date(0), maxAge: undefined },
+            request.protocol === 'https',
+          ),
         );
         return reply;
       },
@@ -534,17 +582,22 @@ export function createHttpApp(options: AppOptions = {}) {
         if (value === undefined || value === null) {
           payload = null;
         } else if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
-          payload = value instanceof Uint8Array ? (value as unknown as BodyInit) : new Uint8Array(value);
-          if (!responseHeaders.has('Content-Type')) responseHeaders.set('Content-Type', 'application/octet-stream');
+          payload =
+            value instanceof Uint8Array ? (value as unknown as BodyInit) : new Uint8Array(value);
+          if (!responseHeaders.has('Content-Type'))
+            responseHeaders.set('Content-Type', 'application/octet-stream');
         } else if (typeof value === 'string') {
           payload = value;
-          if (!responseHeaders.has('Content-Type')) responseHeaders.set('Content-Type', 'text/plain; charset=utf-8');
+          if (!responseHeaders.has('Content-Type'))
+            responseHeaders.set('Content-Type', 'text/plain; charset=utf-8');
         } else if (value instanceof ReadableStream || value instanceof Blob) {
           payload = value as BodyInit;
         } else {
-          const schema = responseSchema?.[status] ?? responseSchema?.[`${Math.floor(status / 100)}xx`];
+          const schema =
+            responseSchema?.[status] ?? responseSchema?.[`${Math.floor(status / 100)}xx`];
           payload = JSON.stringify(filterResponse(schema, value));
-          if (!responseHeaders.has('Content-Type')) responseHeaders.set('Content-Type', 'application/json; charset=utf-8');
+          if (!responseHeaders.has('Content-Type'))
+            responseHeaders.set('Content-Type', 'application/json; charset=utf-8');
         }
         return reply;
       },
@@ -566,7 +619,8 @@ export function createHttpApp(options: AppOptions = {}) {
         } catch (nested) {
           log.error(nested, 'Error handler failed');
         }
-        if (!sent) reply.code(500).send({ error: { code: 'SERVER_ERROR', message: 'Internal error' } });
+        if (!sent)
+          reply.code(500).send({ error: { code: 'SERVER_ERROR', message: 'Internal error' } });
       } else {
         const code = error.statusCode ?? 500;
         reply.code(code).send({
@@ -596,10 +650,15 @@ export function createHttpApp(options: AppOptions = {}) {
         const result = globalLimiter.take(request.ip);
         responseHeaders.set('x-ratelimit-limit', String(result.max));
         responseHeaders.set('x-ratelimit-remaining', String(result.remaining));
-        responseHeaders.set('x-ratelimit-reset', String(Math.ceil((result.reset - Date.now()) / 1000)));
+        responseHeaders.set(
+          'x-ratelimit-reset',
+          String(Math.ceil((result.reset - Date.now()) / 1000)),
+        );
         if (!result.allowed) {
           responseHeaders.set('retry-after', String(Math.ceil((result.reset - Date.now()) / 1000)));
-          return fail(new HttpError(429, 'Rate limit exceeded, retry in 1 minute', 'FST_ERR_RATE_LIMIT'));
+          return fail(
+            new HttpError(429, 'Rate limit exceeded, retry in 1 minute', 'FST_ERR_RATE_LIMIT'),
+          );
         }
       }
 
@@ -607,7 +666,11 @@ export function createHttpApp(options: AppOptions = {}) {
       if (!found.route) {
         if (method === 'OPTIONS' || !found.allowed) {
           status = 404;
-          reply.send({ message: `Route ${method}:${url.pathname} not found`, error: 'Not Found', statusCode: 404 });
+          reply.send({
+            message: `Route ${method}:${url.pathname} not found`,
+            error: 'Not Found',
+            statusCode: 404,
+          });
           return finish();
         }
         status = 405;
@@ -616,7 +679,11 @@ export function createHttpApp(options: AppOptions = {}) {
       }
       const route = found.route;
       request.params = found.params;
-      request.routeOptions = { url: route.path, method: route.method, config: route.options.config ?? {} };
+      request.routeOptions = {
+        url: route.path,
+        method: route.method,
+        config: route.options.config ?? {},
+      };
       responseSchema = route.options.schema?.response;
 
       const rateConfig = route.options.config?.rateLimit;
@@ -627,7 +694,10 @@ export function createHttpApp(options: AppOptions = {}) {
           routeLimiters.set(route, limiter);
         }
         const result = limiter.take(request.ip);
-        if (!result.allowed) return fail(new HttpError(429, 'Rate limit exceeded, retry in 1 minute', 'FST_ERR_RATE_LIMIT'));
+        if (!result.allowed)
+          return fail(
+            new HttpError(429, 'Rate limit exceeded, retry in 1 minute', 'FST_ERR_RATE_LIMIT'),
+          );
       }
 
       for (const hook of hooksFor(route.scope, 'onRequest')) {
@@ -637,37 +707,64 @@ export function createHttpApp(options: AppOptions = {}) {
 
       // Body
       if (method !== 'GET' && method !== 'HEAD') {
-        const contentType = (raw.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+        const contentType = (raw.headers.get('content-type') ?? '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
         const limit = route.options.bodyLimit ?? bodyLimit;
         if (contentType === 'multipart/form-data') {
           const form = raw;
           request.file = async () => multipartFile(form, limit);
         } else {
           const declared = Number(raw.headers.get('content-length') ?? '0');
-          if (declared > limit) return fail(new HttpError(413, 'Request body is too large', 'FST_ERR_CTP_BODY_TOO_LARGE'));
+          if (declared > limit)
+            return fail(
+              new HttpError(413, 'Request body is too large', 'FST_ERR_CTP_BODY_TOO_LARGE'),
+            );
           const bytes = raw.body ? Buffer.from(await raw.arrayBuffer()) : Buffer.alloc(0);
-          if (bytes.length > limit) return fail(new HttpError(413, 'Request body is too large', 'FST_ERR_CTP_BODY_TOO_LARGE'));
+          if (bytes.length > limit)
+            return fail(
+              new HttpError(413, 'Request body is too large', 'FST_ERR_CTP_BODY_TOO_LARGE'),
+            );
           const custom = contentType ? parserFor(route.scope, contentType) : undefined;
           if (custom) {
             request.body = await new Promise((resolve, reject) =>
-              custom.parse(request, custom.parseAs === 'buffer' ? bytes : bytes.toString('utf8'), (error, value) =>
-                error ? reject(error) : resolve(value),
+              custom.parse(
+                request,
+                custom.parseAs === 'buffer' ? bytes : bytes.toString('utf8'),
+                (error, value) => (error ? reject(error) : resolve(value)),
               ),
             );
           } else if (contentType === 'application/json' || contentType.endsWith('+json')) {
             if (bytes.length === 0)
               return fail(
-                new HttpError(400, "Body cannot be empty when content-type is set to 'application/json'", 'FST_ERR_CTP_EMPTY_JSON_BODY'),
+                new HttpError(
+                  400,
+                  "Body cannot be empty when content-type is set to 'application/json'",
+                  'FST_ERR_CTP_EMPTY_JSON_BODY',
+                ),
               );
             try {
               request.body = JSON.parse(bytes.toString('utf8'));
             } catch {
-              return fail(new HttpError(400, "Body is not valid JSON but content-type is set to 'application/json'", 'FST_ERR_CTP_INVALID_JSON_BODY'));
+              return fail(
+                new HttpError(
+                  400,
+                  "Body is not valid JSON but content-type is set to 'application/json'",
+                  'FST_ERR_CTP_INVALID_JSON_BODY',
+                ),
+              );
             }
           } else if (contentType === 'text/plain') {
             request.body = bytes.toString('utf8');
           } else if (bytes.length > 0 || contentType) {
-            return fail(new HttpError(415, `Unsupported Media Type: ${contentType || 'none'}`, 'FST_ERR_CTP_INVALID_MEDIA_TYPE'));
+            return fail(
+              new HttpError(
+                415,
+                `Unsupported Media Type: ${contentType || 'none'}`,
+                'FST_ERR_CTP_INVALID_MEDIA_TYPE',
+              ),
+            );
           }
         }
       }
@@ -680,7 +777,8 @@ export function createHttpApp(options: AppOptions = {}) {
       const schema = route.options.schema;
       if (schema) {
         if (schema.params) request.params = validate(schema.params, request.params, 'params');
-        if (schema.querystring) request.query = validate(schema.querystring, request.query, 'querystring');
+        if (schema.querystring)
+          request.query = validate(schema.querystring, request.query, 'querystring');
         if (schema.headers) validate(schema.headers, request.headers, 'headers');
         if (schema.body && !(request.body === undefined && route.method === 'DELETE'))
           request.body = validate(schema.body, request.body, 'body');
@@ -702,29 +800,50 @@ export function createHttpApp(options: AppOptions = {}) {
   async function inject(input: InjectOptions | string): Promise<InjectResponse> {
     const injected = typeof input === 'string' ? { url: input } : input;
     const url = new URL(injected.url, 'http://localhost');
-    for (const [key, value] of Object.entries(injected.query ?? {})) url.searchParams.set(key, value);
+    for (const [key, value] of Object.entries(injected.query ?? {}))
+      url.searchParams.set(key, value);
     const headers = new Headers();
-    for (const [key, value] of Object.entries(injected.headers ?? {})) if (value !== undefined) headers.set(key, String(value));
+    for (const [key, value] of Object.entries(injected.headers ?? {}))
+      if (value !== undefined) headers.set(key, String(value));
     if (injected.cookies)
       headers.set(
         'cookie',
-        [headers.get('cookie'), ...Object.entries(injected.cookies).map(([key, value]) => `${key}=${value}`)].filter(Boolean).join('; '),
+        [
+          headers.get('cookie'),
+          ...Object.entries(injected.cookies).map(([key, value]) => `${key}=${value}`),
+        ]
+          .filter(Boolean)
+          .join('; '),
       );
     const method = (injected.method ?? 'GET').toUpperCase();
     const raw = injected.payload ?? injected.body;
     let body: BodyInit | undefined;
     if (raw !== undefined && method !== 'GET' && method !== 'HEAD') {
-      if (typeof raw === 'string' || raw instanceof Uint8Array || raw instanceof ArrayBuffer || raw instanceof FormData) {
+      if (
+        typeof raw === 'string' ||
+        raw instanceof Uint8Array ||
+        raw instanceof ArrayBuffer ||
+        raw instanceof FormData
+      ) {
         body = raw as BodyInit;
       } else {
         body = JSON.stringify(raw);
         if (!headers.has('content-type')) headers.set('content-type', 'application/json');
       }
     }
-    if (typeof body === 'string' && !headers.has('content-type')) headers.set('content-type', 'text/plain');
+    if (typeof body === 'string' && !headers.has('content-type'))
+      headers.set('content-type', 'text/plain');
     if (body !== undefined && !(body instanceof FormData))
-      headers.set('content-length', String(typeof body === 'string' ? Buffer.byteLength(body) : (body as Uint8Array).byteLength));
-    const response = await handle(new Request(url, { method, headers, body }), injected.remoteAddress ?? '127.0.0.1');
+      headers.set(
+        'content-length',
+        String(
+          typeof body === 'string' ? Buffer.byteLength(body) : (body as Uint8Array).byteLength,
+        ),
+      );
+    const response = await handle(
+      new Request(url, { method, headers, body }),
+      injected.remoteAddress ?? '127.0.0.1',
+    );
     const bytes = Buffer.from(await response.arrayBuffer());
     const headerRecord: Record<string, string | string[]> = {};
     response.headers.forEach((value, key) => {
@@ -759,13 +878,20 @@ export function createHttpApp(options: AppOptions = {}) {
         ['query', schema.querystring],
       ] as const)
         for (const [name, property] of Object.entries(source?.properties ?? {}))
-          parameters.push({ in: where, name, required: where === 'path' || source?.required?.includes(name), schema: property });
+          parameters.push({
+            in: where,
+            name,
+            required: where === 'path' || source?.required?.includes(name),
+            schema: property,
+          });
       paths[path] ??= {};
       paths[path][route.method.toLowerCase()] = {
         tags: schema.tags,
         summary: schema.summary,
         ...(parameters.length ? { parameters } : {}),
-        ...(schema.body ? { requestBody: { content: { 'application/json': { schema: schema.body } } } } : {}),
+        ...(schema.body
+          ? { requestBody: { content: { 'application/json': { schema: schema.body } } } }
+          : {}),
         responses: Object.fromEntries(
           Object.entries(schema.response ?? { 200: {} }).map(([code, body]) => [
             code,
@@ -776,7 +902,10 @@ export function createHttpApp(options: AppOptions = {}) {
     }
     return {
       openapi: '3.0.3',
-      info: { title: options.openapi?.title ?? 'API', version: options.openapi?.version ?? '0.0.0' },
+      info: {
+        title: options.openapi?.title ?? 'API',
+        version: options.openapi?.version ?? '0.0.0',
+      },
       paths,
     };
   }
@@ -817,7 +946,8 @@ async function multipartFile(raw: Request, limit: number): Promise<MultipartFile
     fields,
     file: { truncated: file.size > limit },
     toBuffer: async () => {
-      if (file.size > limit) throw new HttpError(413, 'request file too large', 'FST_REQ_FILE_TOO_LARGE');
+      if (file.size > limit)
+        throw new HttpError(413, 'request file too large', 'FST_REQ_FILE_TOO_LARGE');
       return Buffer.from(await file.arrayBuffer());
     },
   };

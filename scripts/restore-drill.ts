@@ -1,143 +1,139 @@
-// Backup and restore drill: dumps the source database, restores the dump into a separate EMPTY
-// database, and proves the copy is complete and usable. Run it after enabling backups and at
-// least once a quarter. It only reads the source; it never writes to it.
+// Backup and restore drill for D1. Exports the source database to an SQL file with Wrangler,
+// restores it into a separate EMPTY local database, and proves the copy is complete and usable
+// (same row count in every table, the app starts on it, accounts are there). It only reads the
+// source; it never writes to it. Run after any schema change and at least once a quarter.
 //
-//   SOURCE_DATABASE_URL=postgresql://...  RESTORE_DATABASE_URL=postgresql://.../tinykars_drill \
-//   npm run db:restore-drill
+//   npm run db:restore-drill                  # source = the local demo database
+//   npm run db:restore-drill -- --remote      # source = tiny-kars-staging-d1 on Cloudflare
 //
-// Needs pg_dump and pg_restore at the same major version as the server (or newer).
+// For a real recovery on Cloudflare, prefer D1 Time Travel (any minute in the last 30 days):
+// see docs/d1-runbook.md.
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import pg from 'pg';
+import { getPlatformProxy } from 'wrangler';
 import { createApp } from '../server/app.js';
-import { migrate } from '../server/migrate.js';
+import { orderBackup } from './d1-order-backup.js';
+import { Db, type D1Like } from '../server/db/d1.js';
 
 const run = promisify(execFile);
-const source = process.env.SOURCE_DATABASE_URL;
-const target = process.env.RESTORE_DATABASE_URL;
-if (!source || !target) {
-  throw new Error(
-    'Set SOURCE_DATABASE_URL and RESTORE_DATABASE_URL (an empty, separate database).',
-  );
-}
-const where = (url: string) => {
-  const parsed = new URL(url);
-  return `${parsed.hostname}:${parsed.port || 5432}${parsed.pathname}`;
-};
-if (where(source) === where(target))
-  throw new Error('The restore target must be a different database.');
+const remote = process.argv.includes('--remote');
+const wrangler = resolve('node_modules/wrangler/bin/wrangler.js');
+const work = await mkdtemp(join(tmpdir(), 'tiny-kars-drill-'));
+const dump = join(work, 'backup.sql');
+const restoreDir = join(work, 'restored');
 
-// Tables whose rows must survive a restore exactly; money and stock records first.
-const checked = [
-  'schema_migrations',
-  'identity_users',
-  'catalogue_products',
-  'catalogue_product_images',
-  'inventory_units',
-  'inventory_movements',
-  'commerce_orders',
-  'commerce_order_items',
-  'commerce_payments',
-  'commerce_refunds',
-  'commerce_wallet_entries',
-  'commerce_loyalty_entries',
-  'billing_invoices',
-  'billing_invoice_items',
-  'billing_invoice_corrections',
-  'identity_audit_log',
-];
-
-const sourcePool = new pg.Pool({ connectionString: source, max: 2 });
-const targetPool = new pg.Pool({ connectionString: target, max: 2 });
-const folder = await mkdtemp(join(tmpdir(), 'tinykars-drill-'));
-const dumpFile = join(folder, 'tinykars.dump');
 try {
-  const existing = await targetPool.query<{ n: number }>(
-    "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema='public'",
-  );
-  if (existing.rows[0].n) throw new Error('The restore target is not empty; use a fresh database.');
+  // 1. Export (read-only on the source). Wrangler exports local databases only from a
+  // project's default state folder, so a local source is first copied into a scratch project.
+  if (remote) {
+    await run(
+      process.execPath,
+      [
+        wrangler,
+        'd1',
+        'export',
+        'tiny-kars-staging-d1',
+        '--remote',
+        '--config',
+        'wrangler.jsonc',
+        '--output',
+        dump,
+      ],
+      { maxBuffer: 64 * 1024 * 1024 },
+    );
+  } else {
+    const project = join(work, 'source');
+    await mkdir(join(project, '.wrangler'), { recursive: true });
+    await cp(
+      resolve(process.env.LOCAL_DATABASE_DIR || '.local/client-demo-d1'),
+      join(project, '.wrangler', 'state'),
+      {
+        recursive: true,
+      },
+    );
+    await cp(resolve('wrangler.dev.jsonc'), join(project, 'wrangler.jsonc'));
+    await run(
+      process.execPath,
+      [wrangler, 'd1', 'export', 'tiny-kars-local', '--local', '--output', dump],
+      {
+        cwd: project,
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
+  }
+  const size = (await stat(dump)).size;
+  if (size < 1000) throw new Error('The backup file is unexpectedly small.');
 
-  // Counts are read in the same snapshot pg_dump uses, so an active shop still compares exactly.
-  const snapshot = await sourcePool.connect();
-  let expected: Record<string, number>;
-  let started: number;
-  try {
-    await snapshot.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const id = (await snapshot.query<{ id: string }>('SELECT pg_export_snapshot() AS id')).rows[0]
-      .id;
-    expected = {};
-    for (const table of checked)
-      expected[table] = (
-        await snapshot.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`)
-      ).rows[0].n;
-    started = Date.now();
-    await run('pg_dump', [
-      '--format=custom',
-      '--no-owner',
-      `--snapshot=${id}`,
+  // 2. Restore into an empty, separate local database (tables, then rows, then rules).
+  const ordered = join(work, 'restore.sql');
+  await writeFile(ordered, orderBackup(await readFile(dump, 'utf8')));
+  await run(
+    process.execPath,
+    [
+      wrangler,
+      'd1',
+      'execute',
+      'tiny-kars-test',
+      '--local',
+      '--config',
+      'server/test-support/wrangler.test.jsonc',
+      '--persist-to',
+      restoreDir,
       '--file',
-      dumpFile,
-      source,
-    ]);
-  } finally {
-    await snapshot.query('COMMIT').catch(() => undefined);
-    snapshot.release();
-  }
-  const dumpSeconds = (Date.now() - started) / 1000;
-  const size = (await stat(dumpFile)).size;
+      ordered,
+      '--yes',
+    ],
+    { maxBuffer: 64 * 1024 * 1024 },
+  );
 
-  const restoreStarted = Date.now();
-  await run('pg_restore', ['--no-owner', '--exit-on-error', '--dbname', target, dumpFile]);
-  const restoreSeconds = (Date.now() - restoreStarted) / 1000;
-
-  const mismatches: string[] = [];
-  for (const table of checked) {
-    const actual = (
-      await targetPool.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`)
-    ).rows[0].n;
-    if (actual !== expected[table])
-      mismatches.push(`${table}: expected ${expected[table]}, got ${actual}`);
-  }
-  // The restored copy must accept the app's migrations unchanged (checksums match) and serve.
-  await migrate(targetPool);
-  const app = await createApp(targetPool, {
-    databaseUrl: target,
-    port: 0,
-    production: false,
-    allowedOrigins: ['http://localhost'],
-    publicWebUrl: 'http://localhost',
-    outboxEncryptionKey: '0'.repeat(64),
+  // 3. Prove it: every table's row count matches the export, and the app works on the copy.
+  const proxy = await getPlatformProxy<{ DB: D1Like }>({
+    configPath: resolve('server/test-support/wrangler.test.jsonc'),
+    persist: { path: join(restoreDir, 'v3') },
   });
-  const ready = await app.inject({ method: 'GET', url: '/api/health/ready' });
-  await app.close();
-  // Issued invoices must still be protected after a restore.
-  let invoicesProtected = true;
   try {
-    await targetPool.query('UPDATE billing_invoices SET customer_name=customer_name');
-    invoicesProtected =
-      (await targetPool.query('SELECT 1 FROM billing_invoices LIMIT 1')).rowCount === 0;
-  } catch {
-    invoicesProtected = true;
+    const db = new Db(proxy.env.DB);
+    const tables = (
+      await db.query<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name",
+      )
+    ).rows.map((row) => row.name);
+    const counts: Record<string, number> = {};
+    for (const table of tables)
+      counts[table] = (await db.one<{ n: number }>(`SELECT count(*) AS n FROM "${table}"`))!.n;
+    const expected = await exportedRowCounts(dump);
+    for (const [table, rows] of Object.entries(expected)) {
+      if (table.startsWith('sqlite_') || table.startsWith('_cf_')) continue;
+      if (counts[table] !== rows)
+        throw new Error(`${table}: backup has ${rows} rows, restore has ${counts[table]}`);
+    }
+    const app = await createApp(db, {
+      production: false,
+      allowedOrigins: ['http://127.0.0.1:5173'],
+      publicWebUrl: 'http://127.0.0.1:5173',
+      outboxEncryptionKey: '33'.repeat(32),
+    });
+    const ready = await app.inject({ method: 'GET', url: '/api/health/ready' });
+    await app.close();
+    if (ready.statusCode !== 200) throw new Error('The app could not start on the restored copy.');
+    process.stdout.write(
+      `Restore drill passed: ${tables.length} tables, ${counts.identity_users ?? 0} accounts, ` +
+        `${counts.inventory_units ?? 0} pieces, ${counts.billing_invoices ?? 0} bills restored from a ${Math.round(size / 1024)} KB backup.\n`,
+    );
+  } finally {
+    await proxy.dispose();
   }
-
-  const report = {
-    status:
-      mismatches.length || ready.statusCode !== 200 || !invoicesProtected ? 'failed' : 'passed',
-    dumpMegabytes: Number((size / 1024 / 1024).toFixed(2)),
-    dumpSeconds,
-    restoreSeconds,
-    rows: expected,
-    mismatches,
-    restoredApiReady: ready.statusCode === 200,
-    invoicesProtected,
-  };
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (report.status !== 'passed') process.exitCode = 1;
 } finally {
-  await rm(folder, { recursive: true, force: true });
-  await sourcePool.end();
-  await targetPool.end();
+  await rm(work, { recursive: true, force: true });
+}
+
+/** Rows per table in a Wrangler export (one INSERT statement per row). */
+async function exportedRowCounts(file: string) {
+  const counts: Record<string, number> = {};
+  for (const match of (await readFile(file, 'utf8')).matchAll(/^INSERT INTO "?(\w+)"?/gm))
+    counts[match[1]] = (counts[match[1]] ?? 0) + 1;
+  return counts;
 }

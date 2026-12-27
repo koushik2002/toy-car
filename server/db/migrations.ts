@@ -64,11 +64,17 @@ export async function applyMigrations(db: Db, directory = migrationsDir) {
        applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
      )`,
   );
-  const applied = new Set((await db.query<{ name: string }>('SELECT name FROM d1_migrations')).rows.map((row) => row.name));
+  const applied = new Set(
+    (await db.query<{ name: string }>('SELECT name FROM d1_migrations')).rows.map(
+      (row) => row.name,
+    ),
+  );
   const files = (await readdir(directory)).filter((file) => file.endsWith('.sql')).sort();
   for (const file of files) {
     if (applied.has(file)) continue;
-    const statements = splitStatements(await readFile(new URL(file, `file://${directory}`), 'utf8'));
+    const statements = splitStatements(
+      await readFile(new URL(file, `file://${directory}`), 'utf8'),
+    );
     // D1 runs a batch as one transaction: a migration applies completely or not at all.
     await db.batch([
       ...statements.map((statement) => ({ sql: statement, params: [] })),

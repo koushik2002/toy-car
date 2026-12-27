@@ -9,7 +9,8 @@ import { runScheduledJobs } from './jobs.js';
 
 export interface Env {
   DB: D1Like;
-  ASSETS: { fetch(request: Request): Promise<Response> };
+  /** Static React build (absent in local dev, where Vite serves the app). */
+  ASSETS?: { fetch(request: Request): Promise<Response> };
   FILES?: R2BucketLike;
   IMAGES?: ImagesBindingLike;
   [setting: string]: unknown;
@@ -19,11 +20,13 @@ interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-let cached: { app: Awaited<ReturnType<typeof createApp>>; config: ServerConfig; db: Db } | null = null;
+let cached: { app: Awaited<ReturnType<typeof createApp>>; config: ServerConfig; db: Db } | null =
+  null;
 
 function settings(env: Env): ConfigEnv {
   const values: ConfigEnv = {};
-  for (const [key, value] of Object.entries(env)) if (typeof value === 'string') values[key] = value;
+  for (const [key, value] of Object.entries(env))
+    if (typeof value === 'string') values[key] = value;
   values.NODE_ENV ??= 'production';
   return values;
 }
@@ -57,7 +60,8 @@ async function instance(env: Env) {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    if (!url.pathname.startsWith('/api/'))
+      return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
     const { app } = await instance(env);
     return app.fetch(request);
   },

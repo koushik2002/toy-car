@@ -16,7 +16,9 @@ export interface ImageProcessor {
 
 /** The subset of the Workers Images binding used here. */
 export interface ImagesBindingLike {
-  info(stream: ReadableStream<Uint8Array>): Promise<{ format: string; width?: number; height?: number }>;
+  info(
+    stream: ReadableStream<Uint8Array>,
+  ): Promise<{ format: string; width?: number; height?: number }>;
   input(stream: ReadableStream<Uint8Array>): {
     transform(options: Record<string, unknown>): {
       output(options: { format: string; quality?: number }): Promise<{ response(): Response }>;

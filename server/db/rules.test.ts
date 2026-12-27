@@ -31,13 +31,27 @@ describe('D1 database rules', () => {
 
   it('numbers pieces from 1000001 and skips SKUs typed by hand', async () => {
     const { db } = harness;
-    await db.query(`INSERT INTO inventory_units(id,product_id,serial_code,sticker_price_paise) VALUES ('u1',$1,'S1',150000)`, [product]);
-    await db.query(`INSERT INTO inventory_units(id,product_id,serial_code,code,sticker_price_paise) VALUES ('u2',$1,'S2','1000002',99000)`, [product]);
-    await db.query(`INSERT INTO inventory_units(id,product_id,serial_code,sticker_price_paise) VALUES ('u3',$1,'S3',120000)`, [product]);
-    const codes = (await db.query<{ code: string }>('SELECT code FROM inventory_units ORDER BY id')).rows.map((row) => row.code);
+    await db.query(
+      `INSERT INTO inventory_units(id,product_id,serial_code,sticker_price_paise) VALUES ('u1',$1,'S1',150000)`,
+      [product],
+    );
+    await db.query(
+      `INSERT INTO inventory_units(id,product_id,serial_code,code,sticker_price_paise) VALUES ('u2',$1,'S2','1000002',99000)`,
+      [product],
+    );
+    await db.query(
+      `INSERT INTO inventory_units(id,product_id,serial_code,sticker_price_paise) VALUES ('u3',$1,'S3',120000)`,
+      [product],
+    );
+    const codes = (
+      await db.query<{ code: string }>('SELECT code FROM inventory_units ORDER BY id')
+    ).rows.map((row) => row.code);
     expect(codes).toEqual(['1000001', '1000002', '1000003']);
     const duplicate = await db
-      .query(`INSERT INTO inventory_units(id,product_id,serial_code,code) VALUES ('u4',$1,'S4','1000002')`, [product])
+      .query(
+        `INSERT INTO inventory_units(id,product_id,serial_code,code) VALUES ('u4',$1,'S4','1000002')`,
+        [product],
+      )
       .catch((error) => error);
     expect(duplicate).toBeInstanceOf(DatabaseError);
     expect((duplicate as DatabaseError).code).toBe('23505');
@@ -45,12 +59,20 @@ describe('D1 database rules', () => {
 
   it('keeps the website price at the lowest sticker price in the store', async () => {
     const { db } = harness;
-    const price = async () => (await db.one<{ price_paise: number }>('SELECT price_paise FROM catalogue_products WHERE id=$1', [product]))!.price_paise;
+    const price = async () =>
+      (await db.one<{ price_paise: number }>(
+        'SELECT price_paise FROM catalogue_products WHERE id=$1',
+        [product],
+      ))!.price_paise;
     expect(await price()).toBe(99000);
-    await db.query(`UPDATE inventory_units SET state='sold', sold_price_paise=99000, sold_via='counter' WHERE id='u2'`);
+    await db.query(
+      `UPDATE inventory_units SET state='sold', sold_price_paise=99000, sold_via='counter' WHERE id='u2'`,
+    );
     expect(await price()).toBe(120000);
     await db.query(`UPDATE inventory_units SET state='available' WHERE id='u2'`);
-    const unit = await db.one<{ sold_price_paise: number | null }>(`SELECT sold_price_paise FROM inventory_units WHERE id='u2'`);
+    const unit = await db.one<{ sold_price_paise: number | null }>(
+      `SELECT sold_price_paise FROM inventory_units WHERE id='u2'`,
+    );
     expect(unit?.sold_price_paise).toBeNull();
     expect(await price()).toBe(99000);
   });
@@ -82,9 +104,14 @@ describe('D1 database rules', () => {
     await db.query(
       `INSERT INTO events(id,name,created_by,starts_on,ends_on) VALUES ('e2','Old','11111111-1111-4111-8111-111111111111','2026-12-30','2026-12-31')`,
     );
-    const rows = (await db.query('SELECT id,starts_on,ends_on,starts_at,ends_at FROM events ORDER BY id')).rows;
+    const rows = (
+      await db.query('SELECT id,starts_on,ends_on,starts_at,ends_at FROM events ORDER BY id')
+    ).rows;
     expect(rows[0]).toMatchObject({ starts_on: '2026-12-28', ends_on: '2026-12-29' });
-    expect(rows[1]).toMatchObject({ starts_at: '2026-12-29T18:30:00.000Z', ends_at: '2026-12-31T18:29:00.000Z' });
+    expect(rows[1]).toMatchObject({
+      starts_at: '2026-12-29T18:30:00.000Z',
+      ends_at: '2026-12-31T18:29:00.000Z',
+    });
   });
 
   it('numbers orders TK-YYYY-N', async () => {
@@ -93,15 +120,17 @@ describe('D1 database rules', () => {
       `INSERT INTO commerce_orders(id,channel,status,subtotal_paise,shipping_paise,discount_paise,tax_paise,total_paise)
        VALUES ('o1','offline','pending_payment',1,0,0,0,1)`,
     );
-    const row = await db.one<{ order_number: string }>(`SELECT order_number FROM commerce_orders WHERE id='o1'`);
+    const row = await db.one<{ order_number: string }>(
+      `SELECT order_number FROM commerce_orders WHERE id='o1'`,
+    );
     expect(row?.order_number).toMatch(/^TK-\d{4}-1001$/);
   });
 
   it('refuses to change protected records', async () => {
     const { db } = harness;
-    await db.query(
-      `INSERT INTO identity_audit_log(id,action,request_id) VALUES ('a1','test','r1')`,
-    ).catch(() => undefined);
+    await db
+      .query(`INSERT INTO identity_audit_log(id,action,request_id) VALUES ('a1','test','r1')`)
+      .catch(() => undefined);
     const error = await db.query(`DELETE FROM identity_audit_log`).catch((caught) => caught);
     const count = (await db.one<{ n: number }>('SELECT count(*) AS n FROM identity_audit_log'))!.n;
     if (count > 0) {

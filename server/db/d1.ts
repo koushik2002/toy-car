@@ -111,7 +111,10 @@ export function sql(text: string | TemplateStringsArray, ...rest: unknown[]): St
 
 /** Fails the batch with `rule` unless the previous write changed exactly `expected` rows. */
 export function assertChanges(expected: number, rule: string): Statement {
-  return { sql: 'INSERT INTO assert_ok(ok, code) SELECT changes() = ?1, ?2', params: [expected, rule] };
+  return {
+    sql: 'INSERT INTO assert_ok(ok, code) SELECT changes() = ?1, ?2',
+    params: [expected, rule],
+  };
 }
 
 /** Fails the batch with `rule` unless the previous write changed at least one row. */
@@ -125,7 +128,10 @@ export function assertChanged(rule: string): Statement {
  */
 export function assertThat(condition: string, params: unknown[], rule: string): Statement {
   const query = toSqlitePlaceholders(condition);
-  return { sql: `INSERT INTO assert_ok(ok, code) SELECT coalesce((${query}), 0), ?${params.length + 1}`, params: [...params, rule] };
+  return {
+    sql: `INSERT INTO assert_ok(ok, code) SELECT coalesce((${query}), 0), ?${params.length + 1}`,
+    params: [...params, rule],
+  };
 }
 
 // PostgreSQL's $1 placeholders → SQLite's ?1 (outside quoted strings and identifiers).
@@ -182,7 +188,8 @@ function fromSqliteRow(row: Row): Row {
   return row;
 }
 
-const constraintPattern = /(UNIQUE|FOREIGN KEY|CHECK|NOT NULL) constraint failed(?::\s*([^:]+?))?(?::\s*SQLITE_|$)/;
+const constraintPattern =
+  /(UNIQUE|FOREIGN KEY|CHECK|NOT NULL) constraint failed(?::\s*([^:]+?))?(?::\s*SQLITE_|$)/;
 
 export function translateError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
@@ -194,7 +201,14 @@ export function translateError(error: unknown): Error {
   if (constraint) {
     const kind = constraint[1];
     const detail = (constraint[2] ?? '').trim();
-    const code = kind === 'UNIQUE' ? '23505' : kind === 'FOREIGN KEY' ? '23503' : kind === 'CHECK' ? '23514' : '23502';
+    const code =
+      kind === 'UNIQUE'
+        ? '23505'
+        : kind === 'FOREIGN KEY'
+          ? '23503'
+          : kind === 'CHECK'
+            ? '23514'
+            : '23502';
     // "UNIQUE constraint failed: inventory_units.code, inventory_units.x" or "CHECK constraint failed: name"
     const columns = detail
       .split(',')
@@ -221,7 +235,9 @@ export class Db {
 
   private prepare(statement: Statement) {
     const prepared = this.d1.prepare(toSqlitePlaceholders(statement.sql));
-    return statement.params.length ? prepared.bind(...statement.params.map(toSqliteValue)) : prepared;
+    return statement.params.length
+      ? prepared.bind(...statement.params.map(toSqliteValue))
+      : prepared;
   }
 
   /** Runs one statement (it commits on its own). Same result shape as node-postgres. */
@@ -299,6 +315,7 @@ export const inJson = (parameter: number) => `(SELECT value FROM json_each(?${pa
 /** Splits rows into chunks so one statement stays under D1's 100 bound parameters. */
 export function chunk<T>(items: T[], size: number): T[][] {
   const chunks: T[][] = [];
-  for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
+  for (let index = 0; index < items.length; index += size)
+    chunks.push(items.slice(index, index + size));
   return chunks;
 }

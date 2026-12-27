@@ -21,7 +21,9 @@ export async function runScheduledJobs(db: Db, config: ServerConfig, now = new D
   const results = await Promise.allSettled(jobs.map(([, run]) => run()));
   results.forEach((result, index) => {
     if (result.status === 'rejected')
-      console.error(JSON.stringify({ level: 'error', job: jobs[index][0], msg: String(result.reason) }));
+      console.error(
+        JSON.stringify({ level: 'error', job: jobs[index][0], msg: String(result.reason) }),
+      );
   });
   return results;
 }

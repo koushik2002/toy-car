@@ -20,24 +20,24 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*"],
   },
   "vars": {
     "PUBLIC_WEB_URL": "https://staging.tinykars.com",
     "ALLOWED_ORIGINS": "https://staging.tinykars.com",
     // Cloudflare's CF-Connecting-IP identifies visitors; no other proxy sits in front.
-    "TRUST_PROXY_HOPS": "0"
+    "TRUST_PROXY_HOPS": "0",
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "tiny-kars-staging-d1",
       "database_id": "578535a3-bd7e-4f52-8eb9-70e27bd2839d",
-      "migrations_dir": "migrations"
-    }
+      "migrations_dir": "migrations",
+    },
   ],
   // Product photos: checked, turned upright and converted to WebP (replaces sharp).
   "images": { "binding": "IMAGES" },
   // Background jobs: emails, order confirmations, checkout expiry, event open/close.
-  "triggers": { "crons": ["* * * * *"] }
+  "triggers": { "crons": ["* * * * *"] },
 }

@@ -11,7 +11,11 @@ export interface StoredFile {
 }
 
 export interface FileStore {
-  put(key: string, bytes: Uint8Array, options: { contentType: string; cacheControl?: string }): Promise<void>;
+  put(
+    key: string,
+    bytes: Uint8Array,
+    options: { contentType: string; cacheControl?: string },
+  ): Promise<void>;
   get(key: string): Promise<StoredFile | null>;
   delete(key: string): Promise<void>;
 }
@@ -23,14 +27,19 @@ export interface R2BucketLike {
     value: ArrayBuffer | Uint8Array,
     options?: { httpMetadata?: { contentType?: string; cacheControl?: string } },
   ): Promise<unknown>;
-  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; httpMetadata?: { contentType?: string } } | null>;
+  get(key: string): Promise<{
+    arrayBuffer(): Promise<ArrayBuffer>;
+    httpMetadata?: { contentType?: string };
+  } | null>;
   delete(key: string): Promise<void>;
 }
 
 export function r2BindingStore(bucket: R2BucketLike): FileStore {
   return {
     async put(key, bytes, options) {
-      await bucket.put(key, bytes, { httpMetadata: { contentType: options.contentType, cacheControl: options.cacheControl } });
+      await bucket.put(key, bytes, {
+        httpMetadata: { contentType: options.contentType, cacheControl: options.cacheControl },
+      });
     },
     async get(key) {
       const object = await bucket.get(key);
@@ -46,7 +55,12 @@ export function r2BindingStore(bucket: R2BucketLike): FileStore {
   };
 }
 
-export function r2S3Store(settings: { endpoint: string; accessKeyId: string; secretAccessKey: string; bucket: string }): FileStore {
+export function r2S3Store(settings: {
+  endpoint: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  bucket: string;
+}): FileStore {
   const client = new AwsClient({
     accessKeyId: settings.accessKeyId,
     secretAccessKey: settings.secretAccessKey,
@@ -78,7 +92,8 @@ export function r2S3Store(settings: { endpoint: string; accessKeyId: string; sec
     },
     async delete(key) {
       const response = await client.fetch(objectUrl(key), { method: 'DELETE' });
-      if (!response.ok && response.status !== 404) throw new Error(`File storage delete failed (${response.status})`);
+      if (!response.ok && response.status !== 404)
+        throw new Error(`File storage delete failed (${response.status})`);
     },
   };
 }
