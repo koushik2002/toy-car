@@ -3284,6 +3284,200 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toBe(409);
   });
 
+  it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {
+    const password = 'bill edit password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { one: randomUUID(), two: randomUUID(), admin: randomUUID() };
+    const emails = {
+      one: `edit-one-${randomUUID()}@example.com`,
+      two: `edit-two-${randomUUID()}@example.com`,
+      admin: `edit-admin-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Edit One',$2,$7,'seller',now()),($3,'Edit Two',$4,$7,'seller',now()),
+             ($5,'Edit Admin',$6,$7,'admin',now())`,
+      [ids.one, emails.one, ids.two, emails.two, ids.admin, emails.admin, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), ids.admin],
+    );
+    // Earlier tests may have activated a tax rate; totals follow whatever is active.
+    const taxBps = (
+      await pool.query<{ default_tax_bps: number }>(
+        'SELECT default_tax_bps FROM billing_settings WHERE active',
+      )
+    ).rows[0].default_tax_bps;
+    const bulk = randomUUID();
+    const numbered = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
+       VALUES($1,$2,'Edit Bulk Car','Acme','Edit',10000,10000,5,now(),false),
+             ($3,$4,'Edit Numbered Car','Acme','Edit',50000,50000,1,now(),true)`,
+      [bulk, `EDIT-${randomUUID()}`, numbered, `EDIT-${randomUUID()}`],
+    );
+    const unitId = randomUUID();
+    await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+      unitId,
+      numbered,
+      `EDIT-UNIT-${randomUUID()}`,
+    ]);
+    const unitCode = (
+      await pool.query<{ code: string }>('SELECT code FROM inventory_units WHERE id=$1', [unitId])
+    ).rows[0].code;
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const one = await headersFor(emails.one);
+    const two = await headersFor(emails.two);
+    const admin = await headersFor(emails.admin);
+    const stock = async (id: string) =>
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [id])).rows[0]
+        .available as number;
+    const issued = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: one,
+      payload: {
+        channel: 'offline',
+        idempotencyKey: randomUUID(),
+        customerName: 'Walk-in customer',
+        paymentMethod: 'cash',
+        items: [
+          { productId: bulk, quantity: 2 },
+          { productId: numbered, quantity: 1, unitCodes: [unitCode] },
+        ],
+      },
+    });
+    expect(issued.statusCode, issued.body).toBe(201);
+    const original = issued.json().invoice as { id: string; invoice_number: string };
+    expect(await stock(bulk)).toBe(3);
+    expect(await stock(numbered)).toBe(0);
+    const view = (headers: Record<string, string>, id = original.id) =>
+      app.inject({ method: 'GET', url: `/api/billing/invoices/${id}`, headers });
+    expect((await view(one)).json()).toMatchObject({ canEdit: true });
+    expect((await view(admin)).json()).toMatchObject({ canEdit: true });
+
+    const replace = (headers: Record<string, string>, key = randomUUID()) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/billing/invoices/${original.id}/replace`,
+        headers,
+        payload: {
+          reason: 'Customer kept only one car',
+          idempotencyKey: key,
+          customerName: 'Walk-in customer',
+          paymentMethod: 'upi',
+          items: [{ productId: bulk, quantity: 1 }],
+        },
+      });
+    // Another seller cannot touch it; the issuing seller can, the same day.
+    expect((await replace(two)).statusCode).toBe(404);
+    const key = randomUUID();
+    const replaced = await replace(one, key);
+    expect(replaced.statusCode, replaced.body).toBe(201);
+    const replacement = replaced.json().invoice as Record<string, unknown>;
+    expect(replacement).toMatchObject({
+      replaces_invoice_id: original.id,
+      edit_reason: 'Customer kept only one car',
+      payment_method: 'upi',
+      total_paise: 10000 + Math.floor((10000 * taxBps) / 10000),
+      replaces: { id: original.id, number: original.invoice_number },
+    });
+    expect(replacement.invoice_number).not.toBe(original.invoice_number);
+    expect((await replace(one, key)).json().invoice.id).toBe(replacement.id);
+    // Stock: the original's two cars and the unit came back; the replacement took one car.
+    expect(await stock(bulk)).toBe(4);
+    expect(await stock(numbered)).toBe(1);
+    expect(
+      (await pool.query('SELECT state FROM inventory_units WHERE id=$1', [unitId])).rows[0].state,
+    ).toBe('available');
+    const before = (await view(one)).json();
+    expect(before.invoice).toMatchObject({
+      cancelled: true,
+      replaced_by: { id: replacement.id },
+    });
+    expect(before.canEdit).toBe(false);
+    expect((await replace(one)).json().error.code).toBe('INVOICE_CLOSED');
+    const jobs = await pool.query<{ correction_id: string | null }>(
+      'SELECT correction_id FROM billing_tally_jobs WHERE invoice_id=$1 ORDER BY created_at',
+      [original.id],
+    );
+    expect(jobs.rows.map((row) => row.correction_id === null)).toEqual([true, false]);
+
+    // An admin cancels the replacement the same day; its car goes back to the store.
+    const cancelled = await app.inject({
+      method: 'POST',
+      url: `/api/billing/invoices/${replacement.id}/cancel`,
+      headers: admin,
+      payload: { reason: 'Customer changed their mind' },
+    });
+    expect(cancelled.statusCode, cancelled.body).toBe(201);
+    expect(cancelled.json().invoice.cancelled).toBe(true);
+    expect(await stock(bulk)).toBe(5);
+    const lines = await pool.query<{ restocked_to: string; quantity: number }>(
+      `SELECT l.restocked_to,l.quantity FROM billing_correction_lines l
+         JOIN billing_invoice_corrections c ON c.id=l.correction_id WHERE c.invoice_id=$1`,
+      [replacement.id],
+    );
+    expect(lines.rows).toEqual([{ restocked_to: 'store', quantity: 1 }]);
+
+    // A cancelled event sale goes back to the stall while the event is open.
+    const eventId = randomUUID();
+    await pool.query(
+      `INSERT INTO events(id,name,starts_on,ends_on,status,created_by)
+       VALUES($1,'Edit Fair',current_date,current_date,'live',$2)`,
+      [eventId, ids.admin],
+    );
+    await pool.query('UPDATE catalogue_products SET available=available-2 WHERE id=$1', [bulk]);
+    await pool.query('INSERT INTO event_stock(event_id,product_id,quantity) VALUES($1,$2,2)', [
+      eventId,
+      bulk,
+    ]);
+    const stallSale = await app.inject({
+      method: 'POST',
+      url: '/api/billing/invoices',
+      headers: one,
+      payload: {
+        channel: 'offline',
+        idempotencyKey: randomUUID(),
+        customerName: 'Fair visitor',
+        paymentMethod: 'cash',
+        eventId,
+        items: [{ productId: bulk, quantity: 2 }],
+      },
+    });
+    expect(stallSale.statusCode, stallSale.body).toBe(201);
+    await app.inject({
+      method: 'POST',
+      url: `/api/billing/invoices/${stallSale.json().invoice.id}/cancel`,
+      headers: one,
+      payload: { reason: 'Wrong item scanned' },
+    });
+    expect(
+      (
+        await pool.query('SELECT quantity FROM event_stock WHERE event_id=$1 AND product_id=$2', [
+          eventId,
+          bulk,
+        ])
+      ).rows[0].quantity,
+    ).toBe(2);
+    expect(await stock(bulk)).toBe(3);
+  });
+
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',

@@ -608,6 +608,36 @@ test.describe('seller billing desk', () => {
     await expect(page.getByText('Paid by Cash')).toBeVisible();
     await expect(page.getByText('Paid by UPI · UPI-E2E')).toBeVisible();
   });
+
+  test('edits its own bill the same day: original cancelled, replacement tagged Edited', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    await page.goto('/admin/billing');
+    await page.evaluate(() => localStorage.removeItem('tinykars-bill-in-progress'));
+    await page.reload();
+    const scan = page.getByLabel(/Scan or search/);
+    for (let index = 0; index < 2; index += 1) {
+      await scan.fill('482916-P000001');
+      await scan.press('Enter');
+    }
+    await expect(page.getByLabel('Quantity of Blue Sports Car')).toHaveValue('2');
+    await page.getByRole('button', { name: /Generate bill/ }).click();
+    const original = page.getByRole('heading', { name: /^TK-\d{4}-\d{6}$/ });
+    await expect(original).toBeVisible();
+    const originalNumber = await original.innerText();
+    await page.getByRole('button', { name: 'Edit bill' }).click();
+    await expect(page.locator('.pos-editing')).toContainText(`Editing ${originalNumber}.`);
+    await expect(page.getByLabel('Quantity of Blue Sports Car')).toHaveValue('2');
+    await page.getByRole('button', { name: 'One fewer Blue Sports Car' }).click();
+    await page.getByLabel('Reason for the change').fill('Customer returned one car');
+    await page.getByRole('button', { name: /Generate the new bill/ }).click();
+    await expect(page.getByText(`Edited bill. Replaces`)).toBeVisible();
+    await expect(page.getByText('Edited', { exact: true })).toBeVisible();
+    await page.getByRole('link', { name: originalNumber }).click();
+    await expect(page.getByText('Replaced', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit bill' })).toHaveCount(0);
+  });
 });
 
 test.describe('phone layout', () => {

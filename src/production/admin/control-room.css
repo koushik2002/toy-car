@@ -1224,3 +1224,15 @@
 .purchase-actions {
   justify-content: flex-end;
 }
+.pos-editing {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid #ffd60a;
+  border-radius: 4px;
+  background: #2a2410;
+}
+.pos-editing p {
+  margin: 0;
+}

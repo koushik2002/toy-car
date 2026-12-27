@@ -171,6 +171,12 @@ export interface Invoice {
   customer_phone: string;
   customer_address: string;
   payment_method: string;
+  /** Set when this bill replaced an edited one, and the reason given. */
+  replaces?: { id: string; number: string } | null;
+  replaced_by?: { id: string; number: string } | null;
+  cancelled?: boolean;
+  edit_reason?: string;
+  event_id?: string | null;
   /** Each tender for counter bills; two or more when the bill was split. */
   payments?: { method: string; amount_paise: number; reference: string }[];
   note: string;
@@ -203,6 +209,8 @@ export interface Invoice {
     quantity: number;
     unit_price_paise: number;
     line_total_paise: number;
+    /** Serial labels of the numbered units sold on this line. */
+    serial_codes?: string[];
   }[];
 }
 

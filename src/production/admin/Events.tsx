@@ -43,7 +43,7 @@ type BoardRow = {
   writtenOff: number;
 };
 type Recent = {
-  kind: 'out' | 'back' | 'sold' | 'written_off';
+  kind: 'out' | 'back' | 'sold' | 'written_off' | 'returned';
   quantity: number;
   at: string;
   reason: string;
@@ -66,6 +66,7 @@ const kindWords = {
   back: 'Brought back',
   sold: 'Sold',
   written_off: 'Written off',
+  returned: 'Sale cancelled, back at the stall',
 } as const;
 const dates = (event: { startsOn: string; endsOn: string }) =>
   event.startsOn === event.endsOn ? event.startsOn : `${event.startsOn} → ${event.endsOn}`;

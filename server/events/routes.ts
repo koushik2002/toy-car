@@ -70,7 +70,7 @@ function exposeEvent(row: Record<string, unknown>) {
 }
 const eventSelect = `SELECT e.*,
     COALESCE((SELECT sum(quantity) FROM event_stock s WHERE s.event_id=e.id),0) AS at_stall,
-    COALESCE((SELECT sum(quantity) FROM event_movements m WHERE m.event_id=e.id AND m.kind='sold'),0) AS sold
+    COALESCE((SELECT sum(CASE m.kind WHEN 'sold' THEN quantity ELSE -quantity END) FROM event_movements m WHERE m.event_id=e.id AND m.kind IN ('sold','returned')),0) AS sold
    FROM events e`;
 
 /**
@@ -357,7 +357,7 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
             COALESCE(s.quantity,0) AS at_stall,
             COALESCE(sum(m.quantity) FILTER (WHERE m.kind='out'),0)::int AS taken,
             COALESCE(sum(m.quantity) FILTER (WHERE m.kind='back'),0)::int AS returned,
-            COALESCE(sum(m.quantity) FILTER (WHERE m.kind='sold'),0)::int AS sold,
+            (COALESCE(sum(m.quantity) FILTER (WHERE m.kind='sold'),0) - COALESCE(sum(m.quantity) FILTER (WHERE m.kind='returned'),0))::int AS sold,
             COALESCE(sum(m.quantity) FILTER (WHERE m.kind='written_off'),0)::int AS written_off
            FROM event_movements m
            JOIN catalogue_products p ON p.id=m.product_id

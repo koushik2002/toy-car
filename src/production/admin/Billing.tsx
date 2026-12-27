@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  Ban,
   Download,
   History,
   Minus,
   PauseCircle,
+  Pencil,
   Plus,
   Printer,
   ReceiptText,
@@ -31,6 +33,9 @@ type InvoiceSummary = {
   customer_name: string;
   total_paise: number;
   created_at: string;
+  replaces_invoice_id: string | null;
+  cancelled: boolean;
+  replaced: boolean;
 };
 type EligibleOrder = {
   id: string;
@@ -218,6 +223,107 @@ export function BillingPage() {
   // Kept for the whole bill so a double submit cannot issue two invoices.
   const [billKey, setBillKey] = useState(newKey);
 
+  // Editing an issued bill: the original is cancelled and replaced when the new bill is made.
+  const [params, setParams] = useSearchParams();
+  const editId = params.get('edit');
+  const [editing, setEditing] = useState<{ id: string; number: string } | null>(null);
+  const [editReason, setEditReason] = useState('');
+  useEffect(() => {
+    if (!editId || editing?.id === editId) return;
+    void loadForEdit(editId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editId]);
+
+  async function loadForEdit(id: string) {
+    try {
+      const view = await request<{
+        invoice: Invoice;
+        canEdit: boolean;
+        editBlockedReason: string | null;
+      }>(`/billing/invoices/${id}`);
+      if (!view.canEdit) {
+        setParams({}, { replace: true });
+        return say(false, view.editBlockedReason ?? 'This bill cannot be edited.');
+      }
+      const original = view.invoice;
+      const eventQuery = original.event_id ? `?event=${original.event_id}` : '';
+      if (original.event_id) setSellFrom(original.event_id);
+      const restored: Line[] = [];
+      for (const item of original.items) {
+        if (!item.product_id) {
+          restored.push({
+            ...customLine(),
+            name: item.name,
+            price: (item.unit_price_paise / 100).toFixed(2),
+            quantity: item.quantity,
+            hsn: item.hsn || '',
+          });
+          continue;
+        }
+        const found = await request<({ found: true } & ScanResult) | { found: false }>(
+          `/codes/${encodeURIComponent(item.sku)}${eventQuery}`,
+        );
+        if (!found.found) continue;
+        const scanned = found.product as PosProductWithEvent;
+        // What this bill holds goes back to stock when it is cancelled, so it can be kept.
+        const atHand =
+          (original.event_id ? (scanned.eventQuantity ?? 0) : scanned.available) + item.quantity;
+        const unitCodes: string[] = [];
+        for (const serial of item.serial_codes ?? []) {
+          const unit = await request<({ found: true } & ScanResult) | { found: false }>(
+            `/codes/${encodeURIComponent(serial)}`,
+          );
+          if (unit.found && unit.unit) unitCodes.push(unit.unit.code);
+        }
+        restored.push({
+          key: newKey(),
+          product: { ...scanned, available: atHand },
+          custom: false,
+          name: '',
+          price: '',
+          quantity: item.quantity,
+          hsn: item.hsn || '',
+          unitCodes,
+        });
+      }
+      commit(restored);
+      setCustomer({
+        name: original.customer_name,
+        phone: original.customer_phone,
+        email: original.customer_email,
+        address: original.customer_address,
+      });
+      setMoreCustomer(Boolean(original.customer_email || original.customer_address));
+      const tenders = original.payments ?? [];
+      if (tenders.length > 1) {
+        setSplit(true);
+        setTenders(
+          tenders.map((tender) => ({
+            key: newKey(),
+            method: tender.method,
+            amount: (tender.amount_paise / 100).toFixed(2),
+            reference: tender.reference,
+          })),
+        );
+      } else {
+        setSplit(false);
+        setPayment(tenders[0]?.method ?? (original.payment_method || 'cash'));
+      }
+      setShipping((original.shipping_paise / 100).toFixed(2));
+      setDiscount((original.discount_paise / 100).toFixed(2));
+      setNote(original.note);
+      setHeld(null);
+      setBillKey(newKey());
+      setEditing({ id: original.id, number: original.invoice_number });
+      say(
+        true,
+        `Editing ${original.invoice_number}. Change what you need, give a reason, then generate the new bill.`,
+      );
+    } catch (reason) {
+      say(false, `The bill could not be opened for editing: ${(reason as Error).message}`);
+    }
+  }
+
   const commit = (next: Line[]) => {
     linesRef.current = next;
     setLines(next);
@@ -379,6 +485,9 @@ export function BillingPage() {
     setTenders(twoTenders());
     setTendered('');
     setHeld(null);
+    setEditing(null);
+    setEditReason('');
+    if (params.get('edit')) setParams({}, { replace: true });
     localStorage.removeItem(autosaveKey);
     setShipping('0');
     setDiscount('0');
@@ -588,6 +697,10 @@ export function BillingPage() {
       setError('Give each custom item a name and a price.');
       return;
     }
+    if (editing && editReason.trim().length < 3) {
+      setError('Say why the bill is being edited.');
+      return;
+    }
     if (split && splitPaid !== totals.total) {
       setError(
         `The payments add up to ${money(splitPaid)} but the total is ${money(totals.total)}.`,
@@ -596,50 +709,64 @@ export function BillingPage() {
     }
     setBusy(true);
     try {
-      const result = await mutate<{ invoice: { id: string } }>(
-        '/billing/invoices',
-        {
-          channel: 'offline',
-          customerName: customer.name.trim() || 'Walk-in customer',
-          customerPhone: customer.phone.trim(),
-          customerEmail: customer.email.trim(),
-          customerAddress: customer.address.trim(),
-          ...(split
+      const bill = {
+        customerName: customer.name.trim() || 'Walk-in customer',
+        customerPhone: customer.phone.trim(),
+        customerEmail: customer.email.trim(),
+        customerAddress: customer.address.trim(),
+        ...(split
+          ? {
+              payments: tenders
+                .filter((tender) => rupeesToPaise(tender.amount) > 0)
+                .map((tender) => ({
+                  method: tender.method,
+                  amountPaise: rupeesToPaise(tender.amount),
+                  ...(tender.reference.trim() ? { reference: tender.reference.trim() } : {}),
+                })),
+            }
+          : { paymentMethod: payment }),
+        note: note.trim(),
+        shippingPaise: totals.shippingPaise,
+        ...(manager && totals.discountPaise ? { discountPaise: totals.discountPaise } : {}),
+        items: current.map((line) =>
+          line.custom
             ? {
-                payments: tenders
-                  .filter((tender) => rupeesToPaise(tender.amount) > 0)
-                  .map((tender) => ({
-                    method: tender.method,
-                    amountPaise: rupeesToPaise(tender.amount),
-                    ...(tender.reference.trim() ? { reference: tender.reference.trim() } : {}),
-                  })),
+                name: line.name.trim(),
+                unitPricePaise: rupeesToPaise(line.price),
+                quantity: line.quantity,
+                ...(line.hsn ? { hsn: line.hsn } : {}),
               }
-            : { paymentMethod: payment }),
-          ...(held ? { draftId: held.id } : {}),
-          ...(sellFrom ? { eventId: sellFrom } : {}),
-          note: note.trim(),
-          shippingPaise: totals.shippingPaise,
-          ...(manager && totals.discountPaise ? { discountPaise: totals.discountPaise } : {}),
-          items: current.map((line) =>
-            line.custom
-              ? {
-                  name: line.name.trim(),
-                  unitPricePaise: rupeesToPaise(line.price),
-                  quantity: line.quantity,
-                  ...(line.hsn ? { hsn: line.hsn } : {}),
-                }
-              : {
-                  productId: line.product!.id,
-                  quantity: line.quantity,
-                  ...(line.unitCodes.length ? { unitCodes: line.unitCodes } : {}),
-                  ...(line.hsn ? { hsn: line.hsn } : {}),
-                },
-          ),
-          idempotencyKey: billKey,
-        },
-        csrfToken,
+            : {
+                productId: line.product!.id,
+                quantity: line.quantity,
+                ...(line.unitCodes.length ? { unitCodes: line.unitCodes } : {}),
+                ...(line.hsn ? { hsn: line.hsn } : {}),
+              },
+        ),
+        idempotencyKey: billKey,
+      };
+      const result = editing
+        ? await mutate<{ invoice: { id: string; invoice_number: string } }>(
+            `/billing/invoices/${editing.id}/replace`,
+            { ...bill, reason: editReason.trim() },
+            csrfToken,
+          )
+        : await mutate<{ invoice: { id: string; invoice_number: string } }>(
+            '/billing/invoices',
+            {
+              ...bill,
+              channel: 'offline',
+              ...(held ? { draftId: held.id } : {}),
+              ...(sellFrom ? { eventId: sellFrom } : {}),
+            },
+            csrfToken,
+          );
+      ui.toast(
+        editing
+          ? `${editing.number} cancelled and replaced by ${result.invoice.invoice_number}.`
+          : 'Bill generated. Stock updated.',
       );
-      ui.toast('Bill generated. Stock updated.');
+      setEditing(null);
       localStorage.removeItem(autosaveKey);
       setBillKey(newKey());
       navigate(`/admin/billing/invoices/${result.invoice.id}`);
@@ -734,6 +861,27 @@ export function BillingPage() {
         <form ref={formRef} onSubmit={generate}>
           <div className="billing-workspace">
             <section className="panel pos-main">
+              {editing && (
+                <div className="pos-editing" role="status">
+                  <p>
+                    <b>Editing {editing.number}.</b> When you generate, it is cancelled by a credit
+                    note and a new bill is issued. Its items count as back in stock.
+                  </p>
+                  <label>
+                    Reason for the change
+                    <input
+                      value={editReason}
+                      maxLength={500}
+                      required
+                      placeholder="e.g. Customer returned one car"
+                      onChange={(event) => setEditReason(event.target.value)}
+                    />
+                  </label>
+                  <button type="button" className="link-button" onClick={reset}>
+                    Stop editing
+                  </button>
+                </div>
+              )}
               <div className="pos-scan">
                 <label htmlFor="pos-scan-input">
                   Scan or search <kbd>F2</kbd>
@@ -1237,7 +1385,9 @@ export function BillingPage() {
                 </p>
               )}
               <button className="btn btn-primary full" disabled={busy}>
-                <ReceiptText size={18} /> {busy ? 'Issuing…' : 'Generate bill'} <kbd>F12</kbd>
+                <ReceiptText size={18} />{' '}
+                {busy ? 'Issuing…' : editing ? 'Generate the new bill' : 'Generate bill'}{' '}
+                <kbd>F12</kbd>
               </button>
               <p className="muted">
                 Prices and stock are checked again when the bill is issued. Catalogue items reduce
@@ -1364,6 +1514,12 @@ export function BillingPage() {
                         <Link to={`/admin/billing/invoices/${invoice.id}`}>
                           {invoice.invoice_number}
                         </Link>
+                        {invoice.replaces_invoice_id && <small>Edited</small>}
+                        {invoice.replaced ? (
+                          <small>Replaced</small>
+                        ) : (
+                          invoice.cancelled && <small>Cancelled</small>
+                        )}
                       </td>
                       <td>{invoice.customer_name}</td>
                       <td>
@@ -1509,17 +1665,48 @@ function BillingSettingsPanel({ onActivated }: { onActivated: () => void }) {
 
 export function InvoicePage() {
   const { id } = useParams();
-  const { manager } = useRole();
-  const invoice = useResource<{ invoice: Invoice }>(id ? `/billing/invoices/${id}` : null);
+  const ui = useUI();
+  const navigate = useNavigate();
+  const { manager, csrfToken } = useRole();
+  const invoice = useResource<{
+    invoice: Invoice;
+    canEdit: boolean;
+    editBlockedReason: string | null;
+  }>(id ? `/billing/invoices/${id}` : null);
+  const [cancelling, setCancelling] = useState(false);
   if (invoice.loading) return <PageLoading label="Loading invoice…" />;
   if (invoice.error || !invoice.data)
     return (
       <ErrorPanel error={invoice.error || new Error('Invoice not found.')} retry={invoice.reload} />
     );
   const value = invoice.data.invoice;
+  const closed = value.cancelled || !!value.replaced_by;
   return (
     <div className="billing-page">
-      <PageHeading title={value.invoice_number} kicker="TINY KARS / ISSUED BILL" />
+      <PageHeading title={value.invoice_number} kicker="TINY KARS / ISSUED BILL">
+        {value.replaces && <Badge status="pending" label="Edited" />}
+        {value.replaced_by ? (
+          <Badge status="draft" label="Replaced" />
+        ) : (
+          value.cancelled && <Badge status="failed" label="Cancelled" />
+        )}
+      </PageHeading>
+      {value.replaces && (
+        <p className="notice">
+          Edited bill. Replaces{' '}
+          <Link to={`/admin/billing/invoices/${value.replaces.id}`}>{value.replaces.number}</Link>
+          {value.edit_reason ? `: ${value.edit_reason}` : '.'}
+        </p>
+      )}
+      {value.replaced_by && (
+        <p className="notice">
+          This bill was edited and replaced by{' '}
+          <Link to={`/admin/billing/invoices/${value.replaced_by.id}`}>
+            {value.replaced_by.number}
+          </Link>
+          . It stays on record, cancelled by a credit note.
+        </p>
+      )}
       <div className="billing-actions">
         <Link className="btn" to="/admin/billing">
           <ArrowLeft size={16} /> Billing desk
@@ -1532,6 +1719,16 @@ export function InvoicePage() {
         <button className="btn btn-primary" onClick={() => window.print()}>
           <Printer size={17} /> Print / Save PDF
         </button>
+        {invoice.data.canEdit && (
+          <>
+            <button className="btn" onClick={() => navigate(`/admin/billing?edit=${value.id}`)}>
+              <Pencil size={16} /> Edit bill
+            </button>
+            <button className="btn" onClick={() => setCancelling(true)}>
+              <Ban size={16} /> Cancel bill
+            </button>
+          </>
+        )}
         <a
           className="btn"
           href={`${apiBase}/billing/invoices/${value.id}/download`}
@@ -1543,8 +1740,12 @@ export function InvoicePage() {
       <div className="notice">
         <ReceiptText size={18} />
         <span>
-          Issued {dateTime(value.created_at)} IST. Issued bills cannot be changed. Use your
-          browser’s print dialog to print or save as PDF.
+          Issued {dateTime(value.created_at)} IST.{' '}
+          {closed
+            ? 'This bill is closed.'
+            : invoice.data.canEdit
+              ? 'Editing keeps this bill on record: it is cancelled by a credit note and a new bill is issued.'
+              : (invoice.data.editBlockedReason ?? 'Issued bills cannot be changed.')}
         </span>
       </div>
       <InvoiceDocument invoice={value} className="invoice-only bill-screen-preview" />
@@ -1570,7 +1771,45 @@ export function InvoicePage() {
           </div>
         </section>
       )}
-      {manager && id && <InvoiceCorrectionForm invoiceId={id} onSaved={invoice.reload} />}
+      {manager && id && !closed && (
+        <InvoiceCorrectionForm invoiceId={id} onSaved={invoice.reload} />
+      )}
+      {cancelling && (
+        <Modal title={`Cancel ${value.invoice_number}`} onClose={() => setCancelling(false)}>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const reason = String(new FormData(event.currentTarget).get('reason') || '').trim();
+              void ui
+                .run(
+                  () => mutate(`/billing/invoices/${value.id}/cancel`, { reason }, csrfToken),
+                  'Bill cancelled. Its items are back in stock.',
+                )
+                .then((ok) => {
+                  if (ok) {
+                    setCancelling(false);
+                    invoice.reload();
+                  }
+                });
+            }}
+          >
+            <p className="muted">
+              A credit note cancels the full bill and its items go back into stock. The bill itself
+              stays on record. Refund the customer the way they paid.
+            </p>
+            <label>
+              Reason
+              <input name="reason" required minLength={3} maxLength={500} />
+            </label>
+            <div className="cr-editor-actions">
+              <button type="button" className="btn" onClick={() => setCancelling(false)}>
+                Keep the bill
+              </button>
+              <button className="btn btn-primary">Cancel bill</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }
