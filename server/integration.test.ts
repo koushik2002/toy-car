@@ -3123,6 +3123,167 @@ suite('production catalogue and identity against PostgreSQL', () => {
     expect(audit.rows[0].n).toBe(8);
   });
 
+  it('posts supplier purchases into stock with moving-average cost, reverses and edits them', async () => {
+    const password = 'purchase password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), seller: randomUUID() };
+    const emails = {
+      admin: `buy-admin-${randomUUID()}@example.com`,
+      seller: `buy-seller-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Buy Admin',$2,$5,'admin',now()),($3,'Buy Seller',$4,$5,'seller',now())`,
+      [ids.admin, emails.admin, ids.seller, emails.seller, hash],
+    );
+    const bulk = randomUUID();
+    const numbered = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,serial_tracking)
+       VALUES($1,$2,'Bought Bulk Car','Acme','Buying',30000,30000,0,false),
+             ($3,$4,'Bought Numbered Car','Acme','Buying',90000,90000,0,true)`,
+      [bulk, `BUY-${randomUUID()}`, numbered, `BUY-${randomUUID()}`],
+    );
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const seller = await headersFor(emails.seller);
+    const call = (
+      method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+      url: string,
+      payload?: Record<string, unknown>,
+    ) => app.inject({ method, url, headers: admin, ...(payload ? { payload } : {}) });
+    const stock = async (id: string) =>
+      (
+        await pool.query<{ available: number; avg_cost_paise: number | null }>(
+          'SELECT available,avg_cost_paise FROM catalogue_products WHERE id=$1',
+          [id],
+        )
+      ).rows[0];
+
+    const supplier = await call('POST', '/api/admin/suppliers', {
+      name: `Diecast Traders ${randomUUID().slice(0, 6)}`,
+    });
+    expect(supplier.statusCode).toBe(201);
+    const supplierId = supplier.json().supplier.id as string;
+    expect(
+      (await call('POST', '/api/admin/suppliers', { name: supplier.json().supplier.name }))
+        .statusCode,
+    ).toBe(409);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/admin/purchases', headers: seller }))
+        .statusCode,
+    ).toBe(403);
+
+    // A draft is editable; posting adds stock, creates numbered units and sets the cost.
+    const draft = await call('POST', '/api/admin/purchases', {
+      supplierId,
+      supplierInvoiceNo: 'DT-881',
+      lines: [
+        { productId: bulk, quantity: 12, unitCostPaise: 10000 },
+        { productId: numbered, quantity: 2, unitCostPaise: 50000 },
+      ],
+    });
+    expect(draft.statusCode, draft.body).toBe(201);
+    const first = draft.json().receipt as { id: string; version: number; receiptNumber: string };
+    expect(first.receiptNumber).toMatch(/^PR-\d{4}-\d{5}$/);
+    const edited = await call('PUT', `/api/admin/purchases/${first.id}`, {
+      supplierId,
+      version: first.version,
+      lines: [
+        { productId: bulk, quantity: 10, unitCostPaise: 10000 },
+        { productId: numbered, quantity: 2, unitCostPaise: 50000 },
+      ],
+    });
+    expect(edited.json().receipt).toMatchObject({ units: 12, totalCostPaise: 200000 });
+    const posted = await call('POST', `/api/admin/purchases/${first.id}/post`, {
+      version: edited.json().receipt.version,
+    });
+    expect(posted.statusCode, posted.body).toBe(200);
+    expect(posted.json().receipt.status).toBe('posted');
+    expect(await stock(bulk)).toEqual({ available: 10, avg_cost_paise: 10000 });
+    expect(await stock(numbered)).toEqual({ available: 2, avg_cost_paise: 50000 });
+    const units = await pool.query<{ code: string }>(
+      'SELECT code FROM inventory_units WHERE purchase_receipt_id=$1',
+      [first.id],
+    );
+    expect(units.rows.map((row) => row.code).every((code) => /^[1-9]\d{6}$/.test(code))).toBe(true);
+    expect(units.rowCount).toBe(2);
+    // Posted purchases never change in place.
+    expect(
+      (
+        await call('PUT', `/api/admin/purchases/${first.id}`, {
+          supplierId,
+          lines: [{ productId: bulk, quantity: 1, unitCostPaise: 1 }],
+        })
+      ).statusCode,
+    ).toBe(409);
+    await expect(
+      pool.query('UPDATE purchase_receipt_lines SET quantity=1 WHERE receipt_id=$1', [first.id]),
+    ).rejects.toThrow('immutable');
+
+    // A dearer second purchase moves the average; reversing it restores the first cost.
+    const second = await call('POST', '/api/admin/purchases', {
+      supplierId,
+      lines: [{ productId: bulk, quantity: 10, unitCostPaise: 20000 }],
+    });
+    await call('POST', `/api/admin/purchases/${second.json().receipt.id}/post`, {
+      version: second.json().receipt.version,
+    });
+    expect(await stock(bulk)).toEqual({ available: 20, avg_cost_paise: 15000 });
+    const reversed = await call(
+      'POST',
+      `/api/admin/purchases/${second.json().receipt.id}/reverse`,
+      {
+        reason: 'Wrong supplier invoice',
+      },
+    );
+    expect(reversed.json().receipt.status).toBe('reversed');
+    expect(await stock(bulk)).toEqual({ available: 10, avg_cost_paise: 10000 });
+
+    // "Edit" of a posted purchase reverses it and opens a copy that replaces it.
+    const copy = await call('POST', `/api/admin/purchases/${first.id}/edit`, {
+      reason: 'Quantity miscounted',
+    });
+    expect(copy.statusCode, copy.body).toBe(201);
+    expect(copy.json().receipt).toMatchObject({
+      status: 'draft',
+      replacesNumber: first.receiptNumber,
+      units: 12,
+    });
+    expect(await stock(bulk)).toMatchObject({ available: 0 });
+    expect(await stock(numbered)).toMatchObject({ available: 0 });
+    const original = (await call('GET', `/api/admin/purchases/${first.id}`)).json().receipt;
+    expect(original).toMatchObject({
+      status: 'reversed',
+      replacedByNumber: copy.json().receipt.receiptNumber,
+    });
+
+    // Stock that was already sold cannot be "un-purchased".
+    await call('POST', `/api/admin/purchases/${copy.json().receipt.id}/post`, {
+      version: copy.json().receipt.version,
+    });
+    await pool.query('UPDATE catalogue_products SET available=3 WHERE id=$1', [bulk]);
+    const refused = await call('POST', `/api/admin/purchases/${copy.json().receipt.id}/reverse`, {
+      reason: 'Too late',
+    });
+    expect(refused.json().error.code).toBe('PURCHASE_STOCK_SOLD');
+    expect(
+      (await call('DELETE', `/api/admin/purchases/${copy.json().receipt.id}`)).statusCode,
+    ).toBe(409);
+  });
+
   it('sends an opted-in WhatsApp confirmation through the approved template contract', async () => {
     const customer = await pool.query<{ id: string }>(
       'SELECT id FROM identity_users WHERE email=$1',

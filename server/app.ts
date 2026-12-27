@@ -19,6 +19,7 @@ import { registerCodeRoutes } from './catalogue/codes.js';
 import { registerCatalogueGridRoutes } from './catalogue/grid.js';
 import { registerBillingDraftRoutes } from './billing/drafts.js';
 import { registerEventRoutes } from './events/routes.js';
+import { registerPurchaseRoutes } from './purchases/routes.js';
 import { registerBillingRoutes } from './billing/routes.js';
 import { registerStorefrontRoutes } from './commerce/storefront.js';
 import { registerOperationsRoutes } from './commerce/operations.js';
@@ -219,6 +220,7 @@ export async function createApp(
   await registerCatalogueGridRoutes(app, pool, identity);
   await registerBillingDraftRoutes(app, pool, identity);
   await registerEventRoutes(app, pool, identity);
+  await registerPurchaseRoutes(app, pool, identity);
   await registerRazorpayWebhook(app, pool, config, dependencies.razorpayTransport);
   return app;
 }

@@ -687,3 +687,40 @@ test.describe('events', () => {
     await expect(page.getByText(`At event · ${name}`)).toHaveCount(0);
   });
 });
+
+test.describe('purchases', () => {
+  test.use({ storageState: authFile('admin') });
+
+  test('records a supplier purchase pasted from Excel and adds it to stock', async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const product = await findProduct(page, 'Datsun 510');
+    const before = (
+      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
+        product: { code: string; available: number };
+      }
+    ).product;
+    await page.goto('/admin/purchases/new');
+    await page.getByRole('button', { name: /^New$/ }).click();
+    const supplier = page.getByRole('dialog', { name: 'New supplier' });
+    await supplier.getByLabel('Supplier name').fill(`E2E Supplier ${unique()}`);
+    await supplier.getByRole('button', { name: 'Add supplier' }).click();
+    await expect(supplier).toBeHidden();
+    await page.getByRole('button', { name: 'Paste from Excel' }).click();
+    const paste = page.getByRole('dialog', { name: 'Paste items from Excel' });
+    await paste.getByLabel('Rows').fill(`code\tqty\tcost\n${before.code}\t3\t99.50`);
+    await paste.getByRole('button', { name: 'Add rows' }).click();
+    await expect(page.getByLabel('Quantity of Datsun 510')).toHaveValue('3');
+    await expect(page.getByLabel('Unit cost of Datsun 510')).toHaveValue('99.50');
+    await page.getByRole('button', { name: 'Save to stock' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Add 3 to stock' }).click();
+    await expect(page.getByText('In stock', { exact: true })).toBeVisible();
+    const after = (
+      (await (await page.request.get(`/api/admin/products/${product.id}`)).json()) as {
+        product: { available: number };
+      }
+    ).product;
+    expect(after.available).toBe(before.available + 3);
+  });
+});

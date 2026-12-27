@@ -41,6 +41,7 @@ export type GridRow = {
   lowStockThreshold: number;
   rare: boolean;
   offer: string | null;
+  avgCostPaise: number | null;
   published: boolean;
   serialTracking: boolean;
   requiresReview: boolean;
@@ -350,6 +351,35 @@ export function CatalogueGrid({
         cellEditorParams: { min: 0, precision: 2 },
         cellClassRules,
         tooltipValueGetter: errorTip,
+      },
+      {
+        field: 'avgCostPaise',
+        headerName: 'Avg cost ₹',
+        width: 110,
+        type: 'rightAligned',
+        filter: 'agNumberColumnFilter',
+        valueGetter: (params) =>
+          params.data?.avgCostPaise === null || !params.data
+            ? null
+            : params.data.avgCostPaise / 100,
+        valueFormatter: (params) => (params.value === null ? '—' : money(params.value * 100)),
+        tooltipValueGetter: () => 'Moving average of what you paid, from saved purchases.',
+      },
+      {
+        colId: 'margin',
+        headerName: 'Margin',
+        width: 90,
+        type: 'rightAligned',
+        filter: 'agNumberColumnFilter',
+        valueGetter: (params) =>
+          params.data && params.data.avgCostPaise !== null && params.data.pricePaise > 0
+            ? Math.round(
+                ((params.data.pricePaise - params.data.avgCostPaise) / params.data.pricePaise) *
+                  100,
+              )
+            : null,
+        valueFormatter: (params) => (params.value === null ? '—' : `${params.value}%`),
+        cellClass: (params) => (params.value !== null && params.value < 0 ? 'cell-low' : ''),
       },
       {
         field: 'available',

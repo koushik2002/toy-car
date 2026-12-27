@@ -111,6 +111,7 @@ export function gridRow(row: Record<string, unknown>) {
     lowStockThreshold: row.low_stock_threshold,
     rare: row.rare,
     offer: row.offer,
+    avgCostPaise: row.avg_cost_paise ?? null,
     published: row.published_at !== null,
     serialTracking: row.serial_tracking,
     requiresReview: row.requires_review,
@@ -120,7 +121,7 @@ export function gridRow(row: Record<string, unknown>) {
 }
 const gridColumns = `p.id,p.version,p.code,p.sku,p.name,p.brand,p.series,p.category_id,c.name AS category_name,
   p.manufacture_year,p.scale,p.condition,p.price_paise,p.mrp_paise,p.available,p.low_stock_threshold,
-  p.rare,p.offer,p.published_at,p.serial_tracking,p.requires_review,p.updated_at,
+  p.rare,p.offer,p.published_at,p.serial_tracking,p.requires_review,p.updated_at,p.avg_cost_paise,
   (SELECT url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY slot LIMIT 1) AS image`;
 
 async function loadRow(db: Pool | PoolClient, id: string) {

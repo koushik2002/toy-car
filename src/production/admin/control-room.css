@@ -1198,3 +1198,29 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Purchases. */
+.purchase-supplier {
+  display: flex;
+  gap: 8px;
+}
+.purchase-supplier select {
+  flex: 1;
+}
+.purchase-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.purchase-add .search-input {
+  flex: 1;
+  min-width: 220px;
+  max-width: none;
+}
+.purchase-number {
+  width: 110px;
+}
+.purchase-actions {
+  justify-content: flex-end;
+}
