@@ -42,39 +42,86 @@ const migrations = [
   new URL('./catalogue/010_piece_skus.sql', import.meta.url),
 ];
 
+async function applyMigrations(client: pg.PoolClient, atomic = false) {
+  await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    name text PRIMARY KEY, checksum char(64) NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  for (const source of migrations) {
+    const name = fileURLToPath(source).split('/').slice(-2).join('/');
+    const sql = await readFile(source, 'utf8');
+    const checksum = createHash('sha256').update(sql).digest('hex');
+    const prior = await client.query<{ checksum: string }>(
+      'SELECT checksum FROM schema_migrations WHERE name=$1',
+      [name],
+    );
+    if (prior.rowCount) {
+      if (prior.rows[0].checksum !== checksum)
+        throw new Error(`Migration changed after application: ${name}`);
+      continue;
+    }
+    if (!atomic) await client.query('BEGIN');
+    try {
+      await client.query(sql);
+      await client.query('INSERT INTO schema_migrations (name,checksum) VALUES ($1,$2)', [
+        name,
+        checksum,
+      ]);
+      if (!atomic) await client.query('COMMIT');
+    } catch (error) {
+      if (!atomic) await client.query('ROLLBACK');
+      throw new Error(`Migration failed: ${name}`, { cause: error });
+    }
+  }
+}
+
+// One-time staging cutover for PR #3. The legacy branch used billing_events and
+// an incompatible migration chain. Preserve the entire old schema and restore
+// login identities and compatible shop settings in the same transaction.
+async function recoverLegacyStaging(client: pg.PoolClient) {
+  if (process.env.PUBLIC_WEB_URL !== 'https://staging.tinykars.com') return false;
+  const legacy = await client.query(`SELECT to_regclass('public.schema_migrations') AS history`);
+  if (!legacy.rows[0].history) return false;
+  const marker = await client.query(`SELECT name FROM public.schema_migrations
+    WHERE name='billing/004_events.sql'`);
+  if (!marker.rowCount) return false;
+
+  await client.query('BEGIN');
+  try {
+    await client.query('ALTER SCHEMA public RENAME TO tinykars_legacy_staging_20261227');
+    await client.query('CREATE SCHEMA public');
+    await client.query('SET LOCAL search_path TO public');
+    await applyMigrations(client, true);
+    await client.query(`INSERT INTO identity_users
+      (id,name,email,password_hash,role,email_verified_at,disabled_at,auth_version,created_at,updated_at,phone)
+      SELECT id,name,email,password_hash,role,email_verified_at,disabled_at,auth_version,created_at,updated_at,phone
+      FROM tinykars_legacy_staging_20261227.identity_users`);
+    await client.query(`INSERT INTO identity_mfa (user_id,secret_ciphertext,last_counter,created_at)
+      SELECT user_id,secret_ciphertext,last_counter,created_at
+      FROM tinykars_legacy_staging_20261227.identity_mfa`);
+    await client.query(`INSERT INTO billing_settings
+      (id,legal_name,gstin,invoice_prefix,default_tax_bps,active,created_by,created_at,activated_at)
+      SELECT id,legal_name,gstin,invoice_prefix,default_tax_bps,active,created_by,created_at,activated_at
+      FROM tinykars_legacy_staging_20261227.billing_settings`);
+    await client.query(`INSERT INTO commerce_shipping_policies
+      (id,mode,base_paise,free_above_paise,postcode_rates,active,created_by,created_at,activated_at)
+      SELECT id,mode,base_paise,free_above_paise,postcode_rates,active,created_by,created_at,activated_at
+      FROM tinykars_legacy_staging_20261227.commerce_shipping_policies`);
+    await client.query('COMMIT');
+    console.info('Legacy staging schema archived; new schema and existing accounts are ready.');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw new Error('Legacy staging schema cutover failed; original schema retained', {
+      cause: error,
+    });
+  }
+}
+
 export async function migrate(pool: pg.Pool) {
   const client = await pool.connect();
   try {
     await client.query('SELECT pg_advisory_lock(98701027)');
-    await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
-      name text PRIMARY KEY, checksum char(64) NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
-    )`);
-    for (const source of migrations) {
-      const name = fileURLToPath(source).split('/').slice(-2).join('/');
-      const sql = await readFile(source, 'utf8');
-      const checksum = createHash('sha256').update(sql).digest('hex');
-      const prior = await client.query<{ checksum: string }>(
-        'SELECT checksum FROM schema_migrations WHERE name=$1',
-        [name],
-      );
-      if (prior.rowCount) {
-        if (prior.rows[0].checksum !== checksum)
-          throw new Error(`Migration changed after application: ${name}`);
-        continue;
-      }
-      await client.query('BEGIN');
-      try {
-        await client.query(sql);
-        await client.query('INSERT INTO schema_migrations (name,checksum) VALUES ($1,$2)', [
-          name,
-          checksum,
-        ]);
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      }
-    }
+    if (!(await recoverLegacyStaging(client))) await applyMigrations(client);
   } finally {
     await client.query('SELECT pg_advisory_unlock(98701027)');
     client.release();
