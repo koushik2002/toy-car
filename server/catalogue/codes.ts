@@ -1,5 +1,5 @@
-import type { FastifyInstance } from 'fastify';
-import type { Pool, PoolClient } from 'pg';
+import type { Db } from '../db/d1.js';
+import type { FastifyInstance } from '../http/framework.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 
@@ -51,7 +51,7 @@ export const normaliseCode = (raw: string) => raw.trim().toUpperCase();
 
 /** Resolves any scanned code (7-digit code, SKU or older serial) to its product or unit. */
 export async function resolveCode(
-  db: Pool | PoolClient,
+  db: Pick<Db, 'query'>,
   raw: string,
   eventId?: string,
 ): Promise<ScannedCode | null> {
@@ -65,14 +65,14 @@ export async function resolveCode(
         u.code AS unit_code,u.serial_code,u.state,u.sold_at,u.event_id,ue.name AS event_name,
         u.sticker_price_paise,u.pieces_total,u.pieces_left,
         COALESCE(o.order_number,u.sale_reference) AS sold_on,
-        (SELECT quantity FROM event_stock es WHERE es.product_id=p.id AND es.event_id=$2::uuid) AS event_quantity,
+        (SELECT quantity FROM event_stock es WHERE es.product_id=p.id AND es.event_id=$2) AS event_quantity,
         (SELECT e.name FROM event_stock es JOIN events e ON e.id=es.event_id
           WHERE es.product_id=p.id AND es.quantity>0 AND e.status<>'closed' ORDER BY e.starts_on LIMIT 1) AS at_event
        FROM catalogue_codes c
        JOIN catalogue_products p ON p.id=c.product_id
        LEFT JOIN inventory_units u ON u.id=c.unit_id
        LEFT JOIN events ue ON ue.id=u.event_id
-       LEFT JOIN commerce_orders o ON o.id::text=u.sale_reference
+       LEFT JOIN commerce_orders o ON o.id=u.sale_reference
       WHERE c.code=$1`,
     [code, eventId ?? null],
   );
@@ -92,8 +92,8 @@ export async function resolveCode(
       pricePaise: row.price_paise as number,
       mrpPaise: row.mrp_paise as number,
       available: row.available as number,
-      onSale: row.on_sale as boolean,
-      serialTracking: row.serial_tracking as boolean,
+      onSale: Boolean(row.on_sale),
+      serialTracking: Boolean(row.serial_tracking),
       image: (row.image as string | null) ?? null,
       ...(eventId ? { eventQuantity: (row.event_quantity as number | null) ?? 0 } : {}),
       atEvent: (row.at_event as string | null) ?? null,
@@ -104,7 +104,8 @@ export async function resolveCode(
           code: row.unit_code as string,
           serialCode: row.serial_code as string,
           state: row.state as UnitState,
-          soldAt: (row.sold_at as Date | null)?.toISOString() ?? null,
+          // Stored as ISO-8601 UTC text, the same string the API returned before.
+          soldAt: (row.sold_at as string | null) ?? null,
           soldOn: (row.sold_on as string | null) ?? null,
           eventId: (row.event_id as string | null) ?? null,
           eventName: (row.event_name as string | null) ?? null,
@@ -116,7 +117,7 @@ export async function resolveCode(
   };
 }
 
-export async function registerCodeRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+export async function registerCodeRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   app.get<{ Params: { code: string }; Querystring: { event?: string } }>(
     '/api/codes/:code',
     {

@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import bwipjs from 'bwip-js';
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { Pool, PoolClient } from 'pg';
+import {
+  assertChanges,
+  BusinessRuleError,
+  chunk,
+  DatabaseError,
+  nowIso,
+  type Db,
+  type Statement,
+} from '../db/d1.js';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { product, productColumns } from './routes.js';
@@ -68,34 +76,59 @@ const fields: Record<string, string> = {
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
 }
-async function tx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const result = await fn(client);
-    await client.query('COMMIT');
-    return result;
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
+/** How many times a read → decide → batch workflow is retried when a concurrent write wins. */
+const attempts = 5;
+
+/**
+ * Runs a read → decide → batch workflow again when its batch failed one of the in-batch checks
+ * named in `rules` (a concurrent request changed what was read). The next run reads the new
+ * state, so it either succeeds or returns the same answer the request would get afterwards.
+ */
+export async function retryOnRace<T>(work: () => Promise<T>, rules: string[]): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (
+        attempt >= attempts ||
+        !(error instanceof BusinessRuleError) ||
+        !rules.includes(error.rule)
+      )
+        throw error;
+    }
   }
 }
+
+/**
+ * The audit-log INSERT as a statement, so callers can put it in the same atomic batch as the
+ * change it records (an audited change and its audit entry commit together or not at all).
+ */
+export function auditStatement(
+  request: { id: string },
+  action: string,
+  userId: string,
+  entityId: string,
+  metadata: Record<string, unknown> = {},
+): Statement {
+  return {
+    sql: 'INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata) VALUES ($1,$2,$3,$4,$5,$6)',
+    params: [randomUUID(), userId, action, entityId, request.id, JSON.stringify(metadata)],
+  };
+}
+
+/** Writes one audit entry on its own. Inside a workflow, prefer auditStatement() in its batch. */
 export async function audit(
-  client: Pick<PoolClient, 'query'>,
-  request: FastifyRequest,
+  client: Pick<Db, 'query'>,
+  request: { id: string },
   action: string,
   userId: string,
   entityId: string,
   metadata: Record<string, unknown> = {},
 ) {
-  await client.query(
-    'INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata) VALUES ($1,$2,$3,$4,$5,$6)',
-    [randomUUID(), userId, action, entityId, request.id, JSON.stringify(metadata)],
-  );
+  const statement = auditStatement(request, action, userId, entityId, metadata);
+  await client.query(statement.sql, statement.params);
 }
-async function loadProduct(pool: Pool, id: string) {
+async function loadProduct(pool: Db, id: string) {
   const result = await pool.query<Record<string, unknown>>(
     `SELECT ${productColumns} FROM catalogue_products p WHERE p.id=$1`,
     [id],
@@ -111,7 +144,7 @@ async function loadProduct(pool: Pool, id: string) {
 
 export async function registerAdminCatalogueRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  pool: Db,
   auth: IdentityConfig,
 ) {
   const roles = ['admin', 'super_admin'] as const;
@@ -146,7 +179,7 @@ export async function registerAdminCatalogueRoutes(
     if (query.q?.trim()) {
       values.push(`%${query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
       where.push(
-        `(p.name ILIKE $${values.length} ESCAPE '\\' OR p.sku ILIKE $${values.length} ESCAPE '\\' OR p.brand ILIKE $${values.length} ESCAPE '\\' OR p.code ILIKE $${values.length} ESCAPE '\\')`,
+        `(p.name LIKE $${values.length} ESCAPE '\\' OR p.sku LIKE $${values.length} ESCAPE '\\' OR p.brand LIKE $${values.length} ESCAPE '\\' OR p.code LIKE $${values.length} ESCAPE '\\')`,
       );
     }
     if (query.brand) {
@@ -177,8 +210,8 @@ export async function registerAdminCatalogueRoutes(
       if (!(await requireIdentityRole(pool, request, reply, auth, [...roles]))) return reply;
       const { limit = 30, offset = 0 } = request.query;
       const { values, where } = adminFilter(request.query);
-      const count = await pool.query<{ total: string }>(
-        `SELECT count(*)::text AS total FROM catalogue_products p ${where}`,
+      const count = await pool.query<{ total: number }>(
+        `SELECT count(*) AS total FROM catalogue_products p ${where}`,
         values,
       );
       const result = await pool.query<Record<string, unknown>>(
@@ -305,21 +338,22 @@ export async function registerAdminCatalogueRoutes(
         );
       if (b.mrpPaise < b.pricePaise)
         return fail(reply, 400, 'INVALID_PRICE', 'MRP cannot be lower than the selling price.');
-      let item: string;
+      const id = randomUUID();
       try {
-        item = await tx(pool, async (client) => {
-          const id = randomUUID();
-          let sku: string;
-          if (b.sku) {
-            await ensureSeriesPrefix(client, b.brand, b.series);
-            sku = b.sku.toUpperCase();
-          } else sku = await nextProductCode(client, b.brand, b.series);
-          await client.query(
-            `INSERT INTO catalogue_products(id,sku,name,brand,series,manufacture_year,scale,condition,
+        // Codes are taken first (each commits on its own, like a sequence); the product and its
+        // audit entry are then written together in one atomic batch.
+        let sku: string;
+        if (b.sku) {
+          await ensureSeriesPrefix(pool, b.brand, b.series);
+          sku = b.sku.toUpperCase();
+        } else sku = await nextProductCode(pool, b.brand, b.series);
+        await pool.batch([
+          {
+            sql: `INSERT INTO catalogue_products(id,sku,name,brand,series,manufacture_year,scale,condition,
         price_paise,mrp_paise,rare,description,offer,variant_group,variant_label,serial_tracking,
         low_stock_threshold)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
-            [
+            params: [
               id,
               sku,
               b.name.trim(),
@@ -338,16 +372,15 @@ export async function registerAdminCatalogueRoutes(
               b.serialTracking || false,
               b.lowStockThreshold ?? 3,
             ],
-          );
-          await audit(client, request, 'product.created', session.user.id, id);
-          return id;
-        });
+          },
+          auditStatement(request, 'product.created', session.user.id, id),
+        ]);
       } catch (error) {
-        if ((error as { code?: string }).code === '23505')
+        if (error instanceof DatabaseError && error.code === '23505')
           return fail(reply, 409, 'SKU_CONFLICT', 'This product code is already in use.');
         throw error;
       }
-      return reply.code(201).send({ product: await loadProduct(pool, item) });
+      return reply.code(201).send({ product: await loadProduct(pool, id) });
     },
   );
 
@@ -368,19 +401,23 @@ export async function registerAdminCatalogueRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
-      const result = await tx(pool, async (client) => {
-        const row = await client.query<{
+      // Read → decide → one batch whose UPDATE only matches the row as it was read (same version,
+      // and no stock if serial tracking changes); a concurrent change makes it retry from the top.
+      const result = await retryOnRace(async () => {
+        const row = await pool.query<{
           available: number;
           serial_tracking: boolean;
           price_paise: number;
           mrp_paise: number;
           series: string;
           brand: string;
+          version: number;
         }>(
-          'SELECT available,serial_tracking,price_paise,mrp_paise,series,brand FROM catalogue_products WHERE id=$1 FOR UPDATE',
+          'SELECT available,serial_tracking,price_paise,mrp_paise,series,brand,version FROM catalogue_products WHERE id=$1',
           [request.params.id],
         );
         if (!row.rowCount) return 'missing';
+        const { version, ...before } = row.rows[0];
         if (
           request.body.series !== undefined &&
           seriesKey(request.body.brand || row.rows[0].brand, request.body.series) !==
@@ -393,32 +430,31 @@ export async function registerAdminCatalogueRoutes(
             seriesKey(row.rows[0].brand, row.rows[0].series)
         )
           return 'series';
-        if (
+        const trackingChanges =
           request.body.serialTracking !== undefined &&
-          request.body.serialTracking !== row.rows[0].serial_tracking &&
-          row.rows[0].available > 0
-        )
-          return 'stock';
+          request.body.serialTracking !== row.rows[0].serial_tracking;
+        if (trackingChanges && row.rows[0].available > 0) return 'stock';
         const price = request.body.pricePaise ?? row.rows[0].price_paise;
         const mrp = request.body.mrpPaise ?? row.rows[0].mrp_paise;
         if (mrp < price) return 'price';
         const entries = Object.entries(request.body).filter(([key]) => fields[key]);
         const values = entries.map(([, value]) => value);
-        const setters = entries.map(([key], index) => `${fields[key]}=$${index + 2}`);
-        await client.query(
-          `UPDATE catalogue_products SET ${setters.join(',')},version=version+1,updated_at=now() WHERE id=$1`,
-          [request.params.id, ...values],
-        );
-        if (request.body.name?.trim())
-          await client.query('UPDATE catalogue_products SET requires_review=false WHERE id=$1', [
-            request.params.id,
-          ]);
-        await audit(client, request, 'product.updated', session.user.id, request.params.id, {
-          before: row.rows[0],
-          changes: request.body,
-        });
+        const setters = entries.map(([key], index) => `${fields[key]}=$${index + 4}`);
+        if (request.body.name?.trim()) setters.push('requires_review=0');
+        await pool.batch([
+          {
+            sql: `UPDATE catalogue_products SET ${setters.join(',')},version=version+1,updated_at=$3
+                   WHERE id=$1 AND version=$2${trackingChanges ? ' AND available=0' : ''}`,
+            params: [request.params.id, version, nowIso(), ...values],
+          },
+          assertChanges(1, 'PRODUCT_CHANGED'),
+          auditStatement(request, 'product.updated', session.user.id, request.params.id, {
+            before,
+            changes: request.body,
+          }),
+        ]);
         return 'ok';
-      });
+      }, ['PRODUCT_CHANGED']);
       if (result === 'missing') return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
       if (result === 'stock')
         return fail(
@@ -446,25 +482,31 @@ export async function registerAdminCatalogueRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
-      const result = await tx(pool, async (client) => {
-        const rows = await client.query<{ requires_review: boolean }>(
-          'SELECT requires_review FROM catalogue_products WHERE id=$1 FOR UPDATE',
+      const result = await retryOnRace(async () => {
+        const rows = await pool.query<{ requires_review: boolean; images: number }>(
+          `SELECT requires_review,
+             (SELECT count(*) FROM catalogue_product_images WHERE product_id=p.id) AS images
+             FROM catalogue_products p WHERE id=$1`,
           [request.params.id],
         );
         if (!rows.rowCount) return 'missing';
         if (rows.rows[0].requires_review) return 'review';
-        const media = await client.query<{ count: string }>(
-          'SELECT count(*)::text AS count FROM catalogue_product_images WHERE product_id=$1',
-          [request.params.id],
-        );
-        if (Number(media.rows[0].count) < 5) return 'images';
-        await client.query(
-          'UPDATE catalogue_products SET published_at=COALESCE(published_at,now()),updated_at=now() WHERE id=$1',
-          [request.params.id],
-        );
-        await audit(client, request, 'product.published', session.user.id, request.params.id);
+        if (Number(rows.rows[0].images) < 5) return 'images';
+        // The conditions are checked again in the UPDATE itself, so an image removed or a review
+        // flag set in the meantime stops the publish.
+        const now = nowIso();
+        await pool.batch([
+          {
+            sql: `UPDATE catalogue_products SET published_at=COALESCE(published_at,$2),updated_at=$2
+                   WHERE id=$1 AND requires_review=0
+                     AND (SELECT count(*) FROM catalogue_product_images WHERE product_id=$1)>=5`,
+            params: [request.params.id, now],
+          },
+          assertChanges(1, 'PUBLISH_CONDITIONS_CHANGED'),
+          auditStatement(request, 'product.published', session.user.id, request.params.id),
+        ]);
         return 'ok';
-      });
+      }, ['PUBLISH_CONDITIONS_CHANGED']);
       if (result === 'missing') return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
       if (result === 'images')
         return fail(
@@ -490,15 +532,21 @@ export async function registerAdminCatalogueRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
-      const updated = await tx(pool, async (client) => {
-        const result = await client.query(
-          'UPDATE catalogue_products SET published_at=NULL,updated_at=now() WHERE id=$1 RETURNING id',
-          [request.params.id],
-        );
-        if (result.rowCount)
-          await audit(client, request, 'product.archived', session.user.id, request.params.id);
-        return !!result.rowCount;
-      });
+      let updated = true;
+      try {
+        await pool.batch([
+          {
+            sql: 'UPDATE catalogue_products SET published_at=NULL,updated_at=$2 WHERE id=$1',
+            params: [request.params.id, nowIso()],
+          },
+          assertChanges(1, 'PRODUCT_NOT_FOUND'),
+          auditStatement(request, 'product.archived', session.user.id, request.params.id),
+        ]);
+      } catch (error) {
+        if (!(error instanceof BusinessRuleError && error.rule === 'PRODUCT_NOT_FOUND'))
+          throw error;
+        updated = false;
+      }
       return updated
         ? { product: await loadProduct(pool, request.params.id) }
         : fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
@@ -612,18 +660,24 @@ export async function registerAdminCatalogueRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, [...roles]);
       if (!session) return reply;
       const { delta, reason, idempotencyKey } = request.body;
-      const result = await tx(pool, async (client) => {
-        const row = await client.query<{
+      type Outcome =
+        | { kind: 'missing' | 'stock' | 'series' | 'conflict' }
+        | { kind: 'existing' | 'created'; movementId: string; available: number };
+      // Read → decide → one batch. The batch only applies if the stock count is still the one
+      // read (so after_available is exact) and every piece taken out is still in the store; the
+      // UNIQUE idempotency key stops a duplicate request. Any of these makes the whole batch roll
+      // back and the workflow run again against the new state.
+      const result = await retryOnRace<Outcome>(async () => {
+        const row = await pool.query<{
           available: number;
           serial_tracking: boolean;
           series: string;
           brand: string;
-        }>(
-          'SELECT available,serial_tracking,series,brand FROM catalogue_products WHERE id=$1 FOR UPDATE',
-          [request.params.id],
-        );
+        }>('SELECT available,serial_tracking,series,brand FROM catalogue_products WHERE id=$1', [
+          request.params.id,
+        ]);
         if (!row.rowCount) return { kind: 'missing' };
-        const previous = await client.query<{
+        const previous = await pool.query<{
           id: string;
           product_id: string;
           delta: number;
@@ -645,53 +699,77 @@ export async function registerAdminCatalogueRoutes(
             : { kind: 'conflict' };
         const available = row.rows[0].available + delta;
         if (available < 0) return { kind: 'stock' };
+        const statements: Statement[] = [];
         if (row.rows[0].serial_tracking && delta < 0) {
-          const units = await client.query<{ id: string }>(
+          const units = await pool.query<{ id: string }>(
             `SELECT id FROM inventory_units WHERE product_id=$1 AND state='available' AND event_id IS NULL
-          ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $2`,
+          ORDER BY created_at,id LIMIT $2`,
             [request.params.id, -delta],
           );
           if (units.rows.length !== -delta) return { kind: 'stock' };
-          await client.query(
-            "UPDATE inventory_units SET state='quarantine' WHERE id=ANY($1::uuid[])",
-            [units.rows.map((unit) => unit.id)],
+          const ids = units.rows.map((unit) => unit.id);
+          statements.push(
+            {
+              sql: `UPDATE inventory_units SET state='quarantine'
+                     WHERE id IN (SELECT value FROM json_each($1)) AND state='available' AND event_id IS NULL`,
+              params: [ids],
+            },
+            assertChanges(ids.length, 'UNIT_UNAVAILABLE'),
           );
         }
         if (row.rows[0].serial_tracking && delta > 0) {
           if (!row.rows[0].series.trim()) return { kind: 'series' };
-          const codes = await nextUnitCodes(client, row.rows[0].brand, row.rows[0].series, delta);
-          for (const code of codes)
-            await client.query(
-              'INSERT INTO inventory_units(id,product_id,serial_code) VALUES ($1,$2,$3)',
-              [randomUUID(), request.params.id, code],
-            );
+          const codes = await nextUnitCodes(pool, row.rows[0].brand, row.rows[0].series, delta);
+          // The 7-digit SKU of each piece is assigned by the inventory_unit_codes trigger.
+          for (const group of chunk(codes, 30))
+            statements.push({
+              sql: `INSERT INTO inventory_units(id,product_id,serial_code) VALUES ${group
+                .map((_, index) => `($${index * 3 + 1},$${index * 3 + 2},$${index * 3 + 3})`)
+                .join(',')}`,
+              params: group.flatMap((code) => [randomUUID(), request.params.id, code]),
+            });
         }
-        await client.query(
-          'UPDATE catalogue_products SET available=$2,updated_at=now() WHERE id=$1',
-          [request.params.id, available],
-        );
         const movementId = randomUUID();
-        await client.query(
-          `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
+        statements.push(
+          {
+            sql: 'UPDATE catalogue_products SET available=$2,updated_at=$4 WHERE id=$1 AND available=$3',
+            params: [request.params.id, available, row.rows[0].available, nowIso()],
+          },
+          assertChanges(1, 'STOCK_CHANGED'),
+          {
+            sql: `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [
-            movementId,
-            request.params.id,
+            params: [
+              movementId,
+              request.params.id,
+              delta,
+              available,
+              reason.trim(),
+              idempotencyKey,
+              session.user.id,
+            ],
+          },
+          auditStatement(request, 'inventory.adjusted', session.user.id, request.params.id, {
+            beforeAvailable: row.rows[0].available,
+            afterAvailable: available,
             delta,
-            available,
-            reason.trim(),
-            idempotencyKey,
-            session.user.id,
-          ],
+            reason: reason.trim(),
+          }),
         );
-        await audit(client, request, 'inventory.adjusted', session.user.id, request.params.id, {
-          beforeAvailable: row.rows[0].available,
-          afterAvailable: available,
-          delta,
-          reason: reason.trim(),
-        });
+        try {
+          await pool.batch(statements);
+        } catch (error) {
+          // The same key won a race: run again, which finds and returns the first result.
+          if (
+            error instanceof DatabaseError &&
+            error.code === '23505' &&
+            error.columns.includes('source_key')
+          )
+            throw new BusinessRuleError('DUPLICATE_REQUEST');
+          throw error;
+        }
         return { kind: 'created', movementId, available };
-      });
+      }, ['STOCK_CHANGED', 'UNIT_UNAVAILABLE', 'DUPLICATE_REQUEST']);
       if (result.kind === 'missing')
         return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
       if (result.kind === 'stock')

@@ -1,23 +1,21 @@
 // Catalogue, products, grid, stock sheet and labels (D1)
 // Ported from server/integration.test.ts (PostgreSQL) to run against a local D1 database in
 // Miniflare. Each file gets a fresh database with every migration applied.
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.js';
-import { decryptPayload, hashToken } from './identity/security.js';
+import { hashToken } from './identity/security.js';
 import { hashPassword } from './identity/passwords.js';
-import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import type { ServerConfig } from './config.js';
 import type { Db } from './db/d1.js';
-import { r2BindingStore, type R2BucketLike } from './platform/files.js';
+import { r2BindingStore, type FileStore, type R2BucketLike } from './platform/files.js';
+import type { ImageInfo, ImageProcessor } from './platform/images.js';
 import { createTestDatabase } from './test-support/d1.js';
-import { registerRazorpayWebhook } from './commerce/webhook.js';
-import { sendOrderConfirmations } from './commerce/notification-worker.js';
-import { expirePendingCheckouts } from './commerce/checkout.js';
 
 // D1 serialises writes but requests still interleave, so these run truly at the same time.
 const simultaneously = <T>(tasks: (() => Promise<T>)[]): Promise<T[]> =>
   Promise.all(tasks.map((task) => task()));
+const now = () => new Date().toISOString();
 
 describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
   const config: ServerConfig = {
@@ -31,14 +29,39 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
   let harness: Awaited<ReturnType<typeof createTestDatabase>>;
   let pool: Db;
   let app: Awaited<ReturnType<typeof createApp>>;
+  let files: FileStore;
   const origin = { origin: config.allowedOrigins[0] };
-  const email = `buyer-${randomUUID()}@example.com`;
 
   beforeAll(async () => {
     harness = await createTestDatabase();
     pool = harness.db;
-    app = await createApp(pool, config, { files: r2BindingStore(harness.env.FILES as R2BucketLike) });
+    files = r2BindingStore((harness.env as unknown as { FILES: R2BucketLike }).FILES);
+    // No image processor here: uploads answer MEDIA_NOT_CONFIGURED until one is given.
+    app = await createApp(pool, config, { files });
   }, 60000);
+
+  /** A signed-in staff member of the given role, as request headers. */
+  const signIn = async (role: 'admin' | 'super_admin' | 'seller', label: string = role) => {
+    const password = `${label} password ${randomUUID()}`;
+    const userEmail = `${label}-${randomUUID()}@example.com`;
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,$2,$3,$4,$5,$6)`,
+      [randomUUID(), `Test ${label}`, userEmail, await hashPassword(password), role, now()],
+    );
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: origin,
+      payload: { email: userEmail, password },
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    return {
+      ...origin,
+      cookie: String(login.headers['set-cookie']).split(';')[0],
+      'x-csrf-token': login.json().csrfToken as string,
+    };
+  };
   afterAll(async () => {
     await app?.close();
     await harness?.dispose();
@@ -50,12 +73,12 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     const readerId = randomUUID();
     const readerToken = randomBytes(32).toString('base64url');
     await pool.query(
-      `INSERT INTO identity_users(id,name,email,password_hash,email_verified_at) VALUES($1,'Reader',$2,'unused',now())`,
-      [readerId, `reader-${readerId}@example.com`],
+      `INSERT INTO identity_users(id,name,email,password_hash,email_verified_at) VALUES($1,'Reader',$2,'unused',$3)`,
+      [readerId, `reader-${readerId}@example.com`, now()],
     );
     await pool.query(
-      `INSERT INTO identity_sessions(token_hash,user_id,auth_version,role_at_issue,expires_at) VALUES($1,$2,1,'customer',now()+interval '1 hour')`,
-      [hashToken(readerToken), readerId],
+      `INSERT INTO identity_sessions(token_hash,user_id,auth_version,role_at_issue,expires_at) VALUES($1,$2,1,'customer',$3)`,
+      [hashToken(readerToken), readerId, new Date(Date.now() + 3600_000).toISOString()],
     );
     const headers = { cookie: `tk_session=${readerToken}` };
     const visible = randomUUID();
@@ -66,12 +89,12 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
         (id,sku,name,brand,series,manufacture_year,scale,condition,price_paise,mrp_paise,
          available,rare,offer,popularity_score,published_at)
       VALUES ($1,'TK-101','Blue Sports Car','Acme','Road',2025,'1:64','Mint',129900,149900,
-              2,true,'QA Deal',99,now()),
+              2,1,'QA Deal',99,$4),
              ($2,'TK-103','Budget Sports Car','Other','Track',2024,'1:43','New',89900,99900,
-              1,false,NULL,1,now()),
+              1,0,NULL,1,$4),
              ($3,'TK-102','Secret Draft','Acme','Road',2025,'1:64','New',90000,90000,
-              1,false,NULL,0,NULL)`,
-      [visible, secondVisible, draft],
+              1,0,NULL,0,NULL)`,
+      [visible, secondVisible, draft, now()],
     );
     await pool.query(
       `INSERT INTO catalogue_product_images(product_id,slot,url,alt) VALUES ($1,1,'https://example.com/one.jpg','Front'),($1,5,'https://example.com/five.jpg','Back')`,
@@ -139,8 +162,8 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-      VALUES($1,'Catalogue Admin',$2,$3,'super_admin',now())`,
-      [id, adminEmail, await argon2.hash(password, { type: argon2.argon2id })],
+      VALUES($1,'Catalogue Admin',$2,$3,'super_admin',$4)`,
+      [id, adminEmail, await hashPassword(password), now()],
     );
     const login = await app.inject({
       method: 'POST',
@@ -279,40 +302,90 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
       ).statusCode,
     ).toBe(503);
 
-    const send = vi.spyOn(S3Client.prototype, 'send').mockImplementation(async () => ({}) as never);
-    const mediaApp = await createApp(pool, {
-      ...config,
-      mediaPublicBaseUrl: 'https://cdn.example.com',
-      r2Endpoint: 'https://r2.example.com',
-      r2AccessKeyId: 'test',
-      r2SecretAccessKey: 'test-secret',
-      r2Bucket: 'catalogue',
-    });
+    // Cloudflare Images is replaced by a fake that reports what a real photo would and records
+    // what it was asked to do; files go to the local R2 bucket.
+    let reported: ImageInfo = { format: 'png', width: 400, height: 400 };
+    const conversions: { maxSide: number; quality: number }[] = [];
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]);
+    const images: ImageProcessor = {
+      info: async () => reported,
+      toWebp: async (_bytes, options) => {
+        conversions.push(options);
+        return webp;
+      },
+    };
+    const cdn = 'https://cdn.example.com';
+    const mediaApp = await createApp(
+      pool,
+      { ...config, mediaPublicBaseUrl: cdn },
+      { files, images },
+    );
+    const upload = (slot: number) => {
+      const boundary = `----tinykars-${randomUUID()}`;
+      const body = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="car.png"\r\nContent-Type: image/png\r\n\r\n`,
+        ),
+        randomBytes(2048),
+        Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]);
+      return mediaApp.inject({
+        method: 'PUT',
+        url: `/api/admin/products/${productId}/images/${slot}`,
+        headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: body,
+      });
+    };
+    const keyOf = (url: string) => url.slice(cdn.length + 1);
     try {
-      const png = await sharp({
-        create: { width: 400, height: 400, channels: 3, background: '#dd0000' },
-      })
-        .png()
-        .toBuffer();
+      // Too small, or a format that is not allowed: refused before anything is stored.
+      reported = { format: 'png', width: 200, height: 400 };
+      expect((await upload(1)).json().error.code).toBe('INVALID_IMAGE');
+      reported = { format: 'gif', width: 400, height: 400 };
+      expect((await upload(1)).json().error.code).toBe('INVALID_IMAGE');
+      reported = { format: 'png', width: 400, height: 400 };
+      const urls: string[] = [];
       for (const slot of [1, 2, 3, 4, 5]) {
-        const boundary = `----tinykars-${randomUUID()}`;
-        const upload = Buffer.concat([
-          Buffer.from(
-            `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="car.png"\r\nContent-Type: image/png\r\n\r\n`,
-          ),
-          png,
-          Buffer.from(`\r\n--${boundary}--\r\n`),
-        ]);
-        const response = await mediaApp.inject({
-          method: 'PUT',
-          url: `/api/admin/products/${productId}/images/${slot}`,
-          headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
-          payload: upload,
-        });
-        expect(response.statusCode).toBe(201);
+        const response = await upload(slot);
+        expect(response.statusCode, response.body).toBe(201);
         expect(response.json().image.url).toContain('.webp');
+        urls.push(response.json().image.url);
       }
-      expect(send.mock.calls.some((call) => call[0] instanceof PutObjectCommand)).toBe(true);
+      expect(
+        conversions.every((options) => options.maxSide === 1600 && options.quality === 82),
+      ).toBe(true);
+      const stored = await files.get(keyOf(urls[0]));
+      expect(stored?.contentType).toBe('image/webp');
+      expect([...stored!.bytes]).toEqual([...webp]);
+      // Replacing a photo stores the new file and removes the old one.
+      const replaced = await upload(1);
+      expect(replaced.statusCode).toBe(201);
+      expect(await files.get(keyOf(urls[0]))).toBeNull();
+      expect(await files.get(keyOf(replaced.json().image.url))).not.toBeNull();
+      expect(
+        (
+          await pool.query(
+            'SELECT url FROM catalogue_product_images WHERE product_id=$1 AND slot=1',
+            [productId],
+          )
+        ).rows[0].url,
+      ).toBe(replaced.json().image.url);
+      // Two uploads to one slot at once: both succeed, the slot holds one of them, and only
+      // that file is left in storage (each replaced file is removed exactly once).
+      const racing = await simultaneously([() => upload(2), () => upload(2)]);
+      expect(racing.map((response) => response.statusCode)).toEqual([201, 201]);
+      const slot2 = (
+        await pool.query<{ url: string }>(
+          'SELECT url FROM catalogue_product_images WHERE product_id=$1 AND slot=2',
+          [productId],
+        )
+      ).rows[0].url;
+      const kept = racing.map((response) => response.json().image.url as string);
+      expect(kept).toContain(slot2);
+      expect(await files.get(keyOf(urls[1]))).toBeNull();
+      for (const url of kept)
+        if (url === slot2) expect(await files.get(keyOf(url))).not.toBeNull();
+        else expect(await files.get(keyOf(url))).toBeNull();
       expect(
         (
           await mediaApp.inject({
@@ -328,13 +401,12 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
       ).toBe(200);
     } finally {
       await mediaApp.close();
-      send.mockRestore();
     }
   });
 
   it('saves Excel-style grid edits row by row with version checks, audit and SKU aliases', async () => {
     const password = 'catalogue grid password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { owner: randomUUID(), admin: randomUUID(), seller: randomUUID() };
     const emails = {
       owner: `grid-owner-${randomUUID()}@example.com`,
@@ -343,8 +415,8 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Grid Owner',$2,$7,'super_admin',now()),($3,'Grid Admin',$4,$7,'admin',now()),
-             ($5,'Grid Seller',$6,$7,'seller',now())`,
+       VALUES($1,'Grid Owner',$2,$7,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Grid Admin',$4,$7,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             ($5,'Grid Seller',$6,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ids.owner, emails.owner, ids.admin, emails.admin, ids.seller, emails.seller, hash],
     );
     const headersFor = async (email: string) => {
@@ -448,8 +520,8 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     expect(results[2].errors).toHaveProperty('pricePaise');
     expect(results[3].errors).toHaveProperty('available');
     const audits = await pool.query<{ field: string }>(
-      `SELECT metadata->>'field' AS field FROM identity_audit_log
-        WHERE action='product.cell_updated' AND metadata->>'batchId'=$1 ORDER BY metadata->>'field'`,
+      `SELECT json_extract(metadata,'$.field') AS field FROM identity_audit_log
+        WHERE action='product.cell_updated' AND json_extract(metadata,'$.batchId')=$1 ORDER BY field`,
       [batchId],
     );
     expect(audits.rows.map((row) => row.field)).toEqual(['categoryId', 'offer', 'pricePaise']);
@@ -489,7 +561,7 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
 
   it('keeps one stock sheet row per SKU with purchase, sticker and sold price and profit', async () => {
     const password = 'stock sheet password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), owner: randomUUID(), seller: randomUUID() };
     const emails = {
       admin: `sheet-admin-${randomUUID()}@example.com`,
@@ -498,14 +570,14 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Sheet Admin',$2,$7,'admin',now()),($3,'Sheet Owner',$4,$7,'super_admin',now()),
-             ($5,'Sheet Seller',$6,$7,'seller',now())`,
+       VALUES($1,'Sheet Admin',$2,$7,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Sheet Owner',$4,$7,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             ($5,'Sheet Seller',$6,$7,'seller',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ids.admin, emails.admin, ids.owner, emails.owner, ids.seller, emails.seller, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
-        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+       SELECT $1,'Tiny Kars','TK',0,1,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active=1)`,
       [randomUUID(), ids.admin],
     );
     const headersFor = async (email: string) => {
@@ -539,9 +611,10 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     });
     expect(saved.statusCode, saved.body).toBe(201);
     const [first, second] = saved.json().receipt.pieces as { code: string; productId: string }[];
-    await pool.query('UPDATE catalogue_products SET published_at=now() WHERE id=$1', [
-      first.productId,
-    ]);
+    await pool.query(
+      `UPDATE catalogue_products SET published_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=$1`,
+      [first.productId],
+    );
     const sheet = async (query: string, headers = admin) =>
       app.inject({ method: 'GET', url: `/api/admin/stock-sheet?${query}`, headers });
     expect((await sheet(`q=${first.code}`, seller)).statusCode).toBe(403);
@@ -666,11 +739,22 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
       (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [first.productId]))
         .rows[0].available,
     ).toBe(1);
+    // The refused second removal rolled back completely: one movement and one audit entry.
+    const counts = (
+      await pool.query<{ movements: number; audits: number }>(
+        `SELECT (SELECT count(*) FROM inventory_movements m JOIN inventory_units u ON u.id=m.unit_id
+                  WHERE u.code=$1 AND m.delta<0) AS movements,
+                (SELECT count(*) FROM identity_audit_log a JOIN inventory_units u ON u.id=a.entity_id
+                  WHERE u.code=$1 AND a.action='unit.removed') AS audits`,
+        [second.code],
+      )
+    ).rows[0];
+    expect(counts).toEqual({ movements: 1, audits: 1 });
   });
 
   it('keeps label designs on the server for the super admin and prints one label per piece', async () => {
     const password = 'label password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), owner: randomUUID() };
     const emails = {
       admin: `label-admin-${randomUUID()}@example.com`,
@@ -678,7 +762,7 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Label Admin',$2,$5,'admin',now()),($3,'Label Owner',$4,$5,'super_admin',now())`,
+       VALUES($1,'Label Admin',$2,$5,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Label Owner',$4,$5,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ids.admin, emails.admin, ids.owner, emails.owner, hash],
     );
     const headersFor = async (email: string) => {
@@ -824,5 +908,235 @@ describe('Catalogue, products, grid, stock sheet and labels (D1)', () => {
         .items.map((item: { code: string }) => item.code)
         .sort(),
     ).toEqual(pieces.map((piece) => piece.code).sort());
+  });
+
+  it('gives every piece its own 7-digit SKU when many are created at the same time', async () => {
+    const owner = await signIn('super_admin', 'codes-owner');
+    const series = `Burst ${randomUUID().slice(0, 6)}`;
+    // Three models of one new series created at once: one series prefix, three model codes.
+    const created = await simultaneously(
+      [0, 1, 2].map(
+        (index) => () =>
+          app.inject({
+            method: 'POST',
+            url: '/api/admin/products',
+            headers: owner,
+            payload: {
+              name: `Burst Car ${index}`,
+              brand: 'Acme',
+              series,
+              pricePaise: 10000,
+              mrpPaise: 12000,
+              serialTracking: true,
+            },
+          }),
+      ),
+    );
+    expect(created.map((response) => response.statusCode)).toEqual([201, 201, 201]);
+    const products = created.map(
+      (response) => response.json().product as { id: string; sku: string },
+    );
+    expect(new Set(products.map((item) => item.sku)).size).toBe(3);
+    expect(new Set(products.map((item) => item.sku.slice(0, 6))).size).toBe(1);
+
+    // Two intakes of ten pieces per model at once, plus a repeat of one request (same key).
+    const repeatedKey = randomUUID();
+    const intake = (productId: string, key: string) => () =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/products/${productId}/stock`,
+        headers: owner,
+        payload: { delta: 10, reason: 'Burst intake', idempotencyKey: key },
+      });
+    const responses = await simultaneously([
+      intake(products[0].id, repeatedKey),
+      intake(products[0].id, repeatedKey),
+      intake(products[0].id, randomUUID()),
+      intake(products[1].id, randomUUID()),
+      intake(products[1].id, randomUUID()),
+      intake(products[2].id, randomUUID()),
+      intake(products[2].id, randomUUID()),
+    ]);
+    for (const response of responses) expect(response.statusCode, response.body).toBe(200);
+    // The repeated request is answered with the first one's movement, not applied twice.
+    expect(responses[0].json().movementId).toBe(responses[1].json().movementId);
+    expect([responses[0].json().kind, responses[1].json().kind].sort()).toEqual([
+      'created',
+      'existing',
+    ]);
+    const stock = await pool.query<{ available: number; movements: number }>(
+      `SELECT p.available,(SELECT count(*) FROM inventory_movements m WHERE m.product_id=p.id) AS movements
+         FROM catalogue_products p WHERE p.id IN (SELECT value FROM json_each($1))`,
+      [products.map((item) => item.id)],
+    );
+    expect(stock.rows).toHaveLength(3);
+    for (const row of stock.rows) expect(row).toEqual({ available: 20, movements: 2 });
+
+    // Pieces inserted directly by five batches at once (as stock-in and other modules do).
+    await simultaneously(
+      [0, 1, 2, 3, 4].map(
+        (batch) => () =>
+          pool.batch(
+            Array.from({ length: 10 }, (_, index) => ({
+              sql: 'INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)',
+              params: [
+                randomUUID(),
+                products[2].id,
+                `BURST-${batch}-${index}-${randomUUID().slice(0, 8)}`,
+              ],
+            })),
+          ),
+      ),
+    );
+
+    const units = await pool.query<{ code: string; serial_code: string; scan: string }>(
+      `SELECT u.code,u.serial_code,
+              (SELECT c.code FROM catalogue_codes c WHERE c.unit_id=u.id AND c.kind='unit') AS scan
+         FROM inventory_units u WHERE u.product_id IN (SELECT value FROM json_each($1))`,
+      [products.map((item) => item.id)],
+    );
+    expect(units.rows).toHaveLength(110);
+    const codes = units.rows.map((unit) => unit.code);
+    expect(codes.every((code) => /^\d{7}$/.test(code) && Number(code) >= 1000001)).toBe(true);
+    expect(new Set(codes).size).toBe(110);
+    expect(new Set(units.rows.map((unit) => unit.serial_code)).size).toBe(110);
+    // Every SKU is registered as its piece's scan code.
+    expect(units.rows.every((unit) => unit.scan === unit.code)).toBe(true);
+    const seller = await signIn('seller', 'codes-seller');
+    const scanned = await app.inject({
+      method: 'GET',
+      url: `/api/codes/${codes[0]}`,
+      headers: seller,
+    });
+    expect(scanned.json()).toMatchObject({ found: true, match: 'unit', unit: { code: codes[0] } });
+  });
+
+  it('lets only one of two simultaneous edits of the same grid row win', async () => {
+    const admin = await signIn('admin', 'grid-race-admin');
+    const second = await signIn('admin', 'grid-race-second');
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available)
+       VALUES($1,$2,'Race Row','Acme','Grid',10000,12000,1)`,
+      [id, `RACE-${randomUUID().slice(0, 8)}`],
+    );
+    const edit = (headers: Record<string, string>, pricePaise: number) => () =>
+      app.inject({
+        method: 'PATCH',
+        url: '/api/admin/catalogue-grid',
+        headers,
+        payload: { batchId: randomUUID(), rows: [{ id, version: 1, changes: { pricePaise } }] },
+      });
+    const both = await simultaneously([edit(admin, 9000), edit(second, 9500)]);
+    for (const response of both) expect(response.statusCode, response.body).toBe(200);
+    const outcomes = both.map((response) => response.json().results[0]);
+    expect(outcomes.map((result) => result.status).sort()).toEqual(['conflict', 'ok']);
+    const winner = outcomes.find((result) => result.status === 'ok');
+    const loser = outcomes.find((result) => result.status === 'conflict');
+    // The loser is shown the winner's row, so the person can see what changed.
+    expect(loser.row).toMatchObject({ version: 2, pricePaise: winner.row.pricePaise });
+    const row = (
+      await pool.query<{ version: number; price_paise: number; audits: number }>(
+        `SELECT version,price_paise,(SELECT count(*) FROM identity_audit_log
+            WHERE entity_id=$1 AND action='product.cell_updated') AS audits
+           FROM catalogue_products WHERE id=$1`,
+        [id],
+      )
+    ).rows[0];
+    expect(row).toEqual({ version: 2, price_paise: winner.row.pricePaise, audits: 1 });
+  });
+
+  it('lets only one of two simultaneous SKU changes win and keeps the old SKU scanning', async () => {
+    const owner = await signIn('super_admin', 'sku-race-owner');
+    const seller = await signIn('seller', 'sku-race-seller');
+    const productId = randomUUID();
+    const unitId = randomUUID();
+    const tag = randomUUID().slice(0, 6).toUpperCase();
+    await pool.query(
+      `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available)
+       VALUES($1,$2,'Race Piece','Acme','Race',10000,12000,1)`,
+      [productId, `RACE-${tag}`],
+    );
+    await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
+      unitId,
+      productId,
+      `RACE-U-${tag}`,
+    ]);
+    // The trigger gave the piece its SKU; RETURNING cannot see it, so it is read back.
+    const oldCode = (
+      await pool.query<{ code: string }>('SELECT code FROM inventory_units WHERE id=$1', [unitId])
+    ).rows[0].code;
+    expect(oldCode).toMatch(/^\d{7}$/);
+
+    // A piece's SKU (its barcode) changed by two people at once.
+    const wanted = [`A${tag}`, `B${tag}`];
+    const results = await simultaneously(
+      wanted.map(
+        (code) => () =>
+          app.inject({
+            method: 'PATCH',
+            url: `/api/admin/units/${oldCode}`,
+            headers: owner,
+            payload: { code },
+          }),
+      ),
+    );
+    const statuses = results.map((response) => response.statusCode);
+    expect(statuses.filter((status) => status === 200)).toHaveLength(1);
+    expect(results.find((response) => response.statusCode !== 200)!.json().error.code).toBe(
+      'UNIT_NOT_FOUND',
+    );
+    const winnerCode = wanted[statuses.indexOf(200)];
+    const loserCode = wanted.find((code) => code !== winnerCode)!;
+    expect(results[statuses.indexOf(200)].json().unit).toMatchObject({ code: winnerCode });
+    const codes = await pool.query<{ code: string; kind: string }>(
+      'SELECT code,kind FROM catalogue_codes WHERE unit_id=$1',
+      [unitId],
+    );
+    expect(Object.fromEntries(codes.rows.map((row) => [row.code, row.kind]))).toEqual({
+      [oldCode]: 'serial',
+      [winnerCode]: 'unit',
+      [`RACE-U-${tag}`]: 'serial',
+    });
+    expect(
+      (await pool.query('SELECT 1 FROM catalogue_codes WHERE code=$1', [loserCode])).rowCount,
+    ).toBe(0);
+    for (const code of [oldCode, winnerCode]) {
+      const scan = await app.inject({ method: 'GET', url: `/api/codes/${code}`, headers: seller });
+      expect(scan.json()).toMatchObject({
+        found: true,
+        match: 'unit',
+        unit: { id: unitId, code: winnerCode },
+      });
+    }
+    const audits = await pool.query<{ n: number }>(
+      "SELECT count(*) AS n FROM identity_audit_log WHERE entity_id=$1 AND action='unit.sku_changed'",
+      [unitId],
+    );
+    expect(audits.rows[0].n).toBe(1);
+
+    // A model's SKU renamed by two people from the same version at once.
+    const renames = await simultaneously(
+      [`MODEL-A-${tag}`, `MODEL-B-${tag}`].map(
+        (sku) => () =>
+          app.inject({
+            method: 'POST',
+            url: `/api/admin/products/${productId}/sku`,
+            headers: owner,
+            payload: { sku, version: 1 },
+          }),
+      ),
+    );
+    expect(renames.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+    expect(renames.find((response) => response.statusCode === 409)!.json().error.code).toBe(
+      'VERSION_CONFLICT',
+    );
+    const renamed = renames.find((response) => response.statusCode === 200)!.json().row;
+    expect(renamed).toMatchObject({ version: 2 });
+    for (const code of [`RACE-${tag}`, renamed.sku])
+      expect(
+        (await app.inject({ method: 'GET', url: `/api/codes/${code}`, headers: seller })).json()
+          .product.id,
+      ).toBe(productId);
   });
 });

@@ -1,19 +1,23 @@
 import { randomInt } from 'node:crypto';
-import type { PoolClient } from 'pg';
+import type { Db } from '../db/d1.js';
 
 export function seriesKey(brand: string, series: string) {
   return `${brand.trim().toLowerCase()}\u001f${series.trim().toLowerCase()}`;
 }
 
-export async function ensureSeriesPrefix(client: PoolClient, brand: string, series: string) {
+/**
+ * The 6-digit prefix of a brand + series, created on first use. Each statement commits on its
+ * own (like a sequence): a prefix created for a request that later fails simply stays reserved.
+ * D1 runs one write at a time, so two series created at once cannot both take the same prefix
+ * (the UNIQUE constraint on prefix makes a random collision retryable), and two requests
+ * creating the same series both end up with the one row that won.
+ */
+export async function ensureSeriesPrefix(client: Db, brand: string, series: string) {
   const brandName = brand.trim();
   const name = series.trim();
   if (!brandName || brandName.length > 100 || !name || name.length > 100)
     throw new Error('Brand and series are required for generated codes.');
   const key = seriesKey(brandName, name);
-  // Prefix creation is rare; a transaction lock makes random collisions retryable without
-  // assigning the same prefix to two concurrent series imports.
-  await client.query('SELECT pg_advisory_xact_lock(98511432)');
   const existing = await client.query<{ prefix: string }>(
     'SELECT prefix FROM catalogue_series_codes WHERE series_key=$1',
     [key],
@@ -27,11 +31,22 @@ export async function ensureSeriesPrefix(client: PoolClient, brand: string, seri
       [key, brandName, name, prefix],
     );
     if (inserted.rowCount) return { key, prefix: inserted.rows[0].prefix };
+    // Either the prefix was taken (try another) or another request created this series first.
+    const raced = await client.query<{ prefix: string }>(
+      'SELECT prefix FROM catalogue_series_codes WHERE series_key=$1',
+      [key],
+    );
+    if (raced.rowCount) return { key, prefix: raced.rows[0].prefix };
   }
   throw new Error('Could not allocate a unique series prefix.');
 }
 
-export async function nextProductCode(client: PoolClient, brand: string, series: string) {
+/**
+ * The next generated model SKU of a series, e.g. 123456-P000001. Like a PostgreSQL sequence the
+ * number is taken immediately (one atomic UPDATE … RETURNING), so call it before the batch that
+ * uses it; a number left unused by a failed request is skipped, never handed out twice.
+ */
+export async function nextProductCode(client: Db, brand: string, series: string) {
   const { key, prefix } = await ensureSeriesPrefix(client, brand, series);
   const number = await client.query<{ n: number }>(
     `UPDATE catalogue_series_codes SET
@@ -42,12 +57,8 @@ export async function nextProductCode(client: PoolClient, brand: string, series:
   return `${prefix}-P${String(number.rows[0].n).padStart(6, '0')}`;
 }
 
-export async function nextUnitCodes(
-  client: PoolClient,
-  brand: string,
-  series: string,
-  count: number,
-) {
+/** `count` consecutive unit serials of a series, taken atomically like nextProductCode. */
+export async function nextUnitCodes(client: Db, brand: string, series: string, count: number) {
   if (!Number.isInteger(count) || count < 1 || count > 100)
     throw new Error('Invalid unit allocation count.');
   const { key, prefix } = await ensureSeriesPrefix(client, brand, series);
