@@ -31,7 +31,13 @@ type IssueBody = {
     quantity: number;
     hsn?: string;
     unitCodes?: string[];
+    /** A discount in rupees on this row of the bill (admins only). */
+    discountPaise?: number;
+    /** Sell `quantity` single cars out of the set whose SKU is the one code, at unitPricePaise. */
+    pieceSale?: boolean;
   }[];
+  /** A shop coupon code, checked and priced here. */
+  couponCode?: string;
   idempotencyKey: string;
 };
 
@@ -73,6 +79,8 @@ const issueProperties = {
           uniqueItems: true,
           items: { type: 'string', minLength: 1, maxLength: 80 },
         },
+        discountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
+        pieceSale: { type: 'boolean' },
       },
     },
   },
@@ -82,8 +90,12 @@ const issueProperties = {
 function checkBill(b: IssueBody, role: string) {
   const catalogueItems = (b.items || []).filter((item) => item.productId);
   const customItems = (b.items || []).filter((item) => !item.productId);
-  // Sellers bill catalogue stock only; discounts and free-text items need an admin.
-  const managerOnly = customItems.length > 0 || (b.discountPaise ?? 0) > 0;
+  // Sellers bill catalogue stock only; discounts and free-text items need an admin. A shop
+  // coupon is a discount the shop already agreed to, so anyone may apply it.
+  const managerOnly =
+    customItems.length > 0 ||
+    (b.discountPaise ?? 0) > 0 ||
+    catalogueItems.some((item) => (item.discountPaise ?? 0) > 0);
   if (b.channel === 'offline' && managerOnly && role === 'seller')
     return {
       status: 403,
@@ -97,15 +109,30 @@ function checkBill(b: IssueBody, role: string) {
       message: 'Give each custom item a name and price.',
     };
   if (
+    catalogueItems.some(
+      (item) =>
+        item.pieceSale && (item.unitCodes?.length !== 1 || item.unitPricePaise === undefined),
+    )
+  )
+    return {
+      status: 400,
+      code: 'PIECE_SALE_INVALID',
+      message: 'To sell single cars from a set, scan the set and give the price of one car.',
+    };
+  // Each SKU appears once; a model without SKUs appears on one row.
+  const codes = catalogueItems.flatMap((item) => item.unitCodes ?? []).map((c) => c.toUpperCase());
+  const plain = catalogueItems.filter((item) => !item.unitCodes?.length).map((i) => i.productId);
+  if (
     b.channel === 'offline' &&
     (!b.customerName ||
       !b.items?.length ||
-      new Set(catalogueItems.map((item) => item.productId)).size !== catalogueItems.length)
+      new Set(codes).size !== codes.length ||
+      new Set(plain).size !== plain.length)
   )
     return {
       status: 400,
       code: 'OFFLINE_DETAILS_REQUIRED',
-      message: 'Add the customer and each offline product once.',
+      message: 'Add the customer, and each SKU or model once.',
     };
   return null;
 }
@@ -217,9 +244,11 @@ async function invoiceDetail(pool: Pool | PoolClient, id: string) {
   if (!invoice.rowCount) return null;
   const items = await pool.query<Record<string, unknown>>(
     `SELECT i.product_id,i.sku,i.name,i.hsn,i.quantity,i.unit_price_paise,i.line_total_paise,
+       i.discount_paise,
        COALESCE((SELECT json_agg(u.serial_code ORDER BY u.serial_code)
-         FROM billing_invoice_item_units u WHERE u.invoice_item_id=i.id),'[]'::json) AS serial_codes
-       FROM billing_invoice_items i WHERE i.invoice_id=$1 ORDER BY i.id`,
+         FROM billing_invoice_item_units u WHERE u.invoice_item_id=i.id),'[]'::json) AS serial_codes,
+       (SELECT max(u.pieces) FROM billing_invoice_item_units u WHERE u.invoice_item_id=i.id) AS set_pieces
+       FROM billing_invoice_items i WHERE i.invoice_id=$1 ORDER BY i.position,i.id`,
     [id],
   );
   const corrections = await pool.query<Record<string, unknown>>(
@@ -265,7 +294,8 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
       (item) => `<tr><td>${escapeHtml(item.name)}<small>${escapeHtml(item.sku)}</small></td>
         <td>${escapeHtml(item.hsn || '—')}</td><td>${escapeHtml(item.quantity)}</td>
         <td>₹${(Number(item.unit_price_paise) / 100).toFixed(2)}</td>
-        <td>₹${(Number(item.line_total_paise) / 100).toFixed(2)}</td></tr>`,
+        <td>${Number(item.discount_paise) ? `−₹${(Number(item.discount_paise) / 100).toFixed(2)}` : '—'}</td>
+        <td>₹${((Number(item.line_total_paise) - Number(item.discount_paise || 0)) / 100).toFixed(2)}</td></tr>`,
     )
     .join('');
   const money = (value: unknown) => `₹${(Number(value) / 100).toFixed(2)}`;
@@ -293,9 +323,58 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
 <header><div><h1>${escapeHtml(settings.legalName)}</h1><p>${settings.gstin ? `GSTIN: ${escapeHtml(settings.gstin)}` : 'GST not registered'}</p></div>
 <div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoice.created_at)}</p><p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p></div></header>
 <section class="customer"><small>BILL TO</small><h2>${escapeHtml(invoice.customer_name)}</h2><p>${escapeHtml(invoice.customer_address)}</p><p>${escapeHtml([invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · '))}</p></section>
-<table><thead><tr><th>Item / code</th><th>HSN</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>${rows}</tbody></table>
+<table><thead><tr><th>Item / SKU</th><th>HSN</th><th>Qty</th><th>Price</th><th>Disc</th><th>Net price</th></tr></thead><tbody>${rows}</tbody></table>
 <section class="totals"><p><span>Subtotal</span><b>${money(invoice.subtotal_paise)}</b></p><p><span>Discount</span><b>−${money(invoice.discount_paise)}</b></p><p><span>Shipping</span><b>${money(invoice.shipping_paise)}</b></p><p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p><p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
 <p>${escapeHtml(invoice.note)}</p><footer>Thank you for collecting with Tiny Kars.<br><small>Issued invoices are immutable.</small></footer></body></html>`;
+}
+
+/**
+ * What a shop coupon takes off a bill of `amountPaise`: checked against its dates, minimum and
+ * single use like on the website. `lock` holds the coupon until the bill is saved, so a
+ * use-once coupon cannot go on two bills at the same moment.
+ */
+export async function priceCoupon(
+  db: Pick<PoolClient, 'query'>,
+  rawCode: string,
+  amountPaise: number,
+  customerPhone: string,
+  lock: boolean,
+) {
+  const fail = (code: string, message: string) =>
+    Object.assign(new Error(message), { httpStatus: 400, publicCode: code });
+  const voucher = await db.query<{
+    id: string;
+    code: string;
+    kind: 'fixed' | 'percent';
+    value: number;
+    max_discount_paise: number | null;
+    minimum_subtotal_paise: number;
+    use_scope: 'global_once' | 'once_per_customer';
+  }>(
+    `SELECT id,code,kind,value,max_discount_paise,minimum_subtotal_paise,use_scope
+       FROM commerce_vouchers
+      WHERE code=$1 AND active AND now()>=starts_at AND now()<expires_at ${lock ? 'FOR UPDATE' : ''}`,
+    [rawCode.trim().toUpperCase()],
+  );
+  const v = voucher.rows[0];
+  if (!v) throw fail('COUPON_INVALID', 'This coupon is not valid or has expired.');
+  if (amountPaise < v.minimum_subtotal_paise)
+    throw fail(
+      'COUPON_MINIMUM',
+      `This coupon needs a bill of at least ₹${(v.minimum_subtotal_paise / 100).toFixed(2)}.`,
+    );
+  const used = await db.query<{ used: boolean }>(
+    v.use_scope === 'global_once'
+      ? `SELECT EXISTS(SELECT 1 FROM commerce_voucher_redemptions WHERE voucher_id=$1)
+           OR EXISTS(SELECT 1 FROM billing_coupon_uses WHERE voucher_id=$1) AS used`
+      : `SELECT $2::text<>'' AND EXISTS(SELECT 1 FROM billing_coupon_uses
+           WHERE voucher_id=$1 AND customer_phone=$2) AS used`,
+    v.use_scope === 'global_once' ? [v.id] : [v.id, customerPhone],
+  );
+  if (used.rows[0].used) throw fail('COUPON_USED', 'This coupon has already been used.');
+  const raw = v.kind === 'fixed' ? v.value : Math.floor((amountPaise * v.value) / 10000);
+  const discountPaise = Math.min(amountPaise, raw, v.max_discount_paise ?? Number.MAX_SAFE_INTEGER);
+  return discountPaise > 0 ? { id: v.id, code: v.code, discountPaise } : null;
 }
 
 async function sellerOwnsInvoice(pool: Pool, invoiceId: string, sellerId: string) {
@@ -523,6 +602,60 @@ export async function registerBillingRoutes(
     );
     return reply.header('Cache-Control', 'no-store').send({ items: result.rows });
   });
+
+  /** Shows what a coupon takes off before the bill is made; nothing is used up here. */
+  app.get<{ Params: { code: string }; Querystring: { amountPaise: number; phone?: string } }>(
+    '/api/billing/coupons/:code',
+    {
+      schema: {
+        tags: ['Billing'],
+        params: {
+          type: 'object',
+          required: ['code'],
+          properties: {
+            code: { type: 'string', minLength: 1, maxLength: 32, pattern: '^[A-Za-z0-9-]+$' },
+          },
+        },
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['amountPaise'],
+          properties: {
+            amountPaise: { type: 'integer', minimum: 0, maximum: 1000000000 },
+            phone: { type: 'string', maxLength: 30 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [
+        'seller',
+        'admin',
+        'super_admin',
+      ]);
+      if (!session) return reply;
+      try {
+        const coupon = await priceCoupon(
+          pool,
+          request.params.code,
+          request.query.amountPaise,
+          request.query.phone?.trim() ?? '',
+          false,
+        );
+        return reply.header('Cache-Control', 'no-store').send({
+          code: coupon?.code ?? request.params.code.toUpperCase(),
+          discountPaise: coupon?.discountPaise ?? 0,
+        });
+      } catch (error) {
+        const failure = error as { httpStatus?: number; publicCode?: string; message: string };
+        if (!failure.publicCode) throw error;
+        return reply.code(failure.httpStatus ?? 400).send({
+          error: { code: failure.publicCode, message: failure.message },
+          requestId: request.id,
+        });
+      }
+    },
+  );
 
   app.get(
     '/api/billing/eligible-orders',
@@ -779,8 +912,8 @@ export async function registerBillingRoutes(
     let customerEmail = b.customerEmail?.trim() || '';
     let customerPhone = b.customerPhone?.trim() || '';
     let customerAddress = b.customerAddress?.trim() || '';
-    let subtotalPaise = 0;
     // Set by the online or counter branch below.
+    let subtotalPaise: number;
     let shippingPaise: number;
     let discountPaise: number;
     let taxPaise: number;
@@ -795,8 +928,12 @@ export async function registerBillingRoutes(
       quantity: number;
       unitPricePaise: number;
       hsn?: string;
-      units?: { id: string; serialCode: string }[];
+      discountPaise?: number;
+      /** What the row sold for after its own and its share of the whole-bill discount. */
+      netPaise?: number;
+      units?: { id: string; serialCode: string; pieces?: number }[];
     }[] = [];
+    let coupon: { id: string; code: string; discountPaise: number } | null = null;
     if (b.channel === 'online') {
       const order = await client.query<Record<string, unknown>>(
         `SELECT o.*,u.name AS customer_name,u.email AS customer_email
@@ -853,7 +990,11 @@ export async function registerBillingRoutes(
         })),
       );
     } else {
-      const ids = catalogueItems.map((item) => item.productId!);
+      const fail = (status: number, code: string, message: string) =>
+        Object.assign(new Error(message), { httpStatus: status, publicCode: code });
+      const pieceItems = catalogueItems.filter((item) => item.pieceSale);
+      const stockItems = catalogueItems.filter((item) => !item.pieceSale);
+      const ids = [...new Set(catalogueItems.map((item) => item.productId!))];
       const products = await client.query<{
         id: string;
         sku: string;
@@ -861,94 +1002,120 @@ export async function registerBillingRoutes(
         price_paise: number;
         available: number;
         serial_tracking: boolean;
+        published: boolean;
       }>(
-        `SELECT id,sku,name,price_paise,available,serial_tracking
-           FROM catalogue_products WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL
-          ORDER BY id FOR UPDATE`,
+        `SELECT id,sku,name,price_paise,available,serial_tracking,published_at IS NOT NULL AS published
+           FROM catalogue_products WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
         [ids],
       );
-      // Draft and archived products are not on sale at the counter either.
-      if (products.rowCount !== ids.length)
-        throw Object.assign(new Error('A product on this bill is not on sale.'), {
-          httpStatus: 409,
-          publicCode: 'PRODUCT_UNAVAILABLE',
-        });
       const byId = new Map(products.rows.map((product) => [product.id, product]));
+      // A piece with its own SKU label can be sold even before its model is on the website
+      // (fresh stock in); without a scanned SKU only published models are on sale.
+      for (const item of catalogueItems) {
+        const product = byId.get(item.productId!);
+        if (!product || (!product.published && !item.unitCodes?.length))
+          throw fail(409, 'PRODUCT_UNAVAILABLE', 'A product on this bill is not on sale.');
+      }
       if (b.eventId) {
         const event = await client.query<{ status: string }>(
           'SELECT status FROM events WHERE id=$1 FOR SHARE',
           [b.eventId],
         );
         if (event.rows[0]?.status !== 'live')
-          throw Object.assign(new Error('Sales can be billed only while the event is live.'), {
-            httpStatus: 409,
-            publicCode: 'EVENT_NOT_LIVE',
-          });
+          throw fail(409, 'EVENT_NOT_LIVE', 'Sales can be billed only while the event is live.');
       }
-      for (const item of catalogueItems) {
-        const product = byId.get(item.productId!)!;
-        // At an event the bill draws on the stall's stock; otherwise on the store's.
-        const atHand = b.eventId
-          ? ((
-              await client.query<{ quantity: number }>(
-                'SELECT quantity FROM event_stock WHERE event_id=$1 AND product_id=$2 FOR UPDATE',
-                [b.eventId, product.id],
-              )
-            ).rows[0]?.quantity ?? 0)
-          : product.available;
-        if (atHand < item.quantity)
-          throw Object.assign(
-            new Error(
-              b.eventId
-                ? `Only ${atHand} × ${product.name} at this event.`
-                : `${product.name} does not have enough stock.`,
-            ),
-            { httpStatus: 409, publicCode: 'INSUFFICIENT_STOCK' },
-          );
-        lines.push({
-          productId: product.id,
-          sku: product.sku,
-          name: product.name,
-          quantity: item.quantity,
-          unitPricePaise: product.price_paise,
-          hsn: item.hsn || '',
-          units: [],
-        });
-        subtotalPaise += product.price_paise * item.quantity;
+      const via = b.eventId ? 'event' : 'counter';
+      const eventTaken = new Map<string, number>();
+      /** Takes stock of a model from the event stall or the store, with its history row. */
+      const take = async (productId: string, quantity: number, name: string, key: string) => {
         if (b.eventId) {
+          const stall = await client.query<{ quantity: number }>(
+            'SELECT quantity FROM event_stock WHERE event_id=$1 AND product_id=$2 FOR UPDATE',
+            [b.eventId, productId],
+          );
+          if ((stall.rows[0]?.quantity ?? 0) < quantity)
+            throw fail(
+              409,
+              'INSUFFICIENT_STOCK',
+              `Only ${stall.rows[0]?.quantity ?? 0} × ${name} at this event.`,
+            );
           await client.query(
             'UPDATE event_stock SET quantity=quantity-$3 WHERE event_id=$1 AND product_id=$2',
-            [b.eventId, product.id, item.quantity],
+            [b.eventId, productId, quantity],
           );
-          eventSales.push({ productId: product.id, quantity: item.quantity });
+          eventTaken.set(productId, (eventTaken.get(productId) ?? 0) + quantity);
         } else {
           const updated = await client.query<{ available: number }>(
-            'UPDATE catalogue_products SET available=available-$2,updated_at=now() WHERE id=$1 RETURNING available',
-            [product.id, item.quantity],
+            `UPDATE catalogue_products SET available=available-$2,updated_at=now()
+              WHERE id=$1 AND available>=$2 RETURNING available`,
+            [productId, quantity],
           );
+          if (!updated.rowCount)
+            throw fail(409, 'INSUFFICIENT_STOCK', `${name} does not have enough stock.`);
           await client.query(
             `INSERT INTO inventory_movements
               (id,product_id,delta,after_available,reason,source_key,actor_id)
              VALUES($1,$2,$3,$4,'Offline invoice sale',$5,$6)`,
             [
               randomUUID(),
-              product.id,
-              -item.quantity,
+              productId,
+              -quantity,
               updated.rows[0].available,
-              `invoice:${invoiceId}:${product.id}`,
+              `invoice:${invoiceId}:${key}`,
               session.user.id,
             ],
           );
         }
-        const scanned = (item.unitCodes ?? []).map((code) => code.trim().toUpperCase());
-        if (scanned.length && (!product.serial_tracking || scanned.length !== item.quantity))
-          throw Object.assign(
-            new Error(`Scan one unit label for each ${product.name} on the bill.`),
-            { httpStatus: 400, publicCode: 'UNIT_CODES_INVALID' },
+      };
+
+      // Rows of the same model are counted together, so its stock is checked and taken once.
+      type Group = {
+        quantity: number;
+        codes: string[];
+        discounts: Map<string, number>;
+        plainDiscount: number;
+        hsn: string;
+      };
+      const groups = new Map<string, Group>();
+      for (const item of stockItems) {
+        const codes = (item.unitCodes ?? []).map((code) => code.trim().toUpperCase());
+        const group = groups.get(item.productId!) ?? {
+          quantity: 0,
+          codes: [],
+          discounts: new Map<string, number>(),
+          plainDiscount: 0,
+          hsn: item.hsn || '',
+        };
+        if (codes.length) {
+          if (codes.length !== item.quantity)
+            throw fail(400, 'UNIT_CODES_INVALID', 'Scan one label for each piece on the bill.');
+          if (item.discountPaise && codes.length !== 1)
+            throw fail(
+              400,
+              'LINE_DISCOUNT_INVALID',
+              'Give a discount on one scanned piece at a time.',
+            );
+          group.codes.push(...codes);
+          if (item.discountPaise) group.discounts.set(codes[0], item.discountPaise);
+        } else group.plainDiscount += item.discountPaise ?? 0;
+        group.quantity += item.quantity;
+        groups.set(item.productId!, group);
+      }
+      for (const productId of [...groups.keys()].sort()) {
+        const group = groups.get(productId)!;
+        const product = byId.get(productId)!;
+        if (
+          group.codes.length &&
+          (!product.serial_tracking || group.codes.length !== group.quantity)
+        )
+          throw fail(
+            400,
+            'UNIT_CODES_INVALID',
+            `Scan one label for each ${product.name} on the bill.`,
           );
-        if (scanned.length) {
-          // Sell exactly the units the cashier scanned, so the label in the customer's hand
-          // matches the unit marked sold.
+        if (group.codes.length) {
+          // Sell exactly the pieces scanned, so the label in the customer's hand matches the
+          // piece marked sold. A piece at an event sells only at that event, and vice versa.
           const units = await client.query<{
             id: string;
             code: string;
@@ -959,73 +1126,187 @@ export async function registerBillingRoutes(
                JOIN inventory_units u ON u.id=c.unit_id
               WHERE c.code=ANY($1::text[]) AND u.product_id=$2
               ORDER BY u.id FOR UPDATE OF u`,
-            [scanned, product.id],
+            [group.codes, product.id],
           );
-          // A unit at an event can be sold only at that event, and vice versa.
           const unavailable = units.rows.filter(
             (unit) => unit.state !== 'available' || (unit.event_id ?? null) !== (b.eventId ?? null),
           );
-          if (units.rowCount !== scanned.length || unavailable.length)
-            throw Object.assign(
-              new Error(
-                unavailable.length
-                  ? `Unit ${unavailable.map((unit) => unit.code).join(', ')} is no longer available.`
-                  : `A scanned unit does not belong to ${product.name}.`,
-              ),
-              { httpStatus: 409, publicCode: 'UNIT_NOT_AVAILABLE' },
+          if (units.rowCount !== group.codes.length || unavailable.length)
+            throw fail(
+              409,
+              'UNIT_NOT_AVAILABLE',
+              unavailable.length
+                ? `${unavailable.map((unit) => unit.code).join(', ')} is no longer available${b.eventId ? ' at this event' : ''}.`
+                : `A scanned label does not belong to ${product.name}.`,
             );
         }
-        if (product.serial_tracking) {
-          const sold = await client.query<{ id: string; serial_code: string }>(
-            scanned.length
-              ? `UPDATE inventory_units u SET state='sold',sold_at=now(),sale_reference=$2
-                  FROM catalogue_codes c
-                  WHERE c.unit_id=u.id AND c.code=ANY($3::text[]) AND u.product_id=$1
-                    AND u.state='available' AND u.event_id IS NOT DISTINCT FROM $4::uuid
-                  RETURNING u.id,u.serial_code`
-              : `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
-                  WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
-                    AND event_id IS NOT DISTINCT FROM $4::uuid
-                    ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id,serial_code`,
-            [
-              product.id,
-              number.rows[0].value,
-              scanned.length ? scanned : item.quantity,
-              b.eventId ?? null,
-            ],
+        await take(product.id, group.quantity, product.name, product.id);
+        if (!product.serial_tracking) {
+          lines.push({
+            productId: product.id,
+            sku: product.sku,
+            name: product.name,
+            quantity: group.quantity,
+            unitPricePaise: product.price_paise,
+            discountPaise: group.plainDiscount,
+            hsn: group.hsn,
+            units: [],
+          });
+          continue;
+        }
+        const sold = await client.query<{
+          id: string;
+          serial_code: string;
+          code: string;
+          sticker_price_paise: number | null;
+        }>(
+          group.codes.length
+            ? `UPDATE inventory_units u SET state='sold',sold_at=now(),sale_reference=$2
+                FROM catalogue_codes c
+                WHERE c.unit_id=u.id AND c.code=ANY($3::text[]) AND u.product_id=$1
+                  AND u.state='available' AND u.event_id IS NOT DISTINCT FROM $4::uuid
+                RETURNING u.id,u.serial_code,u.code,u.sticker_price_paise`
+            : `UPDATE inventory_units SET state='sold',sold_at=now(),sale_reference=$2
+                WHERE id IN (SELECT id FROM inventory_units WHERE product_id=$1 AND state='available'
+                  AND event_id IS NOT DISTINCT FROM $4::uuid AND pieces_left=pieces_total
+                  ORDER BY sticker_price_paise NULLS LAST,created_at,id FOR UPDATE SKIP LOCKED LIMIT $3)
+                RETURNING id,serial_code,code,sticker_price_paise`,
+          [
+            product.id,
+            number.rows[0].value,
+            group.codes.length ? group.codes : group.quantity,
+            b.eventId ?? null,
+          ],
+        );
+        if (sold.rowCount !== group.quantity)
+          throw fail(
+            409,
+            'SERIAL_STOCK_MISMATCH',
+            `${product.name} serial inventory needs reconciliation.`,
           );
-          if (sold.rowCount !== item.quantity)
-            throw Object.assign(
-              new Error(`${product.name} serial inventory needs reconciliation.`),
-              {
-                httpStatus: 409,
-                publicCode: 'SERIAL_STOCK_MISMATCH',
-              },
-            );
-          lines[lines.length - 1].units = sold.rows.map((unit) => ({
-            id: unit.id,
-            serialCode: unit.serial_code,
-          }));
-        }
+        // Each piece is its own row of the bill at its own sticker price, in the order scanned.
+        const order = (code: string) => {
+          const at = group.codes.indexOf(code);
+          return at < 0 ? Number.MAX_SAFE_INTEGER : at;
+        };
+        for (const [index, unit] of [...sold.rows]
+          .sort((a, z) => order(a.code) - order(z.code))
+          .entries())
+          lines.push({
+            productId: product.id,
+            sku: unit.code,
+            name: product.name,
+            quantity: 1,
+            unitPricePaise: unit.sticker_price_paise ?? product.price_paise,
+            discountPaise:
+              group.discounts.get(unit.code) ?? (index === 0 ? group.plainDiscount : 0),
+            hsn: group.hsn,
+            units: [{ id: unit.id, serialCode: unit.serial_code }],
+          });
       }
-      for (const item of customItems) {
+
+      // Single cars sold out of a boxed set: the set keeps its SKU until its last car goes.
+      for (const item of pieceItems) {
+        const product = byId.get(item.productId!)!;
+        const code = item.unitCodes![0].trim().toUpperCase();
+        const found = await client.query<{
+          id: string;
+          code: string;
+          serial_code: string;
+          state: string;
+          event_id: string | null;
+          pieces_total: number;
+          pieces_left: number;
+        }>(
+          `SELECT u.id,u.code,u.serial_code,u.state,u.event_id,u.pieces_total,u.pieces_left
+             FROM catalogue_codes c JOIN inventory_units u ON u.id=c.unit_id
+            WHERE c.code=$1 AND u.product_id=$2 FOR UPDATE OF u`,
+          [code, product.id],
+        );
+        const unit = found.rows[0];
+        if (!unit || unit.state !== 'available' || (unit.event_id ?? null) !== (b.eventId ?? null))
+          throw fail(
+            409,
+            'UNIT_NOT_AVAILABLE',
+            `${code} is no longer available${b.eventId ? ' at this event' : ''}.`,
+          );
+        if (unit.pieces_total < 2)
+          throw fail(400, 'PIECE_SALE_INVALID', `${code} is a single piece, not a set.`);
+        if (unit.pieces_left < item.quantity)
+          throw fail(
+            409,
+            'PIECES_LEFT',
+            `Only ${unit.pieces_left} car${unit.pieces_left === 1 ? '' : 's'} left in set ${code}.`,
+          );
+        const soldOut = unit.pieces_left === item.quantity;
+        if (soldOut) {
+          await client.query(
+            `UPDATE inventory_units SET pieces_left=0,state='sold',sold_at=now(),sale_reference=$2,sold_via=$3
+              WHERE id=$1`,
+            [unit.id, number.rows[0].value, via],
+          );
+          await take(product.id, 1, product.name, `${product.id}:set:${unit.code}`);
+        } else
+          await client.query('UPDATE inventory_units SET pieces_left=pieces_left-$2 WHERE id=$1', [
+            unit.id,
+            item.quantity,
+          ]);
+        lines.push({
+          productId: product.id,
+          sku: unit.code,
+          name: `${product.name} · ${item.quantity} car${item.quantity === 1 ? '' : 's'} from a set of ${unit.pieces_total}`,
+          quantity: item.quantity,
+          unitPricePaise: item.unitPricePaise!,
+          discountPaise: item.discountPaise ?? 0,
+          hsn: item.hsn || '',
+          units: [{ id: unit.id, serialCode: unit.serial_code, pieces: item.quantity }],
+        });
+      }
+      for (const [productId, quantity] of eventTaken) eventSales.push({ productId, quantity });
+
+      for (const item of customItems)
         lines.push({
           productId: null,
           sku: 'CUSTOM',
           name: item.name!.trim(),
           quantity: item.quantity,
           unitPricePaise: item.unitPricePaise!,
+          discountPaise: 0,
           hsn: item.hsn || '',
         });
-        subtotalPaise += item.unitPricePaise! * item.quantity;
+      for (const line of lines)
+        if ((line.discountPaise ?? 0) > line.unitPricePaise * line.quantity)
+          throw fail(
+            400,
+            'LINE_DISCOUNT_TOO_LARGE',
+            `The discount on ${line.name} is more than its price.`,
+          );
+      subtotalPaise = lines.reduce((sum, line) => sum + line.unitPricePaise * line.quantity, 0);
+      const lineDiscount = lines.reduce((sum, line) => sum + (line.discountPaise ?? 0), 0);
+      const afterRows = subtotalPaise - lineDiscount;
+
+      // A shop coupon: checked against its dates, minimum and single use like on the website.
+      if (b.couponCode?.trim())
+        coupon = await priceCoupon(client, b.couponCode, afterRows, customerPhone, true);
+      const billDiscount = (b.discountPaise ?? 0) + (coupon?.discountPaise ?? 0);
+      if (billDiscount > afterRows)
+        throw fail(400, 'DISCOUNT_TOO_LARGE', 'The discount cannot be more than the items total.');
+      // The whole-bill discount is shared over the rows by value, so each piece knows what it
+      // really sold for. Rounding paise go to the row worth the most.
+      let shared = 0;
+      for (const line of lines) {
+        const net = line.unitPricePaise * line.quantity - (line.discountPaise ?? 0);
+        const share = afterRows ? Math.floor((billDiscount * net) / afterRows) : 0;
+        line.netPaise = net - share;
+        shared += share;
       }
+      const biggest = lines.reduce<(typeof lines)[number] | null>(
+        (best, line) => (!best || (line.netPaise ?? 0) > (best.netPaise ?? 0) ? line : best),
+        null,
+      );
+      if (biggest) biggest.netPaise = (biggest.netPaise ?? 0) - (billDiscount - shared);
       shippingPaise = b.shippingPaise ?? 0;
-      discountPaise = b.discountPaise ?? 0;
-      if (discountPaise > subtotalPaise)
-        throw Object.assign(new Error('The discount cannot be more than the items total.'), {
-          httpStatus: 400,
-          publicCode: 'DISCOUNT_TOO_LARGE',
-        });
+      discountPaise = lineDiscount + billDiscount;
       // Tax applies to the discounted goods value; shipping is not taxed here.
       taxPaise = Math.floor(((subtotalPaise - discountPaise) * rule.default_tax_bps) / 10000);
       totalPaise = subtotalPaise + shippingPaise + taxPaise - discountPaise;
@@ -1053,8 +1334,9 @@ export async function registerBillingRoutes(
       `INSERT INTO billing_invoices
         (id,idempotency_key,invoice_number,order_id,customer_id,channel,customer_name,customer_email,
          customer_phone,subtotal_paise,shipping_paise,discount_paise,tax_paise,total_paise,
-         settings_snapshot,created_by,customer_address,payment_method,note,event_id,replaces_invoice_id,edit_reason)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+         settings_snapshot,created_by,customer_address,payment_method,note,event_id,replaces_invoice_id,edit_reason,
+         coupon_code,coupon_discount_paise)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
       [
         invoiceId,
         b.idempotencyKey,
@@ -1078,8 +1360,16 @@ export async function registerBillingRoutes(
         b.channel === 'offline' ? (b.eventId ?? null) : null,
         edit?.replacesInvoiceId ?? null,
         edit?.reason ?? '',
+        coupon?.code ?? '',
+        coupon?.discountPaise ?? 0,
       ],
     );
+    if (coupon)
+      await client.query(
+        `INSERT INTO billing_coupon_uses(invoice_id,voucher_id,customer_phone,discount_paise)
+         VALUES($1,$2,$3,$4)`,
+        [invoiceId, coupon.id, customerPhone, coupon.discountPaise],
+      );
     for (const sale of eventSales)
       await client.query(
         `INSERT INTO event_movements(id,event_id,product_id,kind,quantity,invoice_id,source_key,actor_id)
@@ -1094,12 +1384,12 @@ export async function registerBillingRoutes(
           session.user.id,
         ],
       );
-    for (const line of lines) {
+    for (const [position, line] of lines.entries()) {
       const invoiceItemId = randomUUID();
       await client.query(
         `INSERT INTO billing_invoice_items
-          (id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,hsn)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          (id,invoice_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise,hsn,discount_paise,position)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
         [
           invoiceItemId,
           invoiceId,
@@ -1110,6 +1400,8 @@ export async function registerBillingRoutes(
           line.unitPricePaise,
           line.unitPricePaise * line.quantity,
           line.hsn || '',
+          line.discountPaise ?? 0,
+          position + 1,
         ],
       );
       if (line.orderItemId)
@@ -1120,26 +1412,35 @@ export async function registerBillingRoutes(
         );
       for (const unit of line.units || [])
         await client.query(
-          'INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code) VALUES($1,$2,$3)',
-          [invoiceItemId, unit.id, unit.serialCode],
+          `INSERT INTO billing_invoice_item_units(invoice_item_id,unit_id,serial_code,pieces,net_paise)
+           VALUES($1,$2,$3,$4,$5)`,
+          [
+            invoiceItemId,
+            unit.id,
+            unit.serialCode,
+            unit.pieces ?? null,
+            line.units!.length === 1 ? (line.netPaise ?? null) : null,
+          ],
         );
     }
-    // Each piece keeps what it really sold for: its line price less its share of the bill
-    // discount. The stock sheet's profit per SKU reads this.
-    if (b.channel === 'offline')
+    // Each piece keeps what it really sold for after every discount; the stock sheet's profit
+    // per SKU reads this. A set collects the money for its single cars until its last one goes.
+    if (b.channel === 'offline') {
+      const via = b.eventId ? 'event' : 'counter';
       await client.query(
-        `UPDATE inventory_units u SET sold_via=$3,
-           sold_price_paise=round(i.unit_price_paise * ($4::numeric - $5) / GREATEST($4, 1))
-          FROM billing_invoice_item_units iu JOIN billing_invoice_items i ON i.id=iu.invoice_item_id
-         WHERE i.invoice_id=$1 AND iu.unit_id=u.id AND u.state='sold' AND u.sale_reference=$2`,
-        [
-          invoiceId,
-          number.rows[0].value,
-          b.eventId ? 'event' : 'counter',
-          subtotalPaise,
-          discountPaise,
-        ],
+        `UPDATE inventory_units u SET sold_via=$2,sold_price_paise=iu.net_paise
+           FROM billing_invoice_item_units iu JOIN billing_invoice_items i ON i.id=iu.invoice_item_id
+          WHERE i.invoice_id=$1 AND iu.unit_id=u.id AND iu.pieces IS NULL AND u.state='sold'`,
+        [invoiceId, via],
       );
+      await client.query(
+        `UPDATE inventory_units u SET pieces_sold_paise=u.pieces_sold_paise+COALESCE(iu.net_paise,0),
+             sold_price_paise=CASE WHEN u.state='sold' THEN u.pieces_sold_paise+COALESCE(iu.net_paise,0) END
+           FROM billing_invoice_item_units iu JOIN billing_invoice_items i ON i.id=iu.invoice_item_id
+          WHERE i.invoice_id=$1 AND iu.unit_id=u.id AND iu.pieces IS NOT NULL`,
+        [invoiceId],
+      );
+    }
     for (const [index, tender] of tenders.entries())
       await client.query(
         `INSERT INTO billing_invoice_payments(id,invoice_id,method,amount_paise,reference,position)
@@ -1197,6 +1498,7 @@ export async function registerBillingRoutes(
             note: { type: 'string', maxLength: 500 },
             shippingPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
             discountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
+            couponCode: { type: 'string', maxLength: 32, pattern: '^[A-Za-z0-9-]*$' },
             idempotencyKey: { type: 'string', format: 'uuid' },
             items: issueProperties.items,
           },
@@ -1481,6 +1783,65 @@ export async function registerBillingRoutes(
         await client.query('SELECT 1 FROM catalogue_products WHERE id=$1 FOR UPDATE', [
           item.product_id,
         ]);
+        // Single cars from a set go back into the set; the set itself comes back into stock
+        // only if this bill (or a later one) had sold its last car.
+        const setSale = await client.query<{
+          unit_id: string;
+          pieces: number;
+          net_paise: number | null;
+          state: string;
+        }>(
+          `SELECT iu.unit_id,iu.pieces,iu.net_paise,u.state FROM billing_invoice_item_units iu
+             JOIN inventory_units u ON u.id=iu.unit_id
+            WHERE iu.invoice_item_id=$1 AND iu.pieces IS NOT NULL FOR UPDATE OF u`,
+          [item.id],
+        );
+        if (setSale.rowCount) {
+          const set = setSale.rows[0];
+          const wasSoldOut = set.state === 'sold';
+          await client.query(
+            `UPDATE inventory_units SET pieces_left=pieces_left+$2,
+                pieces_sold_paise=GREATEST(0,pieces_sold_paise-$3)
+                ${wasSoldOut ? ",state='available',sold_at=NULL,sale_reference=NULL,event_id=$4" : ''}
+              WHERE id=$1`,
+            wasSoldOut
+              ? [set.unit_id, set.pieces, set.net_paise ?? 0, toStall ? invoice.event_id : null]
+              : [set.unit_id, set.pieces, set.net_paise ?? 0],
+          );
+          restockedTo = toStall ? 'event' : 'store';
+          if (wasSoldOut) {
+            if (toStall)
+              await client.query(
+                `INSERT INTO event_stock(event_id,product_id,quantity) VALUES($1,$2,1)
+                 ON CONFLICT (event_id,product_id) DO UPDATE SET quantity=event_stock.quantity+1`,
+                [invoice.event_id, item.product_id],
+              );
+            else {
+              const store = await client.query<{ available: number }>(
+                'UPDATE catalogue_products SET available=available+1,updated_at=now() WHERE id=$1 RETURNING available',
+                [item.product_id],
+              );
+              await client.query(
+                `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
+                 VALUES($1,$2,1,$3,$4,$5,$6)`,
+                [
+                  randomUUID(),
+                  item.product_id,
+                  store.rows[0].available,
+                  `Bill ${invoice.invoice_number} cancelled: ${reason}`.slice(0, 500),
+                  `void:${correctionId}:${item.id}`,
+                  actorId,
+                ],
+              );
+            }
+          }
+          await client.query(
+            `INSERT INTO billing_correction_lines(correction_id,invoice_item_id,quantity,restocked_to)
+             VALUES($1,$2,$3,$4)`,
+            [correctionId, item.id, item.quantity, restockedTo],
+          );
+          continue;
+        }
         if (toStall) {
           restockedTo = 'event';
           await client.query(
@@ -1535,6 +1896,8 @@ export async function registerBillingRoutes(
         [correctionId, item.id, item.quantity, restockedTo],
       );
     }
+    // A coupon used on a cancelled bill can be used again.
+    await client.query('DELETE FROM billing_coupon_uses WHERE invoice_id=$1', [invoice.id]);
     await client.query(
       'INSERT INTO billing_tally_jobs(id,invoice_id,correction_id) VALUES($1,$2,$3)',
       [randomUUID(), invoice.id, correctionId],
@@ -1634,6 +1997,7 @@ export async function registerBillingRoutes(
             note: { type: 'string', maxLength: 500 },
             shippingPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
             discountPaise: { type: 'integer', minimum: 0, maximum: 10000000 },
+            couponCode: { type: 'string', maxLength: 32, pattern: '^[A-Za-z0-9-]*$' },
             idempotencyKey: { type: 'string', format: 'uuid' },
             items: issueProperties.items,
           },

@@ -3723,6 +3723,351 @@ suite('production catalogue and identity against PostgreSQL', () => {
     ).toEqual(pieces.map((piece) => piece.code).sort());
   });
 
+  it('bills one row per SKU at its sticker price, with row discounts, set cars and coupons', async () => {
+    const password = 'desk password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), seller: randomUUID(), owner: randomUUID() };
+    const emails = {
+      admin: `desk-admin-${randomUUID()}@example.com`,
+      seller: `desk-seller-${randomUUID()}@example.com`,
+      owner: `desk-owner-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Desk Admin',$2,$7,'admin',now()),($3,'Desk Seller',$4,$7,'seller',now()),
+             ($5,'Desk Owner',$6,$7,'super_admin',now())`,
+      [ids.admin, emails.admin, ids.seller, emails.seller, ids.owner, emails.owner, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), ids.admin],
+    );
+    const taxBps = (
+      await pool.query<{ default_tax_bps: number }>(
+        'SELECT default_tax_bps FROM billing_settings WHERE active',
+      )
+    ).rows[0].default_tax_bps;
+    const withTax = (paise: number) => paise + Math.floor((paise * taxBps) / 10000);
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const seller = await headersFor(emails.seller);
+    const owner = await headersFor(emails.owner);
+    // Fresh stock in: two F80s at different sticker prices and a set of 6. Not on the website.
+    const name = `Desk F80 ${randomUUID().slice(0, 6)}`;
+    const setName = `Desk BMW Set ${randomUUID().slice(0, 6)}`;
+    const stocked = await app.inject({
+      method: 'POST',
+      url: '/api/admin/stock-in',
+      headers: admin,
+      payload: {
+        supplierName: `Desk Supplier ${randomUUID().slice(0, 6)}`,
+        rows: [
+          { name, brand: 'Bburago', purchasePricePaise: 75000, stickerPricePaise: 99900 },
+          { name, brand: 'Bburago', purchasePricePaise: 75000, stickerPricePaise: 89900 },
+          {
+            name: setName,
+            brand: 'Majorette',
+            purchasePricePaise: 300000,
+            stickerPricePaise: 399900,
+            piecesInSet: 6,
+          },
+        ],
+      },
+    });
+    expect(stocked.statusCode, stocked.body).toBe(201);
+    // SKUs are given out model by model, so each piece is found by its sticker price.
+    const stockedPieces = stocked.json().receipt.pieces as {
+      code: string;
+      productId: string;
+      stickerPricePaise: number;
+    }[];
+    const find = (sticker: number) => stockedPieces.find((p) => p.stickerPricePaise === sticker)!;
+    const [dear, cheap, set] = [find(99900), find(89900), find(399900)];
+    const bill = (headers: Record<string, string>, payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers,
+        payload: {
+          channel: 'offline',
+          idempotencyKey: randomUUID(),
+          customerName: 'Walk-in customer',
+          ...payload,
+        },
+      });
+    const piece = async (code: string) =>
+      (
+        await pool.query(
+          `SELECT state,sold_price_paise,sold_via,pieces_left,pieces_sold_paise FROM inventory_units WHERE code=$1`,
+          [code],
+        )
+      ).rows[0];
+
+    // Without a scanned label an unpublished model is not on sale; with its SKU it is.
+    expect(
+      (
+        await bill(seller, {
+          paymentMethod: 'cash',
+          items: [{ productId: dear.productId, quantity: 1 }],
+        })
+      ).json().error.code,
+    ).toBe('PRODUCT_UNAVAILABLE');
+    // Sellers cannot give row discounts.
+    expect(
+      (
+        await bill(seller, {
+          paymentMethod: 'cash',
+          items: [
+            { productId: dear.productId, quantity: 1, unitCodes: [dear.code], discountPaise: 100 },
+          ],
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Two SKUs of the same model: two rows, each at its own sticker price, in the order scanned.
+    const two = await bill(admin, {
+      payments: [
+        { method: 'cash', amountPaise: 50000 },
+        { method: 'upi', amountPaise: withTax(99900 + 89900 - 10000) - 50000 },
+      ],
+      items: [
+        { productId: cheap.productId, quantity: 1, unitCodes: [cheap.code] },
+        { productId: dear.productId, quantity: 1, unitCodes: [dear.code], discountPaise: 10000 },
+      ],
+    });
+    expect(two.statusCode, two.body).toBe(201);
+    const twoInvoice = two.json().invoice as {
+      id: string;
+      subtotal_paise: number;
+      discount_paise: number;
+    };
+    expect(twoInvoice).toMatchObject({ subtotal_paise: 189800, discount_paise: 10000 });
+    const view = (
+      await app.inject({
+        method: 'GET',
+        url: `/api/billing/invoices/${twoInvoice.id}`,
+        headers: admin,
+      })
+    ).json();
+    expect(
+      view.invoice.items.map(
+        (item: { sku: string; unit_price_paise: number; discount_paise: number }) => [
+          item.sku,
+          item.unit_price_paise,
+          item.discount_paise,
+        ],
+      ),
+    ).toEqual([
+      [cheap.code, 89900, 0],
+      [dear.code, 99900, 10000],
+    ]);
+    expect(await piece(dear.code)).toMatchObject({
+      state: 'sold',
+      sold_price_paise: 89900,
+      sold_via: 'counter',
+    });
+    expect(await piece(cheap.code)).toMatchObject({ state: 'sold', sold_price_paise: 89900 });
+
+    // Single cars from the set, by a seller at a price per car: the set stays with 4 left.
+    const firstCars = await bill(seller, {
+      paymentMethod: 'cash',
+      items: [
+        {
+          productId: set.productId,
+          quantity: 2,
+          unitCodes: [set.code],
+          pieceSale: true,
+          unitPricePaise: 70000,
+        },
+      ],
+    });
+    expect(firstCars.statusCode, firstCars.body).toBe(201);
+    expect(await piece(set.code)).toMatchObject({
+      state: 'available',
+      pieces_left: 4,
+      pieces_sold_paise: 140000,
+      sold_price_paise: null,
+    });
+    const setStock = async () =>
+      (await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [set.productId]))
+        .rows[0].available;
+    expect(await setStock()).toBe(1);
+    expect(
+      (
+        await bill(seller, {
+          paymentMethod: 'cash',
+          items: [
+            {
+              productId: set.productId,
+              quantity: 5,
+              unitCodes: [set.code],
+              pieceSale: true,
+              unitPricePaise: 70000,
+            },
+          ],
+        })
+      ).json().error.code,
+    ).toBe('PIECES_LEFT');
+    // The whole set cannot be sold as one piece any more, only its remaining cars.
+    expect(
+      (
+        await bill(seller, {
+          paymentMethod: 'cash',
+          items: [
+            {
+              productId: set.productId,
+              quantity: 1,
+              unitCodes: [cheap.code],
+              pieceSale: true,
+              unitPricePaise: 70000,
+            },
+          ],
+        })
+      ).statusCode,
+    ).toBe(409);
+    const lastCars = await bill(seller, {
+      paymentMethod: 'cash',
+      items: [
+        {
+          productId: set.productId,
+          quantity: 4,
+          unitCodes: [set.code],
+          pieceSale: true,
+          unitPricePaise: 65000,
+        },
+      ],
+    });
+    expect(lastCars.statusCode, lastCars.body).toBe(201);
+    expect(await piece(set.code)).toMatchObject({
+      state: 'sold',
+      pieces_left: 0,
+      pieces_sold_paise: 400000,
+      sold_price_paise: 400000,
+    });
+    expect(await setStock()).toBe(0);
+    const sheet = (
+      await app.inject({
+        method: 'GET',
+        url: `/api/admin/stock-sheet?q=${set.code}`,
+        headers: admin,
+      })
+    ).json();
+    expect(sheet.items[0]).toMatchObject({
+      status: 'sold',
+      soldPricePaise: 400000,
+      profitPaise: 100000,
+    });
+    // Cancelling the first bill puts its 2 cars back: the set is in stock again with 2 left.
+    const cancelled = await app.inject({
+      method: 'POST',
+      url: `/api/billing/invoices/${firstCars.json().invoice.id}/cancel`,
+      headers: owner,
+      payload: { reason: 'Customer returned the cars' },
+    });
+    expect(cancelled.statusCode, cancelled.body).toBe(201);
+    expect(await piece(set.code)).toMatchObject({
+      state: 'available',
+      pieces_left: 2,
+      pieces_sold_paise: 260000,
+      sold_price_paise: null,
+    });
+    expect(await setStock()).toBe(1);
+
+    // A shop coupon, usable once: anyone may apply it; it is freed when its bill is cancelled.
+    const coupon = `DESK${randomUUID().slice(0, 6).toUpperCase()}`;
+    await pool.query(
+      `INSERT INTO commerce_vouchers(id,code,kind,value,minimum_subtotal_paise,use_scope,expires_at,created_by)
+       VALUES($1,$2,'percent',1000,0,'global_once',now()+interval '1 day',$3)`,
+      [randomUUID(), coupon, ids.owner],
+    );
+    expect(
+      (
+        await bill(seller, {
+          couponCode: 'NOPE-1234',
+          paymentMethod: 'cash',
+          items: [
+            {
+              productId: set.productId,
+              quantity: 1,
+              unitCodes: [set.code],
+              pieceSale: true,
+              unitPricePaise: 70000,
+            },
+          ],
+        })
+      ).json().error.code,
+    ).toBe('COUPON_INVALID');
+    const couponBill = await bill(seller, {
+      couponCode: coupon.toLowerCase(),
+      paymentMethod: 'cash',
+      items: [
+        {
+          productId: set.productId,
+          quantity: 1,
+          unitCodes: [set.code],
+          pieceSale: true,
+          unitPricePaise: 70000,
+        },
+      ],
+    });
+    expect(couponBill.statusCode, couponBill.body).toBe(201);
+    expect(couponBill.json().invoice).toMatchObject({
+      coupon_code: coupon,
+      coupon_discount_paise: 7000,
+      discount_paise: 7000,
+      total_paise: withTax(63000),
+    });
+    expect(await piece(set.code)).toMatchObject({
+      pieces_left: 1,
+      pieces_sold_paise: 260000 + 63000,
+    });
+    expect(
+      (
+        await bill(seller, {
+          couponCode: coupon,
+          paymentMethod: 'cash',
+          items: [
+            {
+              productId: set.productId,
+              quantity: 1,
+              unitCodes: [set.code],
+              pieceSale: true,
+              unitPricePaise: 70000,
+            },
+          ],
+        })
+      ).json().error.code,
+    ).toBe('COUPON_USED');
+    await app.inject({
+      method: 'POST',
+      url: `/api/billing/invoices/${couponBill.json().invoice.id}/cancel`,
+      headers: owner,
+      payload: { reason: 'Wrong coupon' },
+    });
+    expect(
+      (
+        await pool.query('SELECT 1 FROM billing_coupon_uses WHERE invoice_id=$1', [
+          couponBill.json().invoice.id,
+        ])
+      ).rowCount,
+    ).toBe(0);
+    expect(await piece(set.code)).toMatchObject({ pieces_left: 2, pieces_sold_paise: 260000 });
+  });
+
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {
     const password = 'bill edit password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });

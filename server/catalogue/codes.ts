@@ -38,6 +38,11 @@ export type ScannedCode = {
     /** The event this unit is at, if it was taken to one. */
     eventId: string | null;
     eventName: string | null;
+    /** This piece's own price, printed on its label. */
+    stickerPricePaise: number | null;
+    /** A boxed set: how many cars it holds and how many are still in it. */
+    piecesTotal: number;
+    piecesLeft: number;
   } | null;
 };
 
@@ -58,6 +63,7 @@ export async function resolveCode(
         p.published_at IS NOT NULL AS on_sale,p.serial_tracking,
         (SELECT url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY slot LIMIT 1) AS image,
         u.code AS unit_code,u.serial_code,u.state,u.sold_at,u.event_id,ue.name AS event_name,
+        u.sticker_price_paise,u.pieces_total,u.pieces_left,
         COALESCE(o.order_number,u.sale_reference) AS sold_on,
         (SELECT quantity FROM event_stock es WHERE es.product_id=p.id AND es.event_id=$2::uuid) AS event_quantity,
         (SELECT e.name FROM event_stock es JOIN events e ON e.id=es.event_id
@@ -102,6 +108,9 @@ export async function resolveCode(
           soldOn: (row.sold_on as string | null) ?? null,
           eventId: (row.event_id as string | null) ?? null,
           eventName: (row.event_name as string | null) ?? null,
+          stickerPricePaise: (row.sticker_price_paise as number | null) ?? null,
+          piecesTotal: (row.pieces_total as number) ?? 1,
+          piecesLeft: (row.pieces_left as number) ?? 1,
         }
       : null,
   };

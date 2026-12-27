@@ -1567,3 +1567,182 @@
 .label-design-tools select {
   width: auto;
 }
+
+/* Billing desk: laid out like the shop's own bill sheet. */
+.desk-sell-from {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.desk-head {
+  display: grid;
+  grid-template-columns: 1fr 1fr 2fr 1fr;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.desk-head input[readonly] {
+  color: var(--muted);
+}
+.desk-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 16px;
+  align-items: start;
+}
+.desk-scan {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  border: 2px solid var(--yellow);
+  border-radius: 4px;
+}
+.desk-scan input {
+  flex: 1;
+  border: 0;
+  background: none;
+  font-size: 18px;
+  padding: 6px 0;
+}
+.desk-scan input:focus {
+  outline: none;
+}
+.desk-scan:focus-within {
+  outline: 2px solid var(--yellow);
+  outline-offset: 2px;
+}
+.desk-table th,
+.desk-table td {
+  white-space: nowrap;
+}
+.desk-table td:nth-child(3) {
+  white-space: normal;
+  min-width: 200px;
+}
+.desk-table td small {
+  display: block;
+  color: var(--muted);
+}
+.desk-table .link-button {
+  font-size: inherit;
+}
+.desk-empty {
+  padding: 24px 0;
+  text-align: center;
+}
+.desk-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.desk-preview {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.desk-preview img,
+.desk-preview .photo-missing {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+.desk-preview h3 {
+  margin: 0 0 4px;
+}
+.desk-preview p {
+  margin: 0 0 4px;
+}
+.desk-preview-price {
+  font-size: 22px;
+  font-weight: 700;
+}
+.desk-preview > p.muted {
+  grid-column: 1 / -1;
+}
+.desk-totals > p {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 0 8px;
+}
+.desk-grand {
+  padding-top: 8px;
+  border-top: 2px solid var(--line);
+  font-size: 22px;
+}
+.desk-coupon,
+.desk-payment label {
+  display: block;
+  margin: 10px 0;
+}
+.desk-coupon span,
+.desk-payment label span {
+  display: flex;
+  gap: 6px;
+}
+.desk-coupon input,
+.desk-payment input {
+  flex: 1;
+  min-width: 0;
+}
+.desk-payment {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.desk-payment legend {
+  padding: 0 6px;
+  font-weight: 700;
+}
+.desk-payment p {
+  margin: 6px 0 0;
+  font-weight: 700;
+}
+.desk-buttons {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 8px;
+  margin: 12px 0 8px;
+}
+@media (max-width: 1100px) {
+  .desk-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 768px) {
+  .desk-head {
+    grid-template-columns: 1fr 1fr;
+  }
+  .desk-head .desk-wide {
+    grid-column: 1 / -1;
+  }
+}
+.desk-head input,
+.desk-side input,
+.desk-sell-from select {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.desk,
+.desk-body,
+.desk-sheet,
+.desk-side {
+  min-width: 0;
+}
+@media (max-width: 768px) {
+  .desk-sell-from {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+}
+/* Wide sheets scroll inside their box; without this, phone browsers size the page to the
+   table's full width and zoom out, which puts taps on the wrong buttons. */
+.table-wrap:has(> table.sheet) {
+  contain: layout paint;
+}

@@ -201,12 +201,18 @@ export interface Invoice {
     created_by: string;
     created_at: string;
   }[];
+  coupon_code?: string;
+  coupon_discount_paise?: number;
   items: {
     product_id: string | null;
     sku: string;
     name: string;
     hsn: string;
     quantity: number;
+    /** A discount in rupees on this row (counter and event bills). */
+    discount_paise?: number;
+    /** For single cars sold out of a set: how many cars this row sold. */
+    set_pieces?: number | null;
     unit_price_paise: number;
     line_total_paise: number;
     /** Serial labels of the numbered units sold on this line. */

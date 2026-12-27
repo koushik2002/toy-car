@@ -55,24 +55,27 @@ export function InvoiceDocument({
         <table>
           <thead>
             <tr>
-              <th>Item / code</th>
+              <th>Sl no</th>
+              <th>SKU</th>
+              <th>Product name</th>
               {showHsn && <th>HSN</th>}
               <th>Qty</th>
-              <th>Unit price</th>
-              <th>Amount</th>
+              <th>Price</th>
+              <th>Disc (₹)</th>
+              <th>Net price</th>
             </tr>
           </thead>
           <tbody>
             {invoice.items.map((item, index) => (
               <tr key={index}>
-                <td>
-                  {item.name}
-                  {item.sku && item.sku !== 'CUSTOM' && <small>{item.sku}</small>}
-                </td>
+                <td>{index + 1}</td>
+                <td>{item.sku && item.sku !== 'CUSTOM' ? item.sku : '—'}</td>
+                <td>{item.name}</td>
                 {showHsn && <td>{item.hsn || '—'}</td>}
                 <td>{item.quantity}</td>
                 <td>{money(item.unit_price_paise)}</td>
-                <td>{money(item.line_total_paise)}</td>
+                <td>{item.discount_paise ? `−${money(item.discount_paise)}` : '—'}</td>
+                <td>{money(item.line_total_paise - (item.discount_paise ?? 0))}</td>
               </tr>
             ))}
           </tbody>
@@ -85,7 +88,10 @@ export function InvoiceDocument({
         </p>
         {invoice.discount_paise > 0 && (
           <p>
-            <span>Discount</span>
+            <span>
+              Discount
+              {invoice.coupon_code ? ` (incl. coupon ${invoice.coupon_code})` : ''}
+            </span>
             <b>−{money(invoice.discount_paise)}</b>
           </p>
         )}
