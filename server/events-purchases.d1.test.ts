@@ -1,21 +1,23 @@
 // Events, stock in and piece SKUs (D1)
 // Ported from server/integration.test.ts (PostgreSQL) to run against a local D1 database in
 // Miniflare. Each file gets a fresh database with every migration applied.
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.js';
-import { decryptPayload, hashToken } from './identity/security.js';
 import { hashPassword } from './identity/passwords.js';
-import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import type { ServerConfig } from './config.js';
-import type { Db } from './db/d1.js';
+import { assertChanges, assertThat, NOW, sql, type Db } from './db/d1.js';
 import { r2BindingStore, type R2BucketLike } from './platform/files.js';
 import { createTestDatabase } from './test-support/d1.js';
-import { registerRazorpayWebhook } from './commerce/webhook.js';
-import { sendOrderConfirmations } from './commerce/notification-worker.js';
-import { expirePendingCheckouts } from './commerce/checkout.js';
 
 // D1 serialises writes but requests still interleave, so these run truly at the same time.
+// The test harness types only the DB binding; the R2 bucket binding is FILES.
+const filesOf = (harness: { env: unknown }) => (harness.env as { FILES: R2BucketLike }).FILES;
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// Starting the competing write a little later on some rounds lets each side win sometimes.
+const staggers = [0, 0, 5, 15, 40, 80];
+
 const simultaneously = <T>(tasks: (() => Promise<T>)[]): Promise<T[]> =>
   Promise.all(tasks.map((task) => task()));
 
@@ -32,12 +34,11 @@ describe('Events, stock in and piece SKUs (D1)', () => {
   let pool: Db;
   let app: Awaited<ReturnType<typeof createApp>>;
   const origin = { origin: config.allowedOrigins[0] };
-  const email = `buyer-${randomUUID()}@example.com`;
 
   beforeAll(async () => {
     harness = await createTestDatabase();
     pool = harness.db;
-    app = await createApp(pool, config, { files: r2BindingStore(harness.env.FILES as R2BucketLike) });
+    app = await createApp(pool, config, { files: r2BindingStore(filesOf(harness)) });
   }, 60000);
   afterAll(async () => {
     await app?.close();
@@ -47,7 +48,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
 
   it('freezes stock online while it is at an event, sells it there and brings it back', async () => {
     const password = 'event stock password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), seller: randomUUID(), owner: randomUUID() };
     const emails = {
       admin: `event-admin-${randomUUID()}@example.com`,
@@ -56,13 +57,13 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Event Admin',$2,$5,'admin',now()),($3,'Event Seller',$4,$5,'seller',now()),
-             ($6,'Event Owner',$7,$5,'super_admin',now())`,
+       VALUES($1,'Event Admin',$2,$5,'admin',${NOW}),($3,'Event Seller',$4,$5,'seller',${NOW}),
+             ($6,'Event Owner',$7,$5,'super_admin',${NOW})`,
       [ids.admin, emails.admin, ids.seller, emails.seller, hash, ids.owner, emails.owner],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,${NOW}
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), ids.admin],
     );
@@ -70,8 +71,8 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     const numbered = randomUUID();
     await pool.query(
       `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at,serial_tracking)
-       VALUES($1,$2,'Event Bulk Car','Acme','Event',20000,20000,3,now(),false),
-             ($3,$4,'Event Numbered Car','Acme','Event',90000,90000,2,now(),true)`,
+       VALUES($1,$2,'Event Bulk Car','Acme','Event',20000,20000,3,${NOW},false),
+             ($3,$4,'Event Numbered Car','Acme','Event',90000,90000,2,${NOW},true)`,
       [bulk, `EVT-${randomUUID()}`, numbered, `EVT-${randomUUID()}`],
     );
     for (const id of [randomUUID(), randomUUID()])
@@ -81,7 +82,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
         `EVT-UNIT-${randomUUID()}`,
       ]);
     const codes = await pool.query<{ id: string; code: string }>(
-      `SELECT p.code, p.id FROM catalogue_products p WHERE p.id=ANY($1::uuid[])
+      `SELECT p.code, p.id FROM catalogue_products p WHERE p.id IN (SELECT value FROM json_each($1))
        UNION ALL SELECT u.code, u.id FROM inventory_units u WHERE u.product_id=$2 ORDER BY 1`,
       [[bulk, numbered], numbered],
     );
@@ -107,11 +108,8 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     };
     const admin = await headersFor(emails.admin);
     const seller = await headersFor(emails.seller);
-    const today = (
-      await pool.query<{ d: string }>(
-        "SELECT to_char((now() AT TIME ZONE 'Asia/Kolkata')::date,'YYYY-MM-DD') AS d",
-      )
-    ).rows[0].d;
+    const today = (await pool.query<{ d: string }>("SELECT date('now','+330 minutes') AS d"))
+      .rows[0].d;
     const created = await app.inject({
       method: 'POST',
       url: '/api/events',
@@ -288,7 +286,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     ).toBeNull();
     expect((await scan(codeOf(bulk), 'out')).json().error.code).toBe('EVENT_CLOSED');
     const audit = await pool.query<{ n: number }>(
-      'SELECT count(*)::int AS n FROM event_movements WHERE event_id=$1',
+      'SELECT count(*) AS n FROM event_movements WHERE event_id=$1',
       [event.id],
     );
     expect(audit.rows[0].n).toBe(10);
@@ -296,7 +294,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
 
   it('stocks in supplier deliveries piece by piece with their own SKUs and prices', async () => {
     const password = 'purchase password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), seller: randomUUID() };
     const emails = {
       admin: `buy-admin-${randomUUID()}@example.com`,
@@ -304,7 +302,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Buy Admin',$2,$5,'admin',now()),($3,'Buy Seller',$4,$5,'seller',now())`,
+       VALUES($1,'Buy Admin',$2,$5,'admin',${NOW}),($3,'Buy Seller',$4,$5,'seller',${NOW})`,
       [ids.admin, emails.admin, ids.seller, emails.seller, hash],
     );
     // An older model counted only by quantity, with 2 on the shelf.
@@ -312,7 +310,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     const brand = `Acme ${randomUUID().slice(0, 6)}`;
     await pool.query(
       `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,serial_tracking,published_at)
-       VALUES($1,$2,'Older Car',$3,$3,30000,30000,2,false,now())`,
+       VALUES($1,$2,'Older Car',$3,$3,30000,30000,2,false,${NOW})`,
       [older, `BUY-${randomUUID()}`, brand],
     );
     const headersFor = async (email: string) => {
@@ -530,7 +528,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
 
   it('opens and closes events on their times and reports every piece with its profit', async () => {
     const password = 'clock password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), seller: randomUUID() };
     const emails = {
       admin: `clock-admin-${randomUUID()}@example.com`,
@@ -538,12 +536,12 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Clock Admin',$2,$5,'admin',now()),($3,'Clock Seller',$4,$5,'seller',now())`,
+       VALUES($1,'Clock Admin',$2,$5,'admin',${NOW}),($3,'Clock Seller',$4,$5,'seller',${NOW})`,
       [ids.admin, emails.admin, ids.seller, emails.seller, hash],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+       SELECT $1,'Tiny Kars','TK',0,true,$2,${NOW}
         WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
       [randomUUID(), ids.admin],
     );
@@ -604,9 +602,10 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     expect(
       (await pool.query('SELECT status FROM events WHERE id=$1', [event.id])).rows[0].status,
     ).toBe('planned');
-    await pool.query("UPDATE events SET starts_at=now()-interval '1 minute' WHERE id=$1", [
-      event.id,
-    ]);
+    await pool.query(
+      "UPDATE events SET starts_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute') WHERE id=$1",
+      [event.id],
+    );
     await runEventClock(pool);
     const status = async () =>
       (await pool.query('SELECT status,auto_closed FROM events WHERE id=$1', [event.id])).rows[0];
@@ -690,7 +689,10 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     expect(cars.statusCode, cars.body).toBe(201);
 
     // Past its end time the clock closes it: unsold pieces go back on the website.
-    await pool.query("UPDATE events SET ends_at=now()-interval '1 second' WHERE id=$1", [event.id]);
+    await pool.query(
+      "UPDATE events SET ends_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second') WHERE id=$1",
+      [event.id],
+    );
     expect(await runEventClock(pool)).toBe(1);
     expect(await runEventClock(pool)).toBe(0);
     expect(await status()).toEqual({ status: 'closed', auto_closed: true });
@@ -771,7 +773,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
 
   it('keeps the 7-digit series for pieces, lets the super admin change a SKU and type one at stock in', async () => {
     const password = 'sku password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ids = { admin: randomUUID(), owner: randomUUID() };
     const emails = {
       admin: `sku-admin-${randomUUID()}@example.com`,
@@ -779,7 +781,7 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Sku Admin',$2,$5,'admin',now()),($3,'Sku Owner',$4,$5,'super_admin',now())`,
+       VALUES($1,'Sku Admin',$2,$5,'admin',${NOW}),($3,'Sku Owner',$4,$5,'super_admin',${NOW})`,
       [ids.admin, emails.admin, ids.owner, emails.owner, hash],
     );
     const headersFor = async (email: string) => {
@@ -859,5 +861,451 @@ describe('Events, stock in and piece SKUs (D1)', () => {
     expect(sheet.items.map((item: { code: string }) => item.code).sort()).toEqual(
       ['TK-OLD-1', typed].sort(),
     );
+  });
+  // ---------------------------------------------------------------------------------------------
+  // Races and rollbacks on D1: every workflow is one atomic batch that re-checks its reads.
+  // ---------------------------------------------------------------------------------------------
+  const staff = async (role: 'admin' | 'seller' | 'super_admin') => {
+    const password = `race password ${randomUUID()}`;
+    const emailAddress = `race-${role}-${randomUUID()}@example.com`;
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Race Staff',$2,$3,$4,${NOW})`,
+      [id, emailAddress, await hashPassword(password), role],
+    );
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: origin,
+      payload: { email: emailAddress, password },
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    return {
+      id,
+      headers: {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken as string,
+      },
+    };
+  };
+  const stockIn = async (headers: Record<string, string>, rows: Record<string, unknown>[]) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/admin/stock-in',
+      headers,
+      payload: { supplierName: `Race Supplier ${randomUUID().slice(0, 6)}`, rows },
+    });
+  const createEvent = async (headers: Record<string, string>, name: string) => {
+    const ist = (offsetMinutes: number) =>
+      new Date(Date.now() + offsetMinutes * 60000 + 330 * 60000).toISOString().slice(0, 16);
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/events',
+      headers,
+      payload: { name, startsAt: ist(-5), endsAt: ist(120) },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    return created.json().event as { id: string; status: string };
+  };
+  const scanOut = (
+    headers: Record<string, string>,
+    eventId: string,
+    code: string,
+    key = randomUUID(),
+  ) =>
+    app.inject({
+      method: 'POST',
+      url: `/api/events/${eventId}/scan`,
+      headers,
+      payload: { code, direction: 'out', idempotencyKey: key },
+    });
+  /** What checkout does when it reserves a store piece (conditional writes + asserts, one batch). */
+  const reserveOnline = (unitId: string, productId: string) =>
+    pool.batch([
+      sql`UPDATE inventory_units SET state='reserved' WHERE id=${unitId} AND state='available' AND event_id IS NULL`,
+      assertChanges(1, 'UNIT_UNAVAILABLE'),
+      sql`UPDATE catalogue_products SET available=available-1 WHERE id=${productId} AND available>=1`,
+      assertChanges(1, 'INSUFFICIENT_STOCK'),
+    ]);
+  /** What counter billing does when it sells a store piece. */
+  const sellAtCounter = (unitId: string, productId: string) =>
+    pool.batch([
+      sql`UPDATE inventory_units SET state='sold',sold_via='counter',sold_price_paise=1000 WHERE id=${unitId} AND state='available' AND event_id IS NULL`,
+      assertChanges(1, 'UNIT_UNAVAILABLE'),
+      sql`UPDATE catalogue_products SET available=available-1 WHERE id=${productId} AND available>=1`,
+      assertChanges(1, 'INSUFFICIENT_STOCK'),
+    ]);
+  /** What billing does when it sells a piece at a live event's stall. */
+  const sellAtStall = (eventId: string, unitId: string, productId: string) =>
+    pool.batch([
+      assertThat("(SELECT status FROM events WHERE id=$1)='live'", [eventId], 'EVENT_NOT_LIVE'),
+      sql`UPDATE event_stock SET quantity=quantity-1 WHERE event_id=${eventId} AND product_id=${productId} AND quantity>=1`,
+      assertChanges(1, 'INSUFFICIENT_STOCK'),
+      sql`UPDATE inventory_units SET state='sold',sold_via='event',sold_price_paise=1000 WHERE id=${unitId} AND state='available' AND event_id=${eventId}`,
+      assertChanges(1, 'UNIT_UNAVAILABLE'),
+      sql`INSERT INTO event_movements(id,event_id,product_id,unit_id,kind,quantity,source_key) VALUES(${randomUUID()},${eventId},${productId},${unitId},'sold',1,${`sale:${randomUUID()}`})`,
+    ]);
+  const unitsOf = async (productId: string) =>
+    (
+      await pool.query<{ id: string; code: string; state: string; event_id: string | null }>(
+        'SELECT id,code,state,event_id FROM inventory_units WHERE product_id=$1 ORDER BY code',
+        [productId],
+      )
+    ).rows;
+  const availableOf = async (productId: string) =>
+    (await pool.one<{ available: number }>('SELECT available FROM catalogue_products WHERE id=$1', [
+      productId,
+    ]))!.available;
+
+  it('lets exactly one of an event allocation and an online checkout take the same piece', async () => {
+    const admin = await staff('admin');
+    const saved = await stockIn(
+      admin.headers,
+      Array.from({ length: 6 }, () => ({
+        name: 'Race Car',
+        brand: `Race ${randomUUID().slice(0, 6)}`,
+        purchasePricePaise: 10000,
+        stickerPricePaise: 20000,
+      })).map((row, _index, all) => ({ ...row, brand: all[0].brand })),
+    );
+    expect(saved.statusCode, saved.body).toBe(201);
+    const pieces = saved.json().receipt.pieces as { code: string; productId: string }[];
+    const productId = pieces[0].productId;
+    const event = await createEvent(admin.headers, `Race Expo ${randomUUID().slice(0, 6)}`);
+    const ids = new Map((await unitsOf(productId)).map((unit) => [unit.code, unit.id]));
+
+    // One race per piece, in turn; the checkout starts later on some, so each side wins some.
+    const outcomes: { taken: boolean; reserved: boolean }[] = [];
+    for (const [index, piece] of pieces.entries())
+      outcomes.push(
+        await (async () => {
+          const [scan, online] = await Promise.allSettled([
+            scanOut(admin.headers, event.id, piece.code),
+            pause([0, 0, 2, 10, 60, 250][index]).then(() =>
+              reserveOnline(ids.get(piece.code)!, productId),
+            ),
+          ]);
+          const taken = scan.status === 'fulfilled' && scan.value.statusCode === 200;
+          const reserved = online.status === 'fulfilled';
+          if (!taken && scan.status === 'fulfilled')
+            expect(['UNIT_NOT_AVAILABLE', 'NOT_AVAILABLE_IN_STORE']).toContain(
+              scan.value.json().error.code,
+            );
+          if (process.env.RACE_LOG) console.log('allocation race', { taken, reserved });
+          return { taken, reserved };
+        })(),
+      );
+    // Exactly one side wins every piece.
+    for (const outcome of outcomes) expect(outcome.taken !== outcome.reserved).toBe(true);
+    const units = await unitsOf(productId);
+    const atEvent = units.filter((unit) => unit.event_id === event.id);
+    expect(atEvent.every((unit) => unit.state === 'available')).toBe(true);
+    expect(
+      units.filter((unit) => unit.state === 'reserved').every((unit) => unit.event_id === null),
+    ).toBe(true);
+    expect(atEvent.length).toBe(outcomes.filter((outcome) => outcome.taken).length);
+    // Store, stall and pieces agree.
+    expect(await availableOf(productId)).toBe(0);
+    const stall = await pool.one<{ quantity: number }>(
+      'SELECT quantity FROM event_stock WHERE event_id=$1 AND product_id=$2',
+      [event.id, productId],
+    );
+    expect(stall?.quantity ?? 0).toBe(atEvent.length);
+    const moved = await pool.one<{ n: number }>(
+      "SELECT count(*) AS n FROM event_movements WHERE event_id=$1 AND kind='out'",
+      [event.id],
+    );
+    expect(moved!.n).toBe(atEvent.length);
+
+    // The same scan sent twice at once moves one piece; the other is a replay.
+    const spare = await stockIn(admin.headers, [
+      { name: 'Spare Car', brand: 'Race Spare', purchasePricePaise: 1000, stickerPricePaise: 2000 },
+    ]);
+    const spareCode = spare.json().receipt.pieces[0].code as string;
+    const key = randomUUID();
+    const twice = await simultaneously([
+      () => scanOut(admin.headers, event.id, spareCode, key),
+      () => scanOut(admin.headers, event.id, spareCode, key),
+    ]);
+    expect(twice.map((response) => response.statusCode)).toEqual([200, 200]);
+    expect(twice.filter((response) => response.json().replay === true)).toHaveLength(1);
+    expect(
+      (await pool.one<{ n: number }>(
+        'SELECT count(*) AS n FROM event_movements WHERE source_key=$1',
+        [`scan:${key}`],
+      ))!.n,
+    ).toBe(1);
+  });
+
+  it('closes an event on the clock without racing a stall sale in flight', async () => {
+    const { runEventClock } = await import('./events/routes.js');
+    const admin = await staff('admin');
+    for (let round = 0; round < 3; round += 1) {
+      const brand = `Stall ${randomUUID().slice(0, 6)}`;
+      const saved = await stockIn(
+        admin.headers,
+        Array.from({ length: 3 }, () => ({
+          name: 'Stall Car',
+          brand,
+          purchasePricePaise: 10000,
+          stickerPricePaise: 20000,
+        })),
+      );
+      const pieces = saved.json().receipt.pieces as { code: string; productId: string }[];
+      const productId = pieces[0].productId;
+      const event = await createEvent(admin.headers, `Clock Race ${randomUUID().slice(0, 6)}`);
+      expect(event.status).toBe('live');
+      for (const piece of pieces)
+        expect((await scanOut(admin.headers, event.id, piece.code)).statusCode).toBe(200);
+      const target = (await unitsOf(productId)).find((unit) => unit.code === pieces[0].code)!;
+      await pool.query(
+        `UPDATE events SET ends_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second') WHERE id=$1`,
+        [event.id],
+      );
+
+      const [sale, clock] = await Promise.allSettled([
+        pause(staggers[round * 2]).then(() => sellAtStall(event.id, target.id, productId)),
+        runEventClock(pool),
+      ]);
+      if (process.env.RACE_LOG) console.log('clock race', { sale: sale.status });
+      expect(clock.status).toBe('fulfilled');
+      const sold = sale.status === 'fulfilled';
+      if (!sold)
+        expect(String((sale as PromiseRejectedResult).reason?.rule)).toMatch(/EVENT_NOT_LIVE/);
+      const units = await unitsOf(productId);
+      const event_ = await pool.one<{ status: string; auto_closed: boolean }>(
+        'SELECT status,auto_closed FROM events WHERE id=$1',
+        [event.id],
+      );
+      expect(event_).toEqual({ status: 'closed', auto_closed: true });
+      // Nothing is left at the closed event, and every unsold piece is back online.
+      expect(
+        units.filter((unit) => unit.state === 'available').every((unit) => unit.event_id === null),
+      ).toBe(true);
+      expect(units.filter((unit) => unit.state === 'sold')).toHaveLength(sold ? 1 : 0);
+      expect(await availableOf(productId)).toBe(sold ? 2 : 3);
+      const stall = await pool.one<{ quantity: number }>(
+        'SELECT quantity FROM event_stock WHERE event_id=$1 AND product_id=$2',
+        [event.id, productId],
+      );
+      expect(stall!.quantity).toBe(0);
+      const back = await pool.one<{ n: number | null }>(
+        "SELECT sum(quantity) AS n FROM event_movements WHERE event_id=$1 AND kind='back'",
+        [event.id],
+      );
+      expect(back!.n).toBe(sold ? 2 : 3);
+    }
+  });
+
+  it('gives every piece its own SKU when several stock-ins save at once, and rolls back a failed one', async () => {
+    const admin = await staff('admin');
+    const before = await pool.one<{ n: number }>('SELECT count(*) AS n FROM purchase_receipts');
+    const responses = await simultaneously(
+      Array.from(
+        { length: 5 },
+        (_, n) => () =>
+          stockIn(
+            admin.headers,
+            Array.from({ length: 4 }, (_unused, index) => ({
+              name: `Parallel Car ${n}-${index % 2}`,
+              brand: 'Parallel',
+              purchasePricePaise: 5000 + index,
+              stickerPricePaise: 9000,
+            })),
+          ),
+      ),
+    );
+    expect(responses.map((response) => response.statusCode)).toEqual([201, 201, 201, 201, 201]);
+    const codes = responses.flatMap((response) =>
+      (response.json().receipt.pieces as { code: string }[]).map((piece) => piece.code),
+    );
+    expect(codes).toHaveLength(20);
+    expect(new Set(codes).size).toBe(20);
+    expect(codes.every((code) => /^[1-9]\d{6}$/.test(code))).toBe(true);
+    // Each code scans to exactly its piece; the piece's serial is its code; no placeholders left.
+    const registered = await pool.query<{ code: string; serial_code: string; kind: string }>(
+      `SELECT c.code,u.serial_code,c.kind FROM catalogue_codes c JOIN inventory_units u ON u.id=c.unit_id
+        WHERE u.code IN (SELECT value FROM json_each($1))`,
+      [codes],
+    );
+    expect(registered.rows).toHaveLength(20);
+    expect(
+      registered.rows.every((row) => row.kind === 'unit' && row.serial_code === row.code),
+    ).toBe(true);
+    const numbers = new Set(
+      responses.map((response) => response.json().receipt.receiptNumber as string),
+    );
+    expect(numbers.size).toBe(5);
+
+    // Two stock-ins typing the same SKU at once: one saves, the other leaves nothing behind.
+    const typed = `TYPED-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const brand = `Rollback ${randomUUID().slice(0, 6)}`;
+    const raced = await simultaneously([
+      () =>
+        stockIn(admin.headers, [
+          { name: 'Typed A', brand, purchasePricePaise: 1, stickerPricePaise: 2, sku: typed },
+          { name: 'Typed A2', brand, purchasePricePaise: 1, stickerPricePaise: 2 },
+        ]),
+      () =>
+        stockIn(admin.headers, [
+          { name: 'Typed B', brand, purchasePricePaise: 1, stickerPricePaise: 2, sku: typed },
+          { name: 'Typed B2', brand, purchasePricePaise: 1, stickerPricePaise: 2 },
+        ]),
+    ]);
+    expect(raced.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+    expect(raced.find((response) => response.statusCode === 409)!.json().error.code).toBe(
+      'SKU_TAKEN',
+    );
+    const after = await pool.one<{ n: number }>('SELECT count(*) AS n FROM purchase_receipts');
+    expect(after!.n).toBe(before!.n + 6);
+    const models = await pool.query<{ name: string }>(
+      'SELECT name FROM catalogue_products WHERE brand=$1',
+      [brand],
+    );
+    expect(models.rows).toHaveLength(2);
+    const pieces = await pool.one<{ n: number }>(
+      'SELECT count(*) AS n FROM inventory_units u JOIN catalogue_products p ON p.id=u.product_id WHERE p.brand=$1',
+      [brand],
+    );
+    expect(pieces!.n).toBe(2);
+  });
+
+  it('lets exactly one of a reversal and a sale win, and keeps the books straight', async () => {
+    const admin = await staff('admin');
+    for (let round = 0; round < 3; round += 1) {
+      const saved = await stockIn(
+        admin.headers,
+        Array.from({ length: 3 }, () => ({
+          name: 'Reverse Car',
+          brand: `Reverse ${round} ${randomUUID().slice(0, 4)}`,
+          purchasePricePaise: 10000,
+          stickerPricePaise: 20000,
+        })).map((row, _index, all) => ({ ...row, brand: all[0].brand })),
+      );
+      expect(saved.statusCode, saved.body).toBe(201);
+      const receipt = saved.json().receipt as {
+        id: string;
+        pieces: { code: string; productId: string }[];
+      };
+      const productId = receipt.pieces[0].productId;
+      const target = (await unitsOf(productId))[0];
+      const [reversal, sale] = await Promise.allSettled([
+        app.inject({
+          method: 'POST',
+          url: `/api/admin/purchases/${receipt.id}/reverse`,
+          headers: admin.headers,
+          payload: { reason: 'Race test' },
+        }),
+        pause(staggers[round * 2]).then(() => sellAtCounter(target.id, productId)),
+      ]);
+      expect(reversal.status).toBe('fulfilled');
+      const reversed = reversal.status === 'fulfilled' && reversal.value.statusCode === 200;
+      const sold = sale.status === 'fulfilled';
+      if (process.env.RACE_LOG) console.log('reversal race', { reversed, sold });
+      expect(reversed !== sold).toBe(true);
+      const status = await pool.one<{ status: string }>(
+        'SELECT status FROM purchase_receipts WHERE id=$1',
+        [receipt.id],
+      );
+      const units = await unitsOf(productId);
+      if (reversed) {
+        expect(status!.status).toBe('reversed');
+        expect(units.every((unit) => unit.state === 'quarantine')).toBe(true);
+        expect(await availableOf(productId)).toBe(0);
+      } else {
+        expect(
+          (
+            reversal as PromiseFulfilledResult<{ json: () => { error: { code: string } } }>
+          ).value.json().error.code,
+        ).toBe('PURCHASE_STOCK_SOLD');
+        expect(status!.status).toBe('posted');
+        expect(units.filter((unit) => unit.state === 'available')).toHaveLength(2);
+        expect(units.filter((unit) => unit.state === 'sold')).toHaveLength(1);
+        expect(await availableOf(productId)).toBe(2);
+        // A failed reversal wrote no movement.
+        const movements = await pool.one<{ n: number }>(
+          "SELECT count(*) AS n FROM inventory_movements WHERE substr(source_key,1,length($1)+18)='purchase-reversal:' || $1",
+          [receipt.id],
+        );
+        expect(movements!.n).toBe(0);
+      }
+    }
+  });
+
+  it('keeps the supplier invoice in R2, readable after a restart, and replaces it cleanly', async () => {
+    const admin = await staff('admin');
+    const saved = await stockIn(admin.headers, [
+      { name: 'Invoice Car', brand: 'Invoice', purchasePricePaise: 1000, stickerPricePaise: 2000 },
+    ]);
+    const receiptId = saved.json().receipt.id as string;
+    const boundary = 'tinykarsr2boundary';
+    const upload = (target: typeof app, name: string, bytes: Buffer) =>
+      target.inject({
+        method: 'PUT',
+        url: `/api/admin/purchases/${receiptId}/attachment`,
+        headers: { ...admin.headers, 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: Buffer.concat([
+          Buffer.from(
+            `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+          ),
+          bytes,
+          Buffer.from(`\r\n--${boundary}--\r\n`),
+        ]),
+      });
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      randomBytes(64),
+    ]);
+    const first = await upload(app, 'photo.png', png);
+    expect(first.statusCode, first.body).toBe(201);
+    expect(first.json().attachment).toEqual({ fileName: 'photo.png', contentType: 'image/png' });
+    const row = await pool.one<{ object_key: string; size_bytes: number; content_type: string }>(
+      'SELECT object_key,size_bytes,content_type FROM purchase_attachments WHERE receipt_id=$1',
+      [receiptId],
+    );
+    expect(row!.object_key).toMatch(new RegExp(`^purchases/${receiptId}/[0-9a-f-]{36}$`));
+    expect(row).toMatchObject({ size_bytes: png.length, content_type: 'image/png' });
+    const bucket = filesOf(harness);
+    const object = await bucket.get(row!.object_key);
+    expect(Buffer.from(await object!.arrayBuffer()).equals(png)).toBe(true);
+
+    // A fresh app instance (as after a restart or on another Worker) serves the same file.
+    const restarted = await createApp(pool, config, { files: r2BindingStore(bucket) });
+    const download = await restarted.inject({
+      method: 'GET',
+      url: `/api/admin/purchases/${receiptId}/attachment`,
+      headers: admin.headers,
+    });
+    expect(download.statusCode).toBe(200);
+    expect(download.headers['content-type']).toBe('image/png');
+    expect(download.headers['content-disposition']).toContain('photo.png');
+    expect(download.rawPayload.equals(png)).toBe(true);
+
+    // Replacing it points the row at a new object and removes the old one.
+    const pdf = Buffer.from('%PDF-1.4\n% replacement\n');
+    expect((await upload(restarted, 'invoice.pdf', pdf)).statusCode).toBe(201);
+    const replaced = await pool.one<{ object_key: string }>(
+      'SELECT object_key FROM purchase_attachments WHERE receipt_id=$1',
+      [receiptId],
+    );
+    expect(replaced!.object_key).not.toBe(row!.object_key);
+    expect(await bucket.get(row!.object_key)).toBeNull();
+    await restarted.close();
+
+    // Without file storage configured, upload and download say so instead of failing.
+    const noFiles = await createApp(pool, config, { files: null });
+    expect((await upload(noFiles, 'invoice.pdf', pdf)).statusCode).toBe(503);
+    expect(
+      (
+        await noFiles.inject({
+          method: 'GET',
+          url: `/api/admin/purchases/${receiptId}/attachment`,
+          headers: admin.headers,
+        })
+      ).json().error.code,
+    ).toBe('FILES_NOT_CONFIGURED');
+    await noFiles.close();
   });
 });
