@@ -1,6 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import {
+  assertChanges,
+  assertThat,
+  BusinessRuleError,
+  DatabaseError,
+  nowIso,
+  registerColumns,
+  sql,
+  type Db,
+  type Statement,
+} from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { issueFullStoreCreditRefund } from './refund-service.js';
@@ -15,7 +25,7 @@ const idParams = {
   properties: {
     id: { type: 'string', format: 'uuid' },
   },
-} as const;
+};
 const transitions: Record<string, string> = {
   paid: 'processing',
   processing: 'shipped',
@@ -30,13 +40,14 @@ function fail(reply: FastifyReply, status: number, code: string, message: string
 // First photo and item count are folded into list rows so order cards can show thumbnails.
 const summaryColumns = `o.*,
   u.name AS customer_name, u.email AS customer_email,
-  COALESCE((SELECT sum(i.quantity) FROM commerce_order_items i WHERE i.order_id=o.id),0)::integer AS item_count,
-  ARRAY(SELECT img.url FROM commerce_order_items i
+  COALESCE((SELECT sum(i.quantity) FROM commerce_order_items i WHERE i.order_id=o.id),0) AS item_count,
+  (SELECT json_group_array(url) FROM (SELECT img.url FROM commerce_order_items i
     JOIN catalogue_product_images img ON img.product_id=i.product_id AND img.slot=1
-    WHERE i.order_id=o.id ORDER BY i.id LIMIT 3) AS preview_images,
+    WHERE i.order_id=o.id ORDER BY i.id LIMIT 3)) AS preview_images,
   (SELECT i.name FROM commerce_order_items i WHERE i.order_id=o.id ORDER BY i.id LIMIT 1) AS first_item_name,
-  (SELECT jsonb_build_object('kind',r.kind,'status',r.status) FROM commerce_order_requests r
+  (SELECT json_object('kind',r.kind,'status',r.status) FROM commerce_order_requests r
     WHERE r.order_id=o.id ORDER BY r.created_at DESC LIMIT 1) AS latest_request`;
+registerColumns('json', ['preview_images', 'latest_request']);
 
 function summary(row: Record<string, unknown>) {
   const address = (row.address_snapshot || {}) as Record<string, string>;
@@ -65,7 +76,7 @@ function summary(row: Record<string, unknown>) {
   };
 }
 
-async function detail(pool: Pool, id: string, customerId?: string) {
+async function detail(pool: Db, id: string, customerId?: string) {
   const order = await pool.query<Record<string, unknown>>(
     `SELECT ${summaryColumns} FROM commerce_orders o
        LEFT JOIN identity_users u ON u.id=o.customer_id
@@ -97,7 +108,7 @@ async function detail(pool: Pool, id: string, customerId?: string) {
     'SELECT id,invoice_number FROM billing_invoices WHERE order_id=$1',
     [id],
   );
-  const deliveredAt = row.delivered_at as Date | null;
+  const deliveredAt = row.delivered_at as string | null;
   return {
     ...summary(row),
     address: row.address_snapshot,
@@ -143,7 +154,7 @@ async function detail(pool: Pool, id: string, customerId?: string) {
   };
 }
 
-export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+export async function registerOrderRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   app.get('/api/orders', { schema: { tags: ['Orders'] } }, async (request, reply) => {
     const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
     if (!session) return reply;
@@ -256,65 +267,74 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
       const reason = request.body.reason.trim();
       if (reason.length < 3)
         return fail(reply, 400, 'REASON_REQUIRED', 'Tell us briefly what went wrong.');
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const order = await client.query<{ status: string; delivered_at: Date | null }>(
-          `SELECT status,delivered_at FROM commerce_orders
-            WHERE id=$1 AND customer_id=$2 AND channel='online' FOR UPDATE`,
-          [request.params.id, session.user.id],
-        );
-        if (!order.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
-        }
-        const { status, delivered_at: deliveredAt } = order.rows[0];
-        const allowed =
+      const order = await pool.query<{ status: string; delivered_at: string | null }>(
+        `SELECT status,delivered_at FROM commerce_orders
+          WHERE id=$1 AND customer_id=$2 AND channel='online'`,
+        [request.params.id, session.user.id],
+      );
+      if (!order.rowCount) return fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const notAllowed = () =>
+        fail(
+          reply,
+          409,
+          'REQUEST_NOT_ALLOWED',
           kind === 'cancel'
-            ? status === 'paid'
-            : status === 'delivered' &&
-              !!deliveredAt &&
-              Date.now() - deliveredAt.getTime() <= RETURN_WINDOW_DAYS * 86400000;
-        if (!allowed) {
-          await client.query('ROLLBACK');
-          return fail(
-            reply,
-            409,
-            'REQUEST_NOT_ALLOWED',
-            kind === 'cancel'
-              ? 'This order is already being prepared, so it can no longer be cancelled online.'
-              : `Returns can be requested within ${RETURN_WINDOW_DAYS} days of delivery.`,
-          );
-        }
-        const id = randomUUID();
-        await client.query(
-          `INSERT INTO commerce_order_requests
-            (id,order_id,customer_id,kind,reason,refund_preference)
-           VALUES($1,$2,$3,$4,$5,$6)`,
-          [
-            id,
-            request.params.id,
-            session.user.id,
-            kind,
-            reason,
-            request.body.refundPreference ?? 'source',
-          ],
+            ? 'This order is already being prepared, so it can no longer be cancelled online.'
+            : `Returns can be requested within ${RETURN_WINDOW_DAYS} days of delivery.`,
         );
-        await client.query(
-          `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id)
-           VALUES($1,$2,$3,$4,$5)`,
-          [
-            randomUUID(),
-            request.params.id,
-            kind === 'cancel' ? 'cancel_requested' : 'return_requested',
-            reason,
-            session.user.id,
-          ],
-        );
-        await client.query('COMMIT');
+      const { status, delivered_at: deliveredAt } = order.rows[0];
+      const returnCutoff = new Date(Date.now() - RETURN_WINDOW_DAYS * 86400000).toISOString();
+      const allowed =
+        kind === 'cancel'
+          ? status === 'paid'
+          : status === 'delivered' && !!deliveredAt && deliveredAt >= returnCutoff;
+      if (!allowed) return notAllowed();
+      try {
+        // The order is re-checked inside the batch: a staff member moving it on (or a refund) at
+        // the same moment makes this request fail instead of slipping past the rule.
+        await pool.batch([
+          kind === 'cancel'
+            ? assertThat(
+                "(SELECT status FROM commerce_orders WHERE id=$1) = 'paid'",
+                [request.params.id],
+                'REQUEST_NOT_ALLOWED',
+              )
+            : assertThat(
+                `(SELECT status='delivered' AND delivered_at IS NOT NULL AND delivered_at>=$2
+                    FROM commerce_orders WHERE id=$1)`,
+                [request.params.id, returnCutoff],
+                'REQUEST_NOT_ALLOWED',
+              ),
+          // commerce_one_open_request (UNIQUE per order while open) rejects a second request.
+          sql(
+            `INSERT INTO commerce_order_requests
+              (id,order_id,customer_id,kind,reason,refund_preference)
+             VALUES($1,$2,$3,$4,$5,$6)`,
+            [
+              randomUUID(),
+              request.params.id,
+              session.user.id,
+              kind,
+              reason,
+              request.body.refundPreference ?? 'source',
+            ],
+          ),
+          sql(
+            `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id)
+             VALUES($1,$2,$3,$4,$5)`,
+            [
+              randomUUID(),
+              request.params.id,
+              kind === 'cancel' ? 'cancel_requested' : 'return_requested',
+              reason,
+              session.user.id,
+            ],
+          ),
+        ]);
       } catch (error) {
-        await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505')
+        if (error instanceof BusinessRuleError && error.rule === 'REQUEST_NOT_ALLOWED')
+          return notAllowed();
+        if (error instanceof DatabaseError && error.code === '23505')
           return fail(
             reply,
             409,
@@ -322,8 +342,6 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
             'A request for this order is already being reviewed.',
           );
         throw error;
-      } finally {
-        client.release();
       }
       return reply.code(201).send({ order: await detail(pool, request.params.id) });
     },
@@ -372,9 +390,9 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
       }
       if (request.query.q?.trim()) {
         values.push(`%${request.query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
-        where.push(`(o.order_number ILIKE $${values.length} ESCAPE '\\'
-          OR u.name ILIKE $${values.length} ESCAPE '\\' OR u.email ILIKE $${values.length} ESCAPE '\\'
-          OR o.tracking_number ILIKE $${values.length} ESCAPE '\\')`);
+        where.push(`(o.order_number LIKE $${values.length} ESCAPE '\\'
+          OR u.name LIKE $${values.length} ESCAPE '\\' OR u.email LIKE $${values.length} ESCAPE '\\'
+          OR o.tracking_number LIKE $${values.length} ESCAPE '\\')`);
       }
       if (request.query.request === 'open')
         where.push(
@@ -453,90 +471,118 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
       const { status, idempotencyKey } = request.body;
       if (session.user.role === 'staff' && status !== 'out_for_delivery' && status !== 'delivered')
         return fail(reply, 403, 'FORBIDDEN', 'Staff can update the final delivery steps only.');
-      const client = await pool.connect();
-      let result: 'missing' | 'conflict' | 'invalid' | 'blocked' | 'existing' | 'updated';
-      try {
-        await client.query('BEGIN');
-        const order = await client.query<{ status: string; channel: string }>(
-          'SELECT status,channel FROM commerce_orders WHERE id=$1 FOR UPDATE',
-          [request.params.id],
+      const orderId = request.params.id;
+      const order = await pool.query<{ status: string; channel: string }>(
+        'SELECT status,channel FROM commerce_orders WHERE id=$1',
+        [orderId],
+      );
+      const priorResult = async () => {
+        const prior = await pool.query<{ order_id: string; status: string }>(
+          'SELECT order_id,status FROM commerce_order_events WHERE source_key=$1',
+          [idempotencyKey],
         );
-        if (!order.rowCount || order.rows[0].channel !== 'online') result = 'missing';
+        if (!prior.rowCount) return null;
+        return prior.rows[0].order_id === orderId && prior.rows[0].status === status
+          ? ('existing' as const)
+          : ('conflict' as const);
+      };
+      let result: 'missing' | 'conflict' | 'invalid' | 'blocked' | 'existing' | 'updated';
+      if (!order.rowCount || order.rows[0].channel !== 'online') result = 'missing';
+      else {
+        const prior = await priorResult();
+        const cancelPending = await pool.query(
+          `SELECT 1 FROM commerce_order_requests
+            WHERE order_id=$1 AND kind='cancel' AND status IN ('open','approved')`,
+          [orderId],
+        );
+        const from = order.rows[0].status;
+        if (prior) result = prior;
+        else if (transitions[from] !== status) result = 'invalid';
+        else if (cancelPending.rowCount && status !== 'delivered') result = 'blocked';
         else {
-          const prior = await client.query<{ order_id: string; status: string }>(
-            'SELECT order_id,status FROM commerce_order_events WHERE source_key=$1',
-            [idempotencyKey],
-          );
-          const cancelPending = await client.query(
-            `SELECT 1 FROM commerce_order_requests
-              WHERE order_id=$1 AND kind='cancel' AND status IN ('open','approved')`,
-            [request.params.id],
-          );
-          if (prior.rowCount)
-            result =
-              prior.rows[0].order_id === request.params.id && prior.rows[0].status === status
-                ? 'existing'
-                : 'conflict';
-          else if (transitions[order.rows[0].status] !== status) result = 'invalid';
-          else if (cancelPending.rowCount && status !== 'delivered') result = 'blocked';
-          else {
-            const courier = request.body.courier?.trim() || '';
-            const tracking = request.body.trackingNumber?.trim() || '';
-            const recipient = request.body.recipient?.trim() || '';
-            await client.query(
-              `UPDATE commerce_orders SET status=$2,updated_at=now(),
-            delivered_at=CASE WHEN $2='delivered' THEN now() ELSE delivered_at END,
-            delivered_by=CASE WHEN $2='delivered' THEN $3::uuid ELSE delivered_by END,
-            out_for_delivery_at=CASE WHEN $2='out_for_delivery' THEN now() ELSE out_for_delivery_at END,
-            out_for_delivery_by=CASE WHEN $2='out_for_delivery' THEN $3::uuid ELSE out_for_delivery_by END,
-            courier=CASE WHEN $2='shipped' THEN $4 ELSE courier END,
-            tracking_number=CASE WHEN $2='shipped' THEN $5 ELSE tracking_number END,
-            delivery_recipient=CASE WHEN $2='delivered' THEN $6 ELSE delivery_recipient END
-            WHERE id=$1`,
-              [request.params.id, status, session.user.id, courier, tracking, recipient],
+          const now = nowIso();
+          const courier = request.body.courier?.trim() || '';
+          const tracking = request.body.trackingNumber?.trim() || '';
+          const recipient = request.body.recipient?.trim() || '';
+          const autoNote =
+            status === 'shipped' && (courier || tracking)
+              ? [courier, tracking && `Tracking ${tracking}`].filter(Boolean).join(' · ')
+              : status === 'delivered' && recipient
+                ? `Received by ${recipient}`
+                : '';
+          const statements: Statement[] = [
+            // Moves only from the status this request saw: a concurrent change (another step,
+            // a cancellation refund) makes it match no row and the assert fails the batch.
+            sql(
+              `UPDATE commerce_orders SET status=$2,updated_at=$7,
+                delivered_at=CASE WHEN $2='delivered' THEN $7 ELSE delivered_at END,
+                delivered_by=CASE WHEN $2='delivered' THEN $3 ELSE delivered_by END,
+                out_for_delivery_at=CASE WHEN $2='out_for_delivery' THEN $7 ELSE out_for_delivery_at END,
+                out_for_delivery_by=CASE WHEN $2='out_for_delivery' THEN $3 ELSE out_for_delivery_by END,
+                courier=CASE WHEN $2='shipped' THEN $4 ELSE courier END,
+                tracking_number=CASE WHEN $2='shipped' THEN $5 ELSE tracking_number END,
+                delivery_recipient=CASE WHEN $2='delivered' THEN $6 ELSE delivery_recipient END
+               WHERE id=$1 AND status=$8`,
+              [orderId, status, session.user.id, courier, tracking, recipient, now, from],
+            ),
+            assertChanges(1, 'ORDER_STATUS_CHANGED'),
+          ];
+          if (status !== 'delivered')
+            statements.push(
+              assertThat(
+                `NOT EXISTS (SELECT 1 FROM commerce_order_requests
+                  WHERE order_id=$1 AND kind='cancel' AND status IN ('open','approved'))`,
+                [orderId],
+                'CANCELLATION_PENDING',
+              ),
             );
-            const autoNote =
-              status === 'shipped' && (courier || tracking)
-                ? [courier, tracking && `Tracking ${tracking}`].filter(Boolean).join(' · ')
-                : status === 'delivered' && recipient
-                  ? `Received by ${recipient}`
-                  : '';
-            await client.query(
+          statements.push(
+            // UNIQUE source_key: the same idempotency key can record only one change.
+            sql(
               `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
-            VALUES($1,$2,$3,$4,$5,$6)`,
+               VALUES($1,$2,$3,$4,$5,$6)`,
               [
                 randomUUID(),
-                request.params.id,
+                orderId,
                 status,
                 request.body.note?.trim() || autoNote,
                 session.user.id,
                 idempotencyKey,
               ],
-            );
-            if (status === 'shipped' || status === 'delivered')
-              await client.query(
+            ),
+          );
+          if (status === 'shipped' || status === 'delivered')
+            statements.push(
+              sql(
                 `INSERT INTO commerce_notification_outbox(id,order_id,kind)
                  VALUES($1,$2,$3) ON CONFLICT (order_id,kind) DO NOTHING`,
-                [
-                  randomUUID(),
-                  request.params.id,
-                  status === 'shipped' ? 'order_shipped' : 'order_delivered',
-                ],
-              );
-            await client.query(
-              `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-            VALUES($1,$2,'order.status_changed',$3,$4)`,
-              [randomUUID(), session.user.id, request.params.id, request.id],
+                [randomUUID(), orderId, status === 'shipped' ? 'order_shipped' : 'order_delivered'],
+              ),
             );
+          statements.push(
+            sql(
+              `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
+               VALUES($1,$2,'order.status_changed',$3,$4)`,
+              [randomUUID(), session.user.id, orderId, request.id],
+            ),
+          );
+          try {
+            await pool.batch(statements);
             result = 'updated';
+          } catch (error) {
+            const isRace =
+              (error instanceof DatabaseError && error.code === '23505') ||
+              (error instanceof BusinessRuleError &&
+                ['ORDER_STATUS_CHANGED', 'CANCELLATION_PENDING'].includes(error.rule));
+            if (!isRace) throw error;
+            // A retry of the same key that raced the first attempt reports the first result.
+            const replay = await priorResult();
+            if (replay) result = replay;
+            else if (error instanceof BusinessRuleError && error.rule === 'CANCELLATION_PENDING')
+              result = 'blocked';
+            else result = 'invalid';
           }
         }
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
       }
       if (result === 'missing') return fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
       if (result === 'conflict')
@@ -586,51 +632,61 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
       ]);
       if (!session) return reply;
       const note = request.body.note?.trim() || '';
-      const client = await pool.connect();
-      let orderId: string | undefined;
-      try {
-        await client.query('BEGIN');
-        const current = await client.query<{
-          order_id: string;
-          customer_id: string;
-          kind: 'cancel' | 'return';
-          refund_preference: 'source' | 'store_credit';
-          total_paise: number;
-        }>(
-          `SELECT r.order_id,r.customer_id,r.kind,r.refund_preference,o.total_paise
-             FROM commerce_order_requests r JOIN commerce_orders o ON o.id=r.order_id
-            WHERE r.id=$1 AND r.status='open' FOR UPDATE OF r,o`,
-          [request.params.id],
-        );
-        if (!current.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'REQUEST_NOT_FOUND', 'This request is not open any more.');
-        }
-        const row = current.rows[0];
-        orderId = row.order_id;
-        await client.query(
+      const current = await pool.query<{
+        order_id: string;
+        customer_id: string;
+        kind: 'cancel' | 'return';
+        refund_preference: 'source' | 'store_credit';
+        total_paise: number;
+      }>(
+        `SELECT r.order_id,r.customer_id,r.kind,r.refund_preference,o.total_paise
+           FROM commerce_order_requests r JOIN commerce_orders o ON o.id=r.order_id
+          WHERE r.id=$1 AND r.status='open'`,
+        [request.params.id],
+      );
+      const notOpen = () =>
+        fail(reply, 404, 'REQUEST_NOT_FOUND', 'This request is not open any more.');
+      if (!current.rowCount) return notOpen();
+      const row = current.rows[0];
+      const orderId = row.order_id;
+      const now = nowIso();
+      const statements: Statement[] = [
+        // Claims the request: a second resolver (double click, two admins) matches no row here,
+        // so its whole batch, including any refund and restock, is rolled back.
+        sql(
           `UPDATE commerce_order_requests SET status=$2,resolution_note=$3,resolved_by=$4,
-             resolved_at=now() WHERE id=$1`,
-          [request.params.id, request.body.decision, note, session.user.id],
-        );
-        if (request.body.decision === 'approved') {
-          if (row.refund_preference === 'store_credit')
-            await issueFullStoreCreditRefund(client, {
-              orderId: row.order_id,
-              customerId: row.customer_id,
-              amountPaise: row.total_paise,
-              reason: note || 'Approved customer request',
-              idempotencyKey: request.params.id,
-              actorId: session.user.id,
-              restock: row.kind === 'cancel',
-            });
-          else
-            await client.query(
-              "UPDATE commerce_orders SET status='refund_pending',updated_at=now() WHERE id=$1",
-              [row.order_id],
-            );
-        }
-        await client.query(
+             resolved_at=$5 WHERE id=$1 AND status='open'`,
+          [request.params.id, request.body.decision, note, session.user.id, now],
+        ),
+        assertChanges(1, 'REQUEST_NOT_OPEN'),
+      ];
+      if (request.body.decision === 'approved') {
+        if (row.refund_preference === 'store_credit')
+          statements.push(
+            ...(
+              await issueFullStoreCreditRefund(pool, {
+                orderId: row.order_id,
+                customerId: row.customer_id,
+                amountPaise: row.total_paise,
+                reason: note || 'Approved customer request',
+                idempotencyKey: request.params.id,
+                actorId: session.user.id,
+                restock: row.kind === 'cancel',
+              })
+            ).statements,
+          );
+        else
+          statements.push(
+            sql(
+              `UPDATE commerce_orders SET status='refund_pending',updated_at=$2
+                WHERE id=$1 AND status NOT IN ('refunded','refund_pending','cancelled')`,
+              [row.order_id, now],
+            ),
+            assertChanges(1, 'ORDER_ALREADY_REFUNDED'),
+          );
+      }
+      statements.push(
+        sql(
           `INSERT INTO commerce_order_events(id,order_id,status,note,actor_id,source_key)
            VALUES($1,$2,$3,$4,$5,$6)`,
           [
@@ -644,8 +700,8 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
             session.user.id,
             `request:${request.params.id}:${request.body.decision}`,
           ],
-        );
-        await client.query(
+        ),
+        sql(
           `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id,metadata)
            VALUES($1,$2,'order.request_resolved',$3,$4,$5)`,
           [
@@ -658,11 +714,17 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
               refundPreference: row.refund_preference,
             }),
           ],
-        );
-        await client.query('COMMIT');
+        ),
+      );
+      try {
+        await pool.batch(statements);
       } catch (error) {
-        await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505')
+        if (error instanceof BusinessRuleError && error.rule === 'REQUEST_NOT_OPEN')
+          return notOpen();
+        if (
+          (error instanceof BusinessRuleError && error.rule === 'ORDER_ALREADY_REFUNDED') ||
+          (error instanceof DatabaseError && error.code === '23505')
+        )
           return fail(
             reply,
             409,
@@ -670,10 +732,8 @@ export async function registerOrderRoutes(app: FastifyInstance, pool: Pool, auth
             'This request refund was already processed.',
           );
         throw error;
-      } finally {
-        client.release();
       }
-      return { order: await detail(pool, orderId!) };
+      return { order: await detail(pool, orderId) };
     },
   );
 }

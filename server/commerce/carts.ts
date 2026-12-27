@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import { DatabaseError, nowIso, sql, type Db } from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 
@@ -12,13 +12,13 @@ const itemSchema = {
     productId: { type: 'string', format: 'uuid' },
     quantity: { type: 'integer', minimum: 1, maximum: 100 },
   },
-} as const;
+};
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
 }
 
-export async function registerCartRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+export async function registerCartRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   app.get('/api/cart', { schema: { tags: ['Cart'] } }, async (request, reply) => {
     const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
     if (!session) return reply;
@@ -29,7 +29,7 @@ export async function registerCartRoutes(app: FastifyInstance, pool: Pool, auth:
       name: string;
       price_paise: number;
       available: number;
-      published_at: Date | null;
+      published_at: string | null;
     }>(
       `SELECT i.product_id,i.quantity,p.sku,p.name,p.price_paise,p.available,p.published_at
          FROM commerce_carts c JOIN commerce_cart_items i ON i.cart_id=c.id
@@ -74,32 +74,39 @@ export async function registerCartRoutes(app: FastifyInstance, pool: Pool, auth:
       }
       if (unique.size) {
         const found = await pool.query<{ id: string }>(
-          'SELECT id FROM catalogue_products WHERE id=ANY($1::uuid[])',
+          'SELECT id FROM catalogue_products WHERE id IN (SELECT value FROM json_each($1))',
           [[...unique.keys()]],
         );
         if (found.rowCount !== unique.size)
           return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'A cart product no longer exists.');
       }
-      const client = await pool.connect();
+      const items = [...unique].map(([productId, quantity]) => ({ productId, quantity }));
       try {
-        await client.query('BEGIN');
-        const cart = await client.query<{ id: string }>(
-          `INSERT INTO commerce_carts(id,customer_id) VALUES($1,$2)
-           ON CONFLICT(customer_id) DO UPDATE SET updated_at=now() RETURNING id`,
-          [randomUUID(), session.user.id],
-        );
-        await client.query('DELETE FROM commerce_cart_items WHERE cart_id=$1', [cart.rows[0].id]);
-        for (const [productId, quantity] of unique)
-          await client.query(
-            'INSERT INTO commerce_cart_items(cart_id,product_id,quantity) VALUES($1,$2,$3)',
-            [cart.rows[0].id, productId, quantity],
-          );
-        await client.query('COMMIT');
+        // Upsert the cart and replace its lines in one batch. The cart id is looked up by
+        // customer inside the batch, so it is the row this batch just upserted.
+        await pool.batch([
+          sql(
+            `INSERT INTO commerce_carts(id,customer_id) VALUES($1,$2)
+             ON CONFLICT(customer_id) DO UPDATE SET updated_at=$3`,
+            [randomUUID(), session.user.id, nowIso()],
+          ),
+          sql(
+            'DELETE FROM commerce_cart_items WHERE cart_id=(SELECT id FROM commerce_carts WHERE customer_id=$1)',
+            [session.user.id],
+          ),
+          sql(
+            `INSERT INTO commerce_cart_items(cart_id,product_id,quantity)
+             SELECT (SELECT id FROM commerce_carts WHERE customer_id=$1),
+                    json_extract(value,'$.productId'), json_extract(value,'$.quantity')
+               FROM json_each($2) WHERE true`,
+            [session.user.id, items],
+          ),
+        ]);
       } catch (error) {
-        await client.query('ROLLBACK');
+        // A product deleted after the check above fails the foreign key: nothing is saved.
+        if (error instanceof DatabaseError && error.code === '23503')
+          return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'A cart product no longer exists.');
         throw error;
-      } finally {
-        client.release();
       }
       return reply.send({ saved: true, itemCount: unique.size });
     },

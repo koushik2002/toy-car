@@ -1,19 +1,15 @@
 // Orders, delivery, shipping, vouchers, loyalty and refunds (D1)
 // Ported from server/integration.test.ts (PostgreSQL) to run against a local D1 database in
 // Miniflare. Each file gets a fresh database with every migration applied.
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.js';
-import { decryptPayload, hashToken } from './identity/security.js';
+import { csrfTokenFor, hashToken } from './identity/security.js';
 import { hashPassword } from './identity/passwords.js';
-import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import type { ServerConfig } from './config.js';
 import type { Db } from './db/d1.js';
 import { r2BindingStore, type R2BucketLike } from './platform/files.js';
 import { createTestDatabase } from './test-support/d1.js';
-import { registerRazorpayWebhook } from './commerce/webhook.js';
-import { sendOrderConfirmations } from './commerce/notification-worker.js';
-import { expirePendingCheckouts } from './commerce/checkout.js';
 
 // D1 serialises writes but requests still interleave, so these run truly at the same time.
 const simultaneously = <T>(tasks: (() => Promise<T>)[]): Promise<T[]> =>
@@ -32,12 +28,13 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
   let pool: Db;
   let app: Awaited<ReturnType<typeof createApp>>;
   const origin = { origin: config.allowedOrigins[0] };
-  const email = `buyer-${randomUUID()}@example.com`;
 
   beforeAll(async () => {
     harness = await createTestDatabase();
     pool = harness.db;
-    app = await createApp(pool, config, { files: r2BindingStore(harness.env.FILES as R2BucketLike) });
+    app = await createApp(pool, config, {
+      files: r2BindingStore((harness.env as unknown as { FILES: R2BucketLike }).FILES),
+    });
   }, 60000);
   afterAll(async () => {
     await app?.close();
@@ -47,7 +44,7 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
 
   it('keeps order history private and allows only valid staff delivery transitions', async () => {
     const password = 'order history password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const customerId = randomUUID();
     const otherId = randomUUID();
     const staffId = randomUUID();
@@ -58,8 +55,8 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
     const adminEmail = `fulfilment-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-      VALUES($1,'Order Buyer',$2,$7,'customer',now()),($3,'Other Buyer',$4,$7,'customer',now()),
-      ($5,'Delivery Staff',$6,$7,'staff',now()),($8,'Fulfilment Admin',$9,$7,'admin',now())`,
+      VALUES($1,'Order Buyer',$2,$7,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($3,'Other Buyer',$4,$7,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      ($5,'Delivery Staff',$6,$7,'staff',strftime('%Y-%m-%dT%H:%M:%fZ','now')),($8,'Fulfilment Admin',$9,$7,'admin',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [
         customerId,
         customerEmail,
@@ -100,7 +97,7 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
     await pool.query(
       `INSERT INTO commerce_orders(id,customer_id,channel,status,subtotal_paise,
       shipping_paise,tax_paise,discount_paise,total_paise,address_snapshot,paid_at)
-      VALUES($1,$2,'online','paid',12000,500,0,0,12500,$3,now())`,
+      VALUES($1,$2,'online','paid',12000,500,0,0,12500,$3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [orderId, customerId, JSON.stringify({ city: 'Hyderabad' })],
     );
     await pool.query(
@@ -221,15 +218,15 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
 
   it('lets only the super admin activate shipping and prices quotes from server products', async () => {
     const password = 'shipping policy password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ownerId = randomUUID();
     const buyerId = randomUUID();
     const ownerEmail = `shipping-owner-${randomUUID()}@example.com`;
     const buyerEmail = `shipping-buyer-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-      VALUES($1,'Shipping Owner',$2,$5,'super_admin',now()),
-        ($3,'Shipping Buyer',$4,$5,'customer',now())`,
+      VALUES($1,'Shipping Owner',$2,$5,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        ($3,'Shipping Buyer',$4,$5,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ownerId, ownerEmail, buyerId, buyerEmail, hash],
     );
     const ownerLogin = await app.inject({
@@ -262,7 +259,7 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
     const productId = randomUUID();
     await pool.query(
       `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,
-      available,published_at) VALUES($1,$2,'Shipping Car','Acme','Road',12000,12000,2,now())`,
+      available,published_at) VALUES($1,$2,'Shipping Car','Acme','Road',12000,12000,2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [productId, `SHIP-${randomUUID()}`],
     );
     const quotePayload = { items: [{ productId, quantity: 1 }], postalCode: '500001' };
@@ -361,15 +358,15 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
 
   it('lets the super admin create a one-use voucher and previews only eligible discounts', async () => {
     const password = 'voucher policy password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ownerId = randomUUID();
     const buyerId = randomUUID();
     const ownerEmail = `voucher-owner-${randomUUID()}@example.com`;
     const buyerEmail = `voucher-buyer-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-      VALUES($1,'Voucher Owner',$2,$5,'super_admin',now()),
-        ($3,'Voucher Buyer',$4,$5,'customer',now())`,
+      VALUES($1,'Voucher Owner',$2,$5,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        ($3,'Voucher Buyer',$4,$5,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ownerId, ownerEmail, buyerId, buyerEmail, hash],
     );
     const ownerLogin = await app.inject({
@@ -402,7 +399,7 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
     const productId = randomUUID();
     await pool.query(
       `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,
-      available,published_at) VALUES($1,$2,'Voucher Car','Acme','Road',12000,12000,2,now())`,
+      available,published_at) VALUES($1,$2,'Voucher Car','Acme','Road',12000,12000,2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [productId, `VOUCHER-${randomUUID()}`],
     );
     const code = `SAVE-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -481,15 +478,15 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
 
   it('configures loyalty, exposes customer balances and issues idempotent store-credit refunds', async () => {
     const password = 'finance workflow password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ownerId = randomUUID();
     const buyerId = randomUUID();
     const ownerEmail = `finance-owner-${randomUUID()}@example.com`;
     const buyerEmail = `finance-buyer-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Finance Owner',$2,$5,'super_admin',now()),
-         ($3,'Finance Buyer',$4,$5,'customer',now())`,
+       VALUES($1,'Finance Owner',$2,$5,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+         ($3,'Finance Buyer',$4,$5,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ownerId, ownerEmail, buyerId, buyerEmail, hash],
     );
     const ownerLogin = await app.inject({
@@ -625,14 +622,14 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
 
   it('never sends a source refund to Razorpay twice and recovers a lost provider response', async () => {
     const password = 'source refund password 123';
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     const ownerId = randomUUID();
     const buyerId = randomUUID();
     const ownerEmail = `refund-owner-${randomUUID()}@example.com`;
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Refund Owner',$2,$5,'super_admin',now()),
-         ($3,'Refund Buyer',$4,$5,'customer',now())`,
+       VALUES($1,'Refund Owner',$2,$5,'super_admin',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+         ($3,'Refund Buyer',$4,$5,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [ownerId, ownerEmail, buyerId, `refund-buyer-${randomUUID()}@example.com`, hash],
     );
     const orderId = randomUUID();
@@ -755,7 +752,7 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
       // Nothing beyond the paid amount can be refunded, and the order is closed out.
       expect((await refund(1, randomUUID())).json().error.code).toBe('REFUND_TOO_LARGE');
       const rows = await pool.query<{ status: string; n: number }>(
-        `SELECT status,count(*)::int AS n FROM commerce_refunds WHERE order_id=$1 GROUP BY status ORDER BY status`,
+        `SELECT status,count(*) AS n FROM commerce_refunds WHERE order_id=$1 GROUP BY status ORDER BY status`,
         [orderId],
       );
       expect(rows.rows).toEqual([
@@ -769,5 +766,402 @@ describe('Orders, delivery, shipping, vouchers, loyalty and refunds (D1)', () =>
     } finally {
       await refundApp.close();
     }
+  });
+
+  describe('races and rollbacks on D1', () => {
+    /** A verified account with a live session, skipping the login throttle. */
+    async function account(role: 'customer' | 'staff' | 'admin' | 'super_admin') {
+      const id = randomUUID();
+      const token = randomBytes(32).toString('base64url');
+      await pool.query(
+        `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+         VALUES($1,$2,$3,$4,$5,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+        [id, `${role} racer`, `${role}-race-${id}@example.com`, 'scrypt$unused', role],
+      );
+      await pool.query(
+        `INSERT INTO identity_sessions(token_hash,user_id,auth_version,role_at_issue,expires_at)
+         VALUES($1,$2,1,$3,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hours'))`,
+        [hashToken(token), id, role],
+      );
+      return {
+        id,
+        headers: {
+          ...origin,
+          cookie: `tk_session=${token}`,
+          'x-csrf-token': csrfTokenFor(token, config.outboxEncryptionKey),
+        },
+      };
+    }
+
+    async function product(available: number, price = 20000) {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO catalogue_products(id,sku,name,brand,series,price_paise,mrp_paise,available,published_at)
+         VALUES($1,$2,'Race Car','Acme','Road',$3,$3,$4,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+        [id, `RACE-${id.slice(0, 8)}`, price, available],
+      );
+      return id;
+    }
+
+    async function order(customerId: string, productId: string, status = 'paid', total = 20000) {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO commerce_orders(id,customer_id,channel,status,subtotal_paise,shipping_paise,
+          tax_paise,discount_paise,total_paise,address_snapshot,paid_at)
+         VALUES($1,$2,'online',$3,$4,0,0,0,$4,'{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+        [id, customerId, status, total],
+      );
+      await pool.query(
+        `INSERT INTO commerce_order_items(id,order_id,product_id,sku,name,quantity,unit_price_paise,
+          line_total_paise) VALUES($1,$2,$3,'RACE','Race Car',1,$4,$4)`,
+        [randomUUID(), id, productId, total],
+      );
+      return id;
+    }
+
+    const balances = async (customerId: string) => ({
+      wallet: (await pool.one<{ total: number }>(
+        'SELECT COALESCE(SUM(amount_paise),0) AS total FROM commerce_wallet_entries WHERE customer_id=$1',
+        [customerId],
+      ))!.total,
+      points: (await pool.one<{ total: number }>(
+        'SELECT COALESCE(SUM(points),0) AS total FROM commerce_loyalty_entries WHERE customer_id=$1',
+        [customerId],
+      ))!.total,
+    });
+    const available = async (productId: string) =>
+      (await pool.one<{ available: number }>(
+        'SELECT available FROM catalogue_products WHERE id=$1',
+        [productId],
+      ))!.available;
+    const orderStatus = async (orderId: string) =>
+      (await pool.one<{ status: string }>('SELECT status FROM commerce_orders WHERE id=$1', [
+        orderId,
+      ]))!.status;
+
+    async function storeCreditCancelRequest(
+      customer: { id: string; headers: object },
+      orderId: string,
+    ) {
+      const requested = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${orderId}/requests`,
+        headers: customer.headers as Record<string, string>,
+        payload: {
+          kind: 'cancel',
+          reason: 'Please refund to store credit',
+          refundPreference: 'store_credit',
+        },
+      });
+      expect(requested.statusCode, requested.body).toBe(201);
+      return requested.json().order.requests[0].id as string;
+    }
+
+    it('uses a one-use voucher only once when two checkouts redeem it at the same moment', async () => {
+      const owner = await account('super_admin');
+      const buyers = [await account('customer'), await account('customer')];
+      const productId = await product(5);
+      await pool.query('UPDATE commerce_shipping_policies SET active=0 WHERE active');
+      await pool.query(
+        `INSERT INTO commerce_shipping_policies(id,mode,base_paise,created_by,active,activated_at)
+         VALUES($1,'flat',500,$2,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+        [randomUUID(), owner.id],
+      );
+      const local = await createApp(pool, { ...config, paymentTestMode: true });
+      try {
+        const code = `RACE-${randomUUID().slice(0, 8).toUpperCase()}`;
+        const created = await local.inject({
+          method: 'POST',
+          url: '/api/admin/vouchers',
+          headers: owner.headers,
+          payload: {
+            code,
+            kind: 'fixed',
+            value: 1000,
+            minimumSubtotalPaise: 10000,
+            useScope: 'global_once',
+            expiresAt: new Date(Date.now() + 86400000).toISOString(),
+          },
+        });
+        expect(created.statusCode, created.body).toBe(201);
+        const checkout = (buyer: { headers: Record<string, string> }) =>
+          local.inject({
+            method: 'POST',
+            url: '/api/checkout/orders',
+            headers: buyer.headers,
+            payload: {
+              checkoutKey: randomUUID(),
+              items: [{ productId, quantity: 1 }],
+              voucherCode: code,
+              address: {
+                recipientName: 'Race Buyer',
+                phone: '9876543210',
+                line1: '1 Race Street',
+                city: 'Pune',
+                state: 'Maharashtra',
+                postalCode: '411001',
+              },
+            },
+          });
+        const results = await simultaneously(buyers.map((buyer) => () => checkout(buyer)));
+        expect(
+          results.map((result) => result.statusCode).sort(),
+          results.map((r) => r.body).join('\n'),
+        ).toEqual([201, 409]);
+        const loser = results.find((result) => result.statusCode === 409)!;
+        expect(['VOUCHER_USED', 'VOUCHER_UNAVAILABLE']).toContain(loser.json().error.code);
+        const redemptions = await pool.query(
+          `SELECT r.id FROM commerce_voucher_redemptions r JOIN commerce_vouchers v ON v.id=r.voucher_id
+            WHERE v.code=$1`,
+          [code],
+        );
+        expect(redemptions.rowCount).toBe(1);
+        // The losing checkout reserved nothing: exactly one piece left the shelf.
+        expect(await available(productId)).toBe(4);
+      } finally {
+        await local.close();
+      }
+    });
+
+    it('refunds a request approved twice at once only once and restores stock once', async () => {
+      const admin = await account('admin');
+      const customer = await account('customer');
+      const productId = await product(3);
+      const orderId = await order(customer.id, productId);
+      const requestId = await storeCreditCancelRequest(customer, orderId);
+      const before = await balances(customer.id);
+      const approve = () =>
+        app.inject({
+          method: 'POST',
+          url: `/api/admin/order-requests/${requestId}/resolve`,
+          headers: admin.headers,
+          payload: { decision: 'approved', note: 'Approved twice by accident' },
+        });
+      const results = await simultaneously([approve, approve]);
+      const codes = results.map((result) => result.statusCode).sort();
+      expect(codes[0]).toBe(200);
+      expect([404, 409]).toContain(codes[1]);
+      expect(await orderStatus(orderId)).toBe('refunded');
+      expect(
+        (await pool.query('SELECT id FROM commerce_refunds WHERE order_id=$1', [orderId])).rowCount,
+      ).toBe(1);
+      expect(
+        (await pool.query('SELECT id FROM inventory_movements WHERE product_id=$1', [productId]))
+          .rowCount,
+      ).toBe(1);
+      expect(await available(productId)).toBe(4);
+      expect((await balances(customer.id)).wallet).toBe(before.wallet + 20000);
+
+      // Two different refunds of the full amount at once: the second exceeds the order and fails.
+      const other = await order(customer.id, productId, 'delivered', 15000);
+      const refund = () =>
+        app.inject({
+          method: 'POST',
+          url: '/api/admin/refunds',
+          headers: admin.headers,
+          payload: {
+            orderId: other,
+            amountPaise: 15000,
+            method: 'store_credit',
+            reason: 'Full refund race',
+            idempotencyKey: randomUUID(),
+          },
+        });
+      const refunds = await simultaneously([refund, refund]);
+      expect(refunds.map((result) => result.statusCode).sort()).toEqual([201, 409]);
+      expect(refunds.find((result) => result.statusCode === 409)!.json().error.code).toBe(
+        'REFUND_TOO_LARGE',
+      );
+      expect((await balances(customer.id)).wallet).toBe(before.wallet + 35000);
+      expect(await orderStatus(other)).toBe('refunded');
+    });
+
+    it('never lets two wallet debits at once take store credit below zero', async () => {
+      const owner = await account('super_admin');
+      const customer = await account('customer');
+      const adjust = (amountPaise: number) =>
+        app.inject({
+          method: 'POST',
+          url: '/api/admin/wallet-adjustments',
+          headers: owner.headers,
+          payload: {
+            customerId: customer.id,
+            amountPaise,
+            reason: 'Race adjustment',
+            idempotencyKey: randomUUID(),
+          },
+        });
+      expect((await adjust(2000)).statusCode).toBe(201);
+      const debits = await simultaneously([() => adjust(-1500), () => adjust(-1500)]);
+      expect(debits.map((result) => result.statusCode).sort()).toEqual([201, 409]);
+      expect((await balances(customer.id)).wallet).toBe(500);
+    });
+
+    it('keeps a cancellation and a delivery step from both winning', async () => {
+      const admin = await account('admin');
+      const staff = await account('staff');
+      const customer = await account('customer');
+      const productId = await product(10);
+      // 1. The customer cancels while the shop starts preparing: exactly one of them wins.
+      for (let round = 0; round < 3; round++) {
+        const orderId = await order(customer.id, productId);
+        const [cancel, prepare] = await simultaneously([
+          () =>
+            app.inject({
+              method: 'POST',
+              url: `/api/orders/${orderId}/requests`,
+              headers: customer.headers,
+              payload: { kind: 'cancel', reason: 'Changed my mind' },
+            }),
+          () =>
+            app.inject({
+              method: 'POST',
+              url: `/api/admin/orders/${orderId}/status`,
+              headers: admin.headers,
+              payload: { status: 'processing', idempotencyKey: randomUUID() },
+            }),
+        ]);
+        const openRequests = (
+          await pool.query(
+            "SELECT id FROM commerce_order_requests WHERE order_id=$1 AND status='open'",
+            [orderId],
+          )
+        ).rowCount;
+        if (cancel.statusCode === 201) {
+          expect(prepare.json().error.code).toBe('CANCELLATION_PENDING');
+          expect(await orderStatus(orderId)).toBe('paid');
+          expect(openRequests).toBe(1);
+        } else {
+          expect(cancel.json().error.code).toBe('REQUEST_NOT_ALLOWED');
+          expect(prepare.statusCode).toBe(200);
+          expect(await orderStatus(orderId)).toBe('processing');
+          expect(openRequests).toBe(0);
+        }
+      }
+      // 2. Delivery staff mark an order delivered while an admin refunds it in full: the order
+      //    ends refunded and is never moved on to "delivered" after the refund.
+      for (let round = 0; round < 3; round++) {
+        const orderId = await order(customer.id, productId, 'out_for_delivery');
+        const [delivered, refunded] = await simultaneously([
+          () =>
+            app.inject({
+              method: 'POST',
+              url: `/api/admin/orders/${orderId}/status`,
+              headers: staff.headers,
+              payload: { status: 'delivered', idempotencyKey: randomUUID() },
+            }),
+          () =>
+            app.inject({
+              method: 'POST',
+              url: '/api/admin/refunds',
+              headers: admin.headers,
+              payload: {
+                orderId,
+                amountPaise: 20000,
+                method: 'store_credit',
+                reason: 'Cancelled at the door',
+                idempotencyKey: randomUUID(),
+              },
+            }),
+        ]);
+        expect(refunded.statusCode, refunded.body).toBe(201);
+        expect([200, 409]).toContain(delivered.statusCode);
+        if (delivered.statusCode === 409)
+          expect(delivered.json().error.code).toBe('INVALID_TRANSITION');
+        expect(await orderStatus(orderId)).toBe('refunded');
+        const timeline = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM commerce_order_events WHERE order_id=$1 ORDER BY created_at,rowid',
+            [orderId],
+          )
+        ).rows.map((row) => row.status);
+        expect(timeline.at(-1)).toBe('refunded');
+      }
+    });
+
+    it('leaves balances, stock and the request untouched when recording a refund fails', async () => {
+      const admin = await account('admin');
+      const customer = await account('customer');
+      const productId = await product(2);
+      const orderId = await order(customer.id, productId);
+      await pool.query(
+        `INSERT INTO commerce_loyalty_entries(id,customer_id,order_id,points,kind,reason,source_key)
+         VALUES($1,$2,$3,7,'earn','Order award',$4)`,
+        [randomUUID(), customer.id, orderId, `race:${orderId}:earn`],
+      );
+      const requestId = await storeCreditCancelRequest(customer, orderId);
+      const before = await balances(customer.id);
+      // Simulate a failure late in the batch (after the refund, wallet and loyalty rows).
+      await pool.query(
+        `CREATE TRIGGER test_fail_restock BEFORE INSERT ON inventory_movements
+         WHEN NEW.reason='Restocked after approved cancellation'
+         BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END`,
+      );
+      try {
+        const failed = await app.inject({
+          method: 'POST',
+          url: `/api/admin/order-requests/${requestId}/resolve`,
+          headers: admin.headers,
+          payload: { decision: 'approved', note: 'This attempt fails' },
+        });
+        expect(failed.statusCode).toBe(500);
+      } finally {
+        await pool.query('DROP TRIGGER test_fail_restock');
+      }
+      expect(await balances(customer.id)).toEqual(before);
+      expect(await available(productId)).toBe(2);
+      expect(await orderStatus(orderId)).toBe('paid');
+      expect(
+        (await pool.query('SELECT id FROM commerce_refunds WHERE order_id=$1', [orderId])).rowCount,
+      ).toBe(0);
+      expect(
+        (await pool.one<{ status: string }>(
+          'SELECT status FROM commerce_order_requests WHERE id=$1',
+          [requestId],
+        ))!.status,
+      ).toBe('open');
+
+      // The same failure on the refunds desk: nothing is recorded and the order stays paid.
+      await pool.query(
+        `CREATE TRIGGER test_fail_wallet BEFORE INSERT ON commerce_wallet_entries
+         WHEN NEW.kind='refund' BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END`,
+      );
+      try {
+        const failed = await app.inject({
+          method: 'POST',
+          url: '/api/admin/refunds',
+          headers: admin.headers,
+          payload: {
+            orderId,
+            amountPaise: 20000,
+            method: 'store_credit',
+            reason: 'This attempt fails too',
+            idempotencyKey: randomUUID(),
+          },
+        });
+        expect(failed.json().error.code).toBe('REFUND_UNAVAILABLE');
+      } finally {
+        await pool.query('DROP TRIGGER test_fail_wallet');
+      }
+      expect(await balances(customer.id)).toEqual(before);
+      expect(await orderStatus(orderId)).toBe('paid');
+      expect(
+        (await pool.query('SELECT id FROM commerce_refunds WHERE order_id=$1', [orderId])).rowCount,
+      ).toBe(0);
+
+      // Once the fault is gone, the same approval succeeds and applies everything exactly once.
+      const approved = await app.inject({
+        method: 'POST',
+        url: `/api/admin/order-requests/${requestId}/resolve`,
+        headers: admin.headers,
+        payload: { decision: 'approved', note: 'Second attempt' },
+      });
+      expect(approved.statusCode, approved.body).toBe(200);
+      expect(await balances(customer.id)).toEqual({
+        wallet: before.wallet + 20000,
+        points: before.points - 7,
+      });
+      expect(await available(productId)).toBe(3);
+    });
   });
 });

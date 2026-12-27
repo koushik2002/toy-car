@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import argon2 from 'argon2';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import {
+  assertChanges,
+  assertThat,
+  BusinessRuleError,
+  nowIso,
+  sql,
+  type Db,
+  type Statement,
+} from '../db/d1.js';
+import { hashPassword, verifyPassword } from '../identity/passwords.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { product, productColumns } from '../catalogue/routes.js';
@@ -11,7 +19,7 @@ const idParams = {
   type: 'object',
   required: ['id'],
   properties: { id: { type: 'string', format: 'uuid' } },
-} as const;
+};
 const addressBody = {
   type: 'object',
   additionalProperties: false,
@@ -26,7 +34,7 @@ const addressBody = {
     postalCode: { type: 'string', pattern: '^[1-9][0-9]{5}$' },
     isDefault: { type: 'boolean' },
   },
-} as const;
+};
 type AddressBody = {
   recipientName: string;
   phone: string;
@@ -58,7 +66,7 @@ function exposeAddress(row: Record<string, unknown>) {
 
 export async function registerStorefrontRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  pool: Db,
   auth: IdentityConfig,
 ) {
   // Lives under /api/products so it follows the same browsing rule as the catalogue itself.
@@ -67,20 +75,26 @@ export async function registerStorefrontRoutes(
     { schema: { tags: ['Catalogue'] } },
     async (_request, reply) => {
       const counts = await pool.query<{ brand: string; series: string; total: number }>(
-        `SELECT brand,series,count(*)::integer AS total FROM catalogue_products
+        `SELECT brand,series,count(*) AS total FROM catalogue_products
         WHERE published_at IS NOT NULL GROUP BY brand,series ORDER BY brand,series`,
       );
       const scales = await pool.query<{ scale: string; total: number }>(
-        `SELECT scale,count(*)::integer AS total FROM catalogue_products
+        `SELECT scale,count(*) AS total FROM catalogue_products
         WHERE published_at IS NOT NULL AND scale<>'' GROUP BY scale ORDER BY scale`,
       );
-      const stats = await pool.query<{ rare: number; total: number; min: number; max: number }>(
-        `SELECT count(*) FILTER (WHERE rare)::integer AS rare, count(*)::integer AS total,
-         COALESCE(min(price_paise),0)::integer AS min, COALESCE(max(price_paise),0)::integer AS max
+      // rare_count, not rare: "rare" is a boolean column name and would be read back as true/false.
+      const stats = await pool.query<{
+        rare_count: number;
+        total: number;
+        min: number;
+        max: number;
+      }>(
+        `SELECT COALESCE(sum(CASE WHEN rare THEN 1 ELSE 0 END),0) AS rare_count, count(*) AS total,
+         COALESCE(min(price_paise),0) AS min, COALESCE(max(price_paise),0) AS max
          FROM catalogue_products WHERE published_at IS NOT NULL`,
       );
       const shipping = await pool.query<{ free_above_paise: number | null; base_paise: number }>(
-        'SELECT free_above_paise,base_paise FROM commerce_shipping_policies WHERE active=true',
+        'SELECT free_above_paise,base_paise FROM commerce_shipping_policies WHERE active=1',
       );
       const brands = new Map<string, { name: string; total: number; series: string[] }>();
       for (const row of counts.rows) {
@@ -92,7 +106,7 @@ export async function registerStorefrontRoutes(
       return reply.header('Cache-Control', 'private, no-store').send({
         brands: [...brands.values()],
         scales: scales.rows.map((row) => ({ name: row.scale, total: row.total })),
-        rareCount: stats.rows[0].rare,
+        rareCount: stats.rows[0].rare_count,
         productCount: stats.rows[0].total,
         priceRangePaise: { min: stats.rows[0].min, max: stats.rows[0].max },
         shipping: shipping.rowCount
@@ -151,19 +165,13 @@ export async function registerStorefrontRoutes(
       const ids = request.body.items.map((item) => item.productId);
       if (new Set(ids).size !== ids.length)
         return fail(reply, 400, 'DUPLICATE_PRODUCT', 'List each product once.');
-      const client = await pool.connect();
       let price: Awaited<ReturnType<typeof priceCheckout>> | CheckoutFailure;
       try {
-        // Same pricing as a real order; rolled back so a quote never reserves stock or codes.
-        await client.query('BEGIN');
-        price = await priceCheckout(client, session.user.id, request.body);
+        // Same pricing as a real order. Pricing only reads, so a quote never reserves stock or codes.
+        price = await priceCheckout(pool, session.user.id, request.body);
       } catch (error) {
         if (!(error instanceof CheckoutFailure)) throw error;
         price = error;
-      } finally {
-        // The connection is released before replying so the next request can reuse it.
-        await client.query('ROLLBACK');
-        client.release();
       }
       if (price instanceof CheckoutFailure)
         return fail(reply, price.status, price.code, price.message);
@@ -193,54 +201,75 @@ export async function registerStorefrontRoutes(
     return reply.header('Cache-Control', 'no-store').send({ items: rows.rows.map(exposeAddress) });
   });
 
+  /**
+   * Saves an address in one batch. The 20-address limit, "first address is the default" and
+   * "only one default" are decided inside the batch (customer_one_default_address is UNIQUE), so
+   * two saves at once cannot exceed the limit or leave two defaults.
+   */
   async function saveAddress(customerId: string, body: AddressBody, id?: string) {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`address:${customerId}`]);
-      const existing = await client.query<{ total: number }>(
-        'SELECT count(*)::integer AS total FROM customer_addresses WHERE customer_id=$1',
-        [customerId],
+    const existing = await pool.query<{ total: number }>(
+      'SELECT count(*) AS total FROM customer_addresses WHERE customer_id=$1',
+      [customerId],
+    );
+    if (!id && existing.rows[0].total >= 20) return 'limit' as const;
+    const now = nowIso();
+    const values = [
+      body.recipientName.trim(),
+      body.phone.replace(/[\s()-]/g, ''),
+      body.line1.trim(),
+      body.line2?.trim() || '',
+      body.city.trim(),
+      body.state.trim(),
+      body.postalCode,
+    ];
+    const statements: Statement[] = [];
+    if (id)
+      statements.push(
+        assertThat(
+          'EXISTS (SELECT 1 FROM customer_addresses WHERE id=$1 AND customer_id=$2)',
+          [id, customerId],
+          'ADDRESS_NOT_FOUND',
+        ),
       );
-      if (!id && existing.rows[0].total >= 20) {
-        await client.query('ROLLBACK');
-        return 'limit' as const;
-      }
-      const makeDefault = body.isDefault === true || existing.rows[0].total === 0;
-      if (makeDefault)
-        await client.query(
-          'UPDATE customer_addresses SET is_default=false WHERE customer_id=$1 AND is_default',
-          [customerId],
-        );
-      const values = [
-        body.recipientName.trim(),
-        body.phone.replace(/[\s()-]/g, ''),
-        body.line1.trim(),
-        body.line2?.trim() || '',
-        body.city.trim(),
-        body.state.trim(),
-        body.postalCode,
-      ];
-      const result = id
-        ? await client.query<Record<string, unknown>>(
-            `UPDATE customer_addresses SET recipient_name=$3,phone=$4,line1=$5,line2=$6,city=$7,
-               state=$8,postal_code=$9,is_default=is_default OR $10,updated_at=now()
-             WHERE id=$1 AND customer_id=$2 RETURNING *`,
-            [id, customerId, ...values, makeDefault],
-          )
-        : await client.query<Record<string, unknown>>(
-            `INSERT INTO customer_addresses
-              (id,customer_id,recipient_name,phone,line1,line2,city,state,postal_code,is_default)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-            [randomUUID(), customerId, ...values, makeDefault],
-          );
-      await client.query('COMMIT');
-      return result.rows[0] ? exposeAddress(result.rows[0]) : ('missing' as const);
+    if (body.isDefault === true)
+      statements.push(
+        sql('UPDATE customer_addresses SET is_default=0 WHERE customer_id=$1 AND is_default', [
+          customerId,
+        ]),
+      );
+    if (id)
+      statements.push(
+        sql(
+          `UPDATE customer_addresses SET recipient_name=$3,phone=$4,line1=$5,line2=$6,city=$7,
+             state=$8,postal_code=$9,is_default=(is_default OR $10),updated_at=$11
+           WHERE id=$1 AND customer_id=$2 RETURNING *`,
+          [id, customerId, ...values, body.isDefault === true, now],
+        ),
+        assertChanges(1, 'ADDRESS_NOT_FOUND'),
+      );
+    else
+      statements.push(
+        sql(
+          `INSERT INTO customer_addresses
+            (id,customer_id,recipient_name,phone,line1,line2,city,state,postal_code,is_default)
+           SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,
+             ($10 OR NOT EXISTS (SELECT 1 FROM customer_addresses WHERE customer_id=$2))
+            WHERE (SELECT count(*) FROM customer_addresses WHERE customer_id=$2) < 20
+           RETURNING *`,
+          [randomUUID(), customerId, ...values, body.isDefault === true],
+        ),
+        assertChanges(1, 'ADDRESS_LIMIT'),
+      );
+    try {
+      const results = await pool.batch(statements);
+      const saved = results.find((result) => result.rows[0]?.customer_id === customerId);
+      return saved ? exposeAddress(saved.rows[0]) : ('missing' as const);
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (error instanceof BusinessRuleError && error.rule === 'ADDRESS_NOT_FOUND')
+        return 'missing' as const;
+      if (error instanceof BusinessRuleError && error.rule === 'ADDRESS_LIMIT')
+        return 'limit' as const;
       throw error;
-    } finally {
-      client.release();
     }
   }
 
@@ -276,17 +305,20 @@ export async function registerStorefrontRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
       if (!session) return reply;
-      const removed = await pool.query<{ is_default: boolean }>(
-        'DELETE FROM customer_addresses WHERE id=$1 AND customer_id=$2 RETURNING is_default',
-        [request.params.id, session.user.id],
-      );
-      if (!removed.rowCount) return fail(reply, 404, 'ADDRESS_NOT_FOUND', 'Address not found.');
-      if (removed.rows[0].is_default)
-        await pool.query(
-          `UPDATE customer_addresses SET is_default=true WHERE id=(
-             SELECT id FROM customer_addresses WHERE customer_id=$1 ORDER BY created_at,id LIMIT 1)`,
+      // Delete and promote the oldest remaining address to default in one batch.
+      const [removed] = await pool.batch([
+        sql('DELETE FROM customer_addresses WHERE id=$1 AND customer_id=$2 RETURNING is_default', [
+          request.params.id,
+          session.user.id,
+        ]),
+        sql(
+          `UPDATE customer_addresses SET is_default=1 WHERE id=(
+             SELECT id FROM customer_addresses WHERE customer_id=$1 ORDER BY created_at,id LIMIT 1)
+             AND NOT EXISTS (SELECT 1 FROM customer_addresses WHERE customer_id=$1 AND is_default)`,
           [session.user.id],
-        );
+        ),
+      ]);
+      if (!removed.rows.length) return fail(reply, 404, 'ADDRESS_NOT_FOUND', 'Address not found.');
       return { status: 'deleted' };
     },
   );
@@ -335,9 +367,9 @@ export async function registerStorefrontRoutes(
       const name = request.body.name.trim();
       if (!name) return fail(reply, 400, 'NAME_REQUIRED', 'Enter your name.');
       const row = await pool.query<{ name: string; email: string; phone: string }>(
-        `UPDATE identity_users SET name=$2,phone=$3,updated_at=now() WHERE id=$1
+        `UPDATE identity_users SET name=$2,phone=$3,updated_at=$4 WHERE id=$1
          RETURNING name,email,phone`,
-        [session.user.id, name, request.body.phone?.replace(/[\s()-]/g, '') || ''],
+        [session.user.id, name, request.body.phone?.replace(/[\s()-]/g, '') || '', nowIso()],
       );
       return { profile: row.rows[0] };
     },
@@ -372,38 +404,38 @@ export async function registerStorefrontRoutes(
         'SELECT password_hash FROM identity_users WHERE id=$1',
         [session.user.id],
       );
-      if (!(await argon2.verify(user.rows[0].password_hash, request.body.currentPassword)))
-        return fail(reply, 400, 'PASSWORD_INCORRECT', 'Your current password is not correct.');
-      const hash = await argon2.hash(request.body.newPassword, {
-        type: argon2.argon2id,
-        memoryCost: 19456,
-        timeCost: 2,
-        parallelism: 1,
-      });
-      const client = await pool.connect();
+      const currentHash = user.rows[0].password_hash;
+      const incorrect = () =>
+        fail(reply, 400, 'PASSWORD_INCORRECT', 'Your current password is not correct.');
+      if (!(await verifyPassword(currentHash, request.body.currentPassword))) return incorrect();
+      const hash = await hashPassword(request.body.newPassword);
       try {
         // Bumping auth_version signs out every other device; this session is carried forward.
-        await client.query('BEGIN');
-        const updated = await client.query<{ auth_version: number }>(
-          `UPDATE identity_users SET password_hash=$2,auth_version=auth_version+1,updated_at=now()
-            WHERE id=$1 RETURNING auth_version`,
-          [session.user.id, hash],
-        );
-        await client.query('UPDATE identity_sessions SET auth_version=$2 WHERE token_hash=$1', [
-          session.tokenHash,
-          updated.rows[0].auth_version,
+        // The update applies only if the hash is still the one just verified, so a concurrent
+        // password change elsewhere is not silently overwritten.
+        await pool.batch([
+          sql(
+            `UPDATE identity_users SET password_hash=$2,auth_version=auth_version+1,updated_at=$4
+              WHERE id=$1 AND password_hash=$3`,
+            [session.user.id, hash, currentHash, nowIso()],
+          ),
+          assertChanges(1, 'PASSWORD_CHANGED'),
+          sql(
+            `UPDATE identity_sessions
+                SET auth_version=(SELECT auth_version FROM identity_users WHERE id=$2)
+              WHERE token_hash=$1`,
+            [session.tokenHash, session.user.id],
+          ),
+          sql(
+            `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
+             VALUES($1,$2,'identity.password_changed',$2,$3)`,
+            [randomUUID(), session.user.id, request.id],
+          ),
         ]);
-        await client.query(
-          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-           VALUES($1,$2,'identity.password_changed',$2,$3)`,
-          [randomUUID(), session.user.id, request.id],
-        );
-        await client.query('COMMIT');
       } catch (error) {
-        await client.query('ROLLBACK');
+        if (error instanceof BusinessRuleError && error.rule === 'PASSWORD_CHANGED')
+          return incorrect();
         throw error;
-      } finally {
-        client.release();
       }
       return { message: 'Password changed. Other devices have been signed out.' };
     },
@@ -474,8 +506,8 @@ export async function registerStorefrontRoutes(
       const result = await pool.query(
         `INSERT INTO catalogue_restock_requests(customer_id,product_id)
          SELECT $1,id FROM catalogue_products WHERE id=$2 AND published_at IS NOT NULL
-         ON CONFLICT (customer_id,product_id) DO UPDATE SET notified_at=NULL,created_at=now()`,
-        [session.user.id, request.params.id],
+         ON CONFLICT (customer_id,product_id) DO UPDATE SET notified_at=NULL,created_at=$3`,
+        [session.user.id, request.params.id, nowIso()],
       );
       if (!result.rowCount)
         return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'We could not find this model.');

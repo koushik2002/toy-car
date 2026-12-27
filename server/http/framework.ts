@@ -380,13 +380,17 @@ export function createHttpApp(options: AppOptions = {}) {
     return undefined;
   }
 
+  // Like Fastify's router: a fixed path segment beats a ":param" one at the same position,
+  // whatever order the routes were registered in.
   function match(method: string, pathname: string) {
     const segments = pathname.split('/');
     let allowed = false;
+    let best: { route: Route; params: Record<string, string>; score: string } | null = null;
     for (const route of routes) {
       if (route.segments.length !== segments.length) continue;
       const params: Record<string, string> = {};
       let ok = true;
+      let score = '';
       for (let index = 0; index < segments.length; index++) {
         const expected = route.segments[index];
         if (expected.startsWith(':')) {
@@ -394,6 +398,7 @@ export function createHttpApp(options: AppOptions = {}) {
             ok = false;
             break;
           }
+          score += '0';
           try {
             params[expected.slice(1)] = decodeURIComponent(segments[index]);
           } catch {
@@ -402,13 +407,14 @@ export function createHttpApp(options: AppOptions = {}) {
         } else if (expected !== segments[index]) {
           ok = false;
           break;
-        }
+        } else score += '1';
       }
       if (!ok) continue;
       allowed = true;
-      if (route.method === method || (method === 'HEAD' && route.method === 'GET')) return { route, params, allowed };
+      if (route.method !== method && !(method === 'HEAD' && route.method === 'GET')) continue;
+      if (!best || score > best.score) best = { route, params, score };
     }
-    return { route: null, params: {}, allowed };
+    return best ? { route: best.route, params: best.params, allowed } : { route: null, params: {}, allowed };
   }
 
   function clientIp(request: Request, remoteAddress: string) {

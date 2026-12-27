@@ -1,5 +1,5 @@
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import type { Db } from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 
@@ -14,12 +14,13 @@ const like = (value: string) => `%${value.trim().replace(/[\\%_]/g, '\\$&')}%`;
 
 export async function registerOperationsRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  pool: Db,
   auth: IdentityConfig,
 ) {
   app.get('/api/admin/dashboard', { schema: { tags: ['Admin'] } }, async (request, reply) => {
     if (!(await requireIdentityRole(pool, request, reply, auth, [...managers]))) return reply;
     // Day boundaries follow the shop's India business day, not the server's UTC clock.
+    const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
     const totals = await pool.query<{
       today_orders: number;
       online_revenue: number;
@@ -33,40 +34,47 @@ export async function registerOperationsRoutes(
       open_requests: number;
       payment_reviews: number;
       customers: number;
-    }>(`SELECT
+    }>(
+      // India has no daylight saving, so the business day is UTC + 5:30 ($1 is "today" there).
+      `SELECT
       (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning}
-        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS today_orders,
-      (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::bigint AS online_revenue,
-      (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning})::integer AS online_orders,
-      -- Today's counter takings: voided bills count as nothing and credit notes reduce the bill.
-      (SELECT COALESCE(sum(GREATEST(i.total_paise - COALESCE((SELECT sum(c.amount_paise)
+        AND date(created_at,'+330 minutes')=$1) AS today_orders,
+      (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders WHERE channel='online' AND status IN ${earning}) AS online_revenue,
+      (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ${earning}) AS online_orders,
+      -- Counter takings today: voided bills count as nothing and credit notes reduce the bill.
+      (SELECT COALESCE(sum(max(i.total_paise - COALESCE((SELECT sum(c.amount_paise)
           FROM billing_invoice_corrections c WHERE c.invoice_id=i.id AND c.kind='credit_note'),0),0)),0)
         FROM billing_invoices i WHERE i.channel='offline'
         AND NOT EXISTS (SELECT 1 FROM billing_invoice_corrections v
           WHERE v.invoice_id=i.id AND v.kind='void_notice')
-        AND (i.created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::bigint AS offline_revenue_today,
+        AND date(i.created_at,'+330 minutes')=$1) AS offline_revenue_today,
       (SELECT count(*) FROM billing_invoices WHERE channel='offline'
-        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date)::integer AS offline_bills_today,
-      (SELECT count(*) FROM catalogue_products WHERE published_at IS NOT NULL AND available<=low_stock_threshold)::integer AS low_stock,
-      (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ('paid','processing'))::integer AS pending_shipments,
-      (SELECT count(*) FROM billing_tally_jobs WHERE status='failed')::integer AS failed_tally,
-      (SELECT count(*) FROM commerce_notification_outbox WHERE status='failed')::integer AS failed_notifications,
-      (SELECT count(*) FROM commerce_order_requests WHERE status='open')::integer AS open_requests,
+        AND date(created_at,'+330 minutes')=$1) AS offline_bills_today,
+      (SELECT count(*) FROM catalogue_products WHERE published_at IS NOT NULL AND available<=low_stock_threshold) AS low_stock,
+      (SELECT count(*) FROM commerce_orders WHERE channel='online' AND status IN ('paid','processing')) AS pending_shipments,
+      (SELECT count(*) FROM billing_tally_jobs WHERE status='failed') AS failed_tally,
+      (SELECT count(*) FROM commerce_notification_outbox WHERE status='failed') AS failed_notifications,
+      (SELECT count(*) FROM commerce_order_requests WHERE status='open') AS open_requests,
       (SELECT count(*) FROM commerce_payment_events e WHERE e.outcome='requires_review'
         AND NOT EXISTS (SELECT 1 FROM commerce_payment_review_resolutions r
-          WHERE r.event_key=e.body_sha256))::integer AS payment_reviews,
-      (SELECT count(*) FROM identity_users WHERE role='customer')::integer AS customers`);
+          WHERE r.event_key=e.body_sha256)) AS payment_reviews,
+      (SELECT count(*) FROM identity_users WHERE role='customer') AS customers`,
+      [today],
+    );
     const daily = await pool.query<{ day: string; orders: number; revenue: number }>(
-      `SELECT to_char(d.day,'YYYY-MM-DD') AS day,
-          count(o.id)::integer AS orders, COALESCE(sum(o.total_paise),0)::bigint AS revenue
-         FROM generate_series((now() AT TIME ZONE 'Asia/Kolkata')::date - 29,
-                              (now() AT TIME ZONE 'Asia/Kolkata')::date, interval '1 day') AS d(day)
+      `WITH RECURSIVE days(day) AS (
+         SELECT date($1,'-29 days')
+         UNION ALL SELECT date(day,'+1 day') FROM days WHERE day < $1
+       )
+       SELECT d.day AS day, count(o.id) AS orders, COALESCE(sum(o.total_paise),0) AS revenue
+         FROM days d
          LEFT JOIN commerce_orders o ON o.channel='online' AND o.status IN ${earning}
-          AND (o.created_at AT TIME ZONE 'Asia/Kolkata')::date=d.day::date
+          AND date(o.created_at,'+330 minutes')=d.day
         GROUP BY d.day ORDER BY d.day`,
+      [today],
     );
     const brands = await pool.query<{ brand: string; revenue: number }>(
-      `SELECT COALESCE(p.brand,'Archived') AS brand, sum(i.line_total_paise)::bigint AS revenue
+      `SELECT COALESCE(p.brand,'Archived') AS brand, sum(i.line_total_paise) AS revenue
          FROM commerce_order_items i JOIN commerce_orders o ON o.id=i.order_id
          LEFT JOIN catalogue_products p ON p.id=i.product_id
         WHERE o.status IN ${earning}
@@ -135,13 +143,13 @@ export async function registerOperationsRoutes(
       let filter = '';
       if (request.query.q?.trim()) {
         values.push(like(request.query.q));
-        filter = `AND (u.name ILIKE $1 ESCAPE '\\' OR u.email ILIKE $1 ESCAPE '\\' OR u.phone ILIKE $1 ESCAPE '\\')`;
+        filter = `AND (u.name LIKE $1 ESCAPE '\\' OR u.email LIKE $1 ESCAPE '\\' OR u.phone LIKE $1 ESCAPE '\\')`;
       }
       values.push(request.query.offset ?? 0);
       const rows = await pool.query<Record<string, unknown>>(
         `SELECT u.id,u.name,u.email,u.phone,u.created_at,u.email_verified_at,
-            (SELECT count(*) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning})::integer AS orders,
-            (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning})::bigint AS lifetime,
+            (SELECT count(*) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning}) AS orders,
+            (SELECT COALESCE(sum(total_paise),0) FROM commerce_orders o WHERE o.customer_id=u.id AND o.status IN ${earning}) AS lifetime,
             (SELECT a.city FROM customer_addresses a WHERE a.customer_id=u.id ORDER BY a.is_default DESC,a.created_at LIMIT 1) AS city
            FROM identity_users u WHERE u.role='customer' ${filter}
           ORDER BY u.created_at DESC,u.id DESC LIMIT 100 OFFSET $${values.length}`,
@@ -179,8 +187,8 @@ export async function registerOperationsRoutes(
       if (!(await requireIdentityRole(pool, request, reply, auth, [...managers]))) return reply;
       const user = await pool.query<Record<string, unknown>>(
         `SELECT id,name,email,phone,created_at,
-            (SELECT COALESCE(sum(points),0) FROM commerce_loyalty_entries WHERE customer_id=u.id)::integer AS points,
-            (SELECT COALESCE(sum(amount_paise),0) FROM commerce_wallet_entries WHERE customer_id=u.id)::integer AS wallet
+            (SELECT COALESCE(sum(points),0) FROM commerce_loyalty_entries WHERE customer_id=u.id) AS points,
+            (SELECT COALESCE(sum(amount_paise),0) FROM commerce_wallet_entries WHERE customer_id=u.id) AS wallet
            FROM identity_users u WHERE id=$1 AND role='customer'`,
         [request.params.id],
       );
@@ -251,8 +259,8 @@ export async function registerOperationsRoutes(
       }
       if (request.query.q?.trim()) {
         values.push(like(request.query.q));
-        where.push(`(p.sku ILIKE $${values.length} ESCAPE '\\' OR p.name ILIKE $${values.length} ESCAPE '\\'
-          OR m.reason ILIKE $${values.length} ESCAPE '\\')`);
+        where.push(`(p.sku LIKE $${values.length} ESCAPE '\\' OR p.name LIKE $${values.length} ESCAPE '\\'
+          OR m.reason LIKE $${values.length} ESCAPE '\\')`);
       }
       values.push(request.query.offset ?? 0);
       const rows = await pool.query<Record<string, unknown>>(

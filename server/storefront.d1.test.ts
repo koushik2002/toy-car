@@ -26,15 +26,15 @@ describe('storefront, account and operations features (D1)', () => {
   async function account(role: IdentityRole, password = 'unused password value') {
     const id = randomUUID();
     const token = randomBytes(32).toString('base64url');
-    const hash = await argon2.hash(password, { type: argon2.argon2id, memoryCost: 19456 });
+    const hash = await hashPassword(password);
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,$2,$3,$4,$5,now())`,
+       VALUES($1,$2,$3,$4,$5,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [id, `${role} person`, `${role}-${id}@example.com`, hash, role],
     );
     await pool.query(
       `INSERT INTO identity_sessions(token_hash,user_id,auth_version,role_at_issue,expires_at)
-       VALUES($1,$2,1,$3,now()+interval '1 hour')`,
+       VALUES($1,$2,1,$3,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hours'))`,
       [hashToken(token), id, role],
     );
     return {
@@ -53,7 +53,7 @@ describe('storefront, account and operations features (D1)', () => {
     await pool.query(
       `INSERT INTO catalogue_products
         (id,sku,name,brand,series,scale,price_paise,mrp_paise,available,published_at)
-       VALUES($1,$2,'Test Car',$3,'Street','1:64',$4,$4,$5,now())`,
+       VALUES($1,$2,'Test Car',$3,'Street','1:64',$4,$4,$5,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [
         id,
         `STORE-${id.slice(0, 8)}`,
@@ -70,8 +70,8 @@ describe('storefront, account and operations features (D1)', () => {
     await pool.query(
       `INSERT INTO commerce_orders(id,customer_id,channel,status,subtotal_paise,shipping_paise,
         tax_paise,discount_paise,total_paise,address_snapshot,paid_at,delivered_at)
-       VALUES($1,$2,'online',$3,50000,0,0,0,50000,$4,now(),
-        CASE WHEN $3='delivered' THEN now() END)`,
+       VALUES($1,$2,'online',$3,50000,0,0,0,50000,$4,strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+        CASE WHEN $3='delivered' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END)`,
       [id, customerId, status, JSON.stringify({ city: 'Pune', phone: '9876543210' })],
     );
     await pool.query(
@@ -143,8 +143,8 @@ describe('storefront, account and operations features (D1)', () => {
       `INSERT INTO catalogue_products
         (id,sku,name,brand,series,scale,condition,price_paise,mrp_paise,available,
          variant_group,variant_label,published_at)
-       VALUES($1,$3,'Variant Car','Tiny Kars','Road','1:64','New',49900,59900,2,$5,'Red · 1:64',now()),
-             ($2,$4,'Variant Car','Tiny Kars','Road','1:43','New',79900,89900,1,$5,'Blue · 1:43',now())`,
+       VALUES($1,$3,'Variant Car','Tiny Kars','Road','1:64','New',49900,59900,2,$5,'Red · 1:64',strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             ($2,$4,'Variant Car','Tiny Kars','Road','1:43','New',79900,89900,1,$5,'Blue · 1:43',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [first, second, `VAR-${first.slice(0, 8)}`, `VAR-${second.slice(0, 8)}`, group],
     );
     const response = await app.inject({
@@ -202,17 +202,17 @@ describe('storefront, account and operations features (D1)', () => {
     const customer = await account('customer');
     const admin = await account('super_admin');
     const productId = await publishedProduct({ price: 40000, available: 3 });
-    await pool.query('UPDATE commerce_shipping_policies SET active=false WHERE active');
+    await pool.query('UPDATE commerce_shipping_policies SET active=0 WHERE active');
     await pool.query(
       `INSERT INTO commerce_shipping_policies(id,mode,base_paise,free_above_paise,created_by,active,activated_at)
-       VALUES($1,'flat',7900,100000,$2,true,now())`,
+       VALUES($1,'flat',7900,100000,$2,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [randomUUID(), admin.id],
     );
     const code = `SAVE${randomUUID().slice(0, 6).toUpperCase()}`;
     await pool.query(
       `INSERT INTO commerce_vouchers(id,code,kind,value,minimum_subtotal_paise,use_scope,
         starts_at,expires_at,created_by)
-       VALUES($1,$2,'fixed',5000,0,'once_per_customer',now()-interval '1 day',now()+interval '1 day',$3)`,
+       VALUES($1,$2,'fixed',5000,0,'once_per_customer',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 days'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 days'),$3)`,
       [randomUUID(), code, admin.id],
     );
     const quote = await app.inject({
@@ -330,7 +330,7 @@ describe('storefront, account and operations features (D1)', () => {
     const otherDevice = randomBytes(32).toString('base64url');
     await pool.query(
       `INSERT INTO identity_sessions(token_hash,user_id,auth_version,role_at_issue,expires_at)
-       VALUES($1,$2,1,'customer',now()+interval '1 hour')`,
+       VALUES($1,$2,1,'customer',strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 hours'))`,
       [hashToken(otherDevice), customer.id],
     );
     const profile = await app.inject({
@@ -509,7 +509,7 @@ describe('storefront, account and operations features (D1)', () => {
     });
     const old = await paidOrder(customer.id, productId, 'delivered');
     await pool.query(
-      "UPDATE commerce_orders SET delivered_at=now()-interval '8 days' WHERE id=$1",
+      "UPDATE commerce_orders SET delivered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-8 days') WHERE id=$1",
       [old],
     );
     expect(
@@ -581,16 +581,15 @@ describe('storefront, account and operations features (D1)', () => {
     ).toBe(404);
     expect(
       (
-        await pool.query(
-          'SELECT count(*)::integer AS total FROM commerce_refunds WHERE order_id=$1',
-          [orderId],
-        )
+        await pool.query('SELECT count(*) AS total FROM commerce_refunds WHERE order_id=$1', [
+          orderId,
+        ])
       ).rows[0].total,
     ).toBe(1);
     expect(
       (
         await pool.query(
-          'SELECT COALESCE(SUM(points),0)::integer AS balance FROM commerce_loyalty_entries WHERE customer_id=$1',
+          'SELECT COALESCE(SUM(points),0) AS balance FROM commerce_loyalty_entries WHERE customer_id=$1',
           [customer.id],
         )
       ).rows[0].balance,
@@ -598,7 +597,7 @@ describe('storefront, account and operations features (D1)', () => {
     expect(
       (
         await pool.query(
-          'SELECT COALESCE(SUM(amount_paise),0)::integer AS balance FROM commerce_wallet_entries WHERE customer_id=$1',
+          'SELECT COALESCE(SUM(amount_paise),0) AS balance FROM commerce_wallet_entries WHERE customer_id=$1',
           [customer.id],
         )
       ).rows[0].balance,
@@ -756,17 +755,17 @@ describe('storefront, account and operations features (D1)', () => {
     const seller = await account('seller');
     const admin = await account('super_admin');
     const productId = await publishedProduct({ price: 100000, available: 5 });
-    await pool.query('UPDATE catalogue_products SET serial_tracking=true WHERE id=$1', [productId]);
+    await pool.query('UPDATE catalogue_products SET serial_tracking=1 WHERE id=$1', [productId]);
     for (let index = 1; index <= 5; index += 1)
       await pool.query('INSERT INTO inventory_units(id,product_id,serial_code) VALUES($1,$2,$3)', [
         randomUUID(),
         productId,
         `BILL-${productId.slice(0, 8)}-${index}`,
       ]);
-    await pool.query('UPDATE billing_settings SET active=false WHERE active');
+    await pool.query('UPDATE billing_settings SET active=0 WHERE active');
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
-       VALUES($1,'Tiny Kars','TKS',1800,true,$2,now())`,
+       VALUES($1,'Tiny Kars','TKS',1800,1,$2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
       [randomUUID(), admin.id],
     );
     const base = {
@@ -1032,7 +1031,7 @@ describe('storefront, account and operations features (D1)', () => {
           expiresAt: new Date(Date.now() + 86400000).toISOString(),
         },
       });
-      await pool.query('UPDATE billing_settings SET active=false WHERE active');
+      await pool.query('UPDATE billing_settings SET active=0 WHERE active');
       const settings = await local.inject({
         method: 'POST',
         url: '/api/admin/billing-settings',
