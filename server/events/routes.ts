@@ -30,6 +30,10 @@ const eventFields = {
   endsOn: { type: 'string', format: 'date' },
   homeMessage: { type: 'string', maxLength: 300 },
   showMessage: { type: 'boolean' },
+  stall: { type: 'string', maxLength: 80 },
+  mapUrl: { type: 'string', maxLength: 500, pattern: '^$|^https://' },
+  timings: { type: 'string', maxLength: 80 },
+  highlight: { type: 'string', maxLength: 200 },
 } as const;
 type EventBody = {
   name: string;
@@ -38,7 +42,22 @@ type EventBody = {
   endsOn: string;
   homeMessage?: string;
   showMessage?: boolean;
+  stall?: string;
+  mapUrl?: string;
+  timings?: string;
+  highlight?: string;
 };
+/** The shopper-facing message is the super admin's to set (client decision, December 2026). */
+const announcementFields = [
+  'homeMessage',
+  'showMessage',
+  'stall',
+  'mapUrl',
+  'timings',
+  'highlight',
+];
+const touchesAnnouncement = (body: object) =>
+  Object.keys(body).some((key) => announcementFields.includes(key));
 const team = ['seller', 'staff', 'admin', 'super_admin'] as const;
 const managers = ['admin', 'super_admin'] as const;
 
@@ -62,6 +81,10 @@ function exposeEvent(row: Record<string, unknown>) {
     status: row.status,
     homeMessage: row.home_message,
     showMessage: row.show_message,
+    stall: row.stall ?? '',
+    mapUrl: row.map_url ?? '',
+    timings: row.timings ?? '',
+    highlight: row.highlight ?? '',
     version: row.version,
     atStall: Number(row.at_stall ?? 0),
     sold: Number(row.sold ?? 0),
@@ -256,10 +279,13 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
       const b = request.body;
       if (b.endsOn < b.startsOn)
         return fail(reply, 400, 'EVENT_DATES', 'The event cannot end before it starts.');
+      if (session.user.role !== 'super_admin' && touchesAnnouncement(b))
+        return fail(reply, 403, 'FORBIDDEN', 'Only the super admin sets the website message.');
       const id = randomUUID();
       await pool.query(
-        `INSERT INTO events(id,name,venue,starts_on,ends_on,home_message,show_message,created_by)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+        `INSERT INTO events(id,name,venue,starts_on,ends_on,home_message,show_message,stall,map_url,
+           timings,highlight,created_by)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
         [
           id,
           b.name.trim(),
@@ -268,6 +294,10 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           b.endsOn,
           b.homeMessage?.trim() ?? '',
           b.showMessage ?? false,
+          b.stall?.trim() ?? '',
+          b.mapUrl?.trim() ?? '',
+          b.timings?.trim() ?? '',
+          b.highlight?.trim() ?? '',
           session.user.id,
         ],
       );
@@ -309,8 +339,14 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         endsOn: 'ends_on',
         homeMessage: 'home_message',
         showMessage: 'show_message',
+        stall: 'stall',
+        mapUrl: 'map_url',
+        timings: 'timings',
+        highlight: 'highlight',
         status: 'status',
       };
+      if (session.user.role !== 'super_admin' && touchesAnnouncement(b))
+        return fail(reply, 403, 'FORBIDDEN', 'Only the super admin sets the website message.');
       if (b.startsOn || b.endsOn) {
         const current = await pool.query<{ starts_on: Date; ends_on: Date }>(
           'SELECT starts_on,ends_on FROM events WHERE id=$1',
@@ -646,10 +682,11 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
     { schema: { tags: ['Store'] } },
     async (_request, reply) => {
       const row = await pool.query(
-        `SELECT id,name,venue,starts_on,ends_on,home_message FROM events
-        WHERE status<>'closed' AND show_message AND home_message<>''
+        `SELECT id,name,venue,starts_on,ends_on,home_message,stall,map_url,timings,highlight FROM events
+        WHERE status<>'closed' AND show_message
           AND (now() AT TIME ZONE 'Asia/Kolkata')::date BETWEEN starts_on AND ends_on
-        ORDER BY starts_on LIMIT 1`,
+        -- Two events on the same day: shoppers see the one set up most recently.
+        ORDER BY created_at DESC LIMIT 1`,
       );
       return reply
         .header('Cache-Control', 'public, max-age=60')

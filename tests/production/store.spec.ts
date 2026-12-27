@@ -716,6 +716,54 @@ test.describe('events', () => {
     await page.goto(`/product/${product.id}`);
     await expect(page.getByText(`At event · ${name}`)).toHaveCount(0);
   });
+
+  test('builds the event-day message from the super admin details and shows shoppers directions', async ({
+    page,
+    browser,
+  }, testInfo) => {
+    test.skip(testInfo.project.name === 'mobile', desktopOnly);
+    const name = `E2E Expo ${unique()}`;
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    await page.goto('/admin/events');
+    await page.getByRole('button', { name: 'New event' }).click();
+    const dialog = page.getByRole('dialog', { name: 'New event' });
+    await dialog.getByLabel('Event name').fill(name);
+    await dialog.getByLabel('First day').fill(today);
+    await dialog.getByLabel('Last day').fill(today);
+    await dialog.getByRole('button', { name: 'Create event' }).click();
+    await page.getByRole('link', { name }).click();
+    await page.getByLabel('Venue', { exact: true }).fill('HITEX Exhibition Centre');
+    await page.getByLabel('Stall or hall').fill('Hall 2, Stall 18');
+    await page.getByLabel('Map link for directions').fill('https://maps.app.goo.gl/e2e');
+    await page.getByLabel('Opening hours').fill('11 am – 9 pm');
+    const preview = page.locator('.event-popup-preview');
+    await expect(preview).toContainText('Hall 2, Stall 18, HITEX Exhibition Centre');
+    await expect(preview).toContainText('11 am – 9 pm');
+    await page.getByLabel(/Show this message/).check();
+    await page.getByRole('button', { name: 'Save message' }).click();
+    await expect(page.getByText('Shoppers will see:')).toBeVisible();
+
+    // A shopper opening the shop today gets the message once, with directions.
+    const shopper = await browser.newContext({ storageState: authFile('collector') });
+    const shop = await shopper.newPage();
+    await shop.goto('/');
+    const popup = shop.getByRole('dialog', { name: `Tiny Kars at ${name}` });
+    await expect(popup).toContainText('Hall 2, Stall 18, HITEX Exhibition Centre');
+    await expect(popup.getByRole('link', { name: 'Get directions' })).toHaveAttribute(
+      'href',
+      'https://maps.app.goo.gl/e2e',
+    );
+    await popup.getByRole('button', { name: 'Got it' }).click();
+    await shop.reload();
+    await expect(shop.locator('.announcement-event')).toContainText(`Tiny Kars is at ${name}`);
+    await expect(shop.getByRole('dialog')).toHaveCount(0);
+    await shopper.close();
+
+    // Switch it off again so other tests start from a quiet home page.
+    await page.getByLabel(/Show this message/).uncheck();
+    await page.getByRole('button', { name: 'Save message' }).click();
+    await expect(page.getByText('Preview (switched off):')).toBeVisible();
+  });
 });
 
 test.describe('purchases', () => {

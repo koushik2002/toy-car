@@ -23,6 +23,7 @@ import {
   type CatalogueResult,
 } from './api';
 import { useSession } from './session';
+import { eventLine, type EventAnnouncement } from './EventMessage';
 import { useCart } from './cart';
 import { useWishlist } from './wishlistStore';
 import { Empty, Modal, Photo, Quantity, useUI } from './ui';
@@ -44,14 +45,7 @@ export function Logo() {
   );
 }
 
-export type EventAnnouncement = {
-  id: string;
-  name: string;
-  venue: string;
-  startsOn: string;
-  endsOn: string;
-  homeMessage: string;
-};
+export type { EventAnnouncement };
 /** The shop's event message for today, if a super admin switched one on. Public. */
 export function useEventAnnouncement() {
   const [value, setValue] = useState<EventAnnouncement | null>(null);
@@ -209,7 +203,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <span className="live-dot" /> LITTLE CARS. HUGE COLLECTOR ENERGY.
         </span>
         {announcement ? (
-          <span className="announcement-event">{announcement.homeMessage}</span>
+          <span className="announcement-event">{eventLine(announcement)}</span>
         ) : hasOffers ? (
           <Link to={offerLink}>
             {offers[0]} offers are live <ArrowRight size={13} />

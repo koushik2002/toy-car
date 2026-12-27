@@ -17,6 +17,7 @@ import { useCart } from './cart';
 import { ProductCard } from './ProductCard';
 import { useBrowsable, useEventAnnouncement, useOffers, useOverview } from './Layout';
 import { Modal } from './ui';
+import { EventMessage } from './EventMessage';
 
 const tabs = [
   { label: 'Fresh drops', query: 'sort=newest' },
@@ -436,14 +437,8 @@ function EventPopup() {
     setDismissed(true);
   };
   return (
-    <Modal title={announcement.name} onClose={close} className="event-popup">
-      <p>{announcement.homeMessage}</p>
-      {announcement.venue && <p className="muted">{announcement.venue}</p>}
-      <p className="muted">
-        {announcement.startsOn === announcement.endsOn
-          ? announcement.startsOn
-          : `${announcement.startsOn} to ${announcement.endsOn}`}
-      </p>
+    <Modal title={`Tiny Kars at ${announcement.name}`} onClose={close} className="event-popup">
+      <EventMessage event={announcement} />
       <button type="button" className="btn btn-primary" onClick={close}>
         Got it
       </button>

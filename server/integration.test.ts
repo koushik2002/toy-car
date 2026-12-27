@@ -2910,15 +2910,17 @@ suite('production catalogue and identity against PostgreSQL', () => {
   it('freezes stock online while it is at an event, sells it there and brings it back', async () => {
     const password = 'event stock password 123';
     const hash = await argon2.hash(password, { type: argon2.argon2id });
-    const ids = { admin: randomUUID(), seller: randomUUID() };
+    const ids = { admin: randomUUID(), seller: randomUUID(), owner: randomUUID() };
     const emails = {
       admin: `event-admin-${randomUUID()}@example.com`,
       seller: `event-seller-${randomUUID()}@example.com`,
+      owner: `event-owner-${randomUUID()}@example.com`,
     };
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-       VALUES($1,'Event Admin',$2,$5,'admin',now()),($3,'Event Seller',$4,$5,'seller',now())`,
-      [ids.admin, emails.admin, ids.seller, emails.seller, hash],
+       VALUES($1,'Event Admin',$2,$5,'admin',now()),($3,'Event Seller',$4,$5,'seller',now()),
+             ($6,'Event Owner',$7,$5,'super_admin',now())`,
+      [ids.admin, emails.admin, ids.seller, emails.seller, hash, ids.owner, emails.owner],
     );
     await pool.query(
       `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
@@ -2981,12 +2983,31 @@ suite('production catalogue and identity against PostgreSQL', () => {
         venue: 'HITEX Hall 3',
         startsOn: today,
         endsOn: today,
-        homeMessage: 'Find us at Comic Con Hyderabad, Hall 3, Stall 12!',
-        showMessage: true,
       },
     });
     expect(created.statusCode, created.body).toBe(201);
     const event = created.json().event as { id: string; version: number };
+    // The website message is the super admin's: an admin cannot switch it on.
+    const announce = (headers: Record<string, string>, payload: Record<string, unknown>) =>
+      app.inject({ method: 'PATCH', url: `/api/events/${event.id}`, headers, payload });
+    expect(
+      (await announce(admin, { showMessage: true, version: event.version })).json().error.code,
+    ).toBe('FORBIDDEN');
+    const owner = await headersFor(emails.owner);
+    // Only https links, so "Get directions" can never run a script.
+    expect(
+      (await announce(owner, { mapUrl: 'javascript:alert(1)', version: event.version })).statusCode,
+    ).toBe(400);
+    const announced = await announce(owner, {
+      stall: 'Hall 3, Stall 12',
+      mapUrl: 'https://maps.app.goo.gl/hitex-hall-3',
+      timings: '10 am – 8 pm',
+      highlight: 'Show-only prices on Hot Wheels premium',
+      showMessage: true,
+      version: event.version,
+    });
+    expect(announced.statusCode, announced.body).toBe(200);
+    event.version = announced.json().event.version;
     expect(
       (
         await app.inject({
@@ -3001,9 +3022,15 @@ suite('production catalogue and identity against PostgreSQL', () => {
       method: 'GET',
       url: '/api/storefront/event-announcement',
     });
+    // No free-text note is needed: shoppers get the template filled from these details.
     expect(announcement.json().announcement).toMatchObject({
       name: 'Comic Con Hyderabad',
-      homeMessage: 'Find us at Comic Con Hyderabad, Hall 3, Stall 12!',
+      venue: 'HITEX Hall 3',
+      stall: 'Hall 3, Stall 12',
+      mapUrl: 'https://maps.app.goo.gl/hitex-hall-3',
+      timings: '10 am – 8 pm',
+      highlight: 'Show-only prices on Hot Wheels premium',
+      homeMessage: '',
     });
 
     const scan = (code: string, direction: 'out' | 'back', key = randomUUID()) =>

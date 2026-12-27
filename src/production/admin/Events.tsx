@@ -15,6 +15,7 @@ import { dateTime, money, mutate, request, send } from '../api';
 import { Badge, Empty, ErrorPanel, Modal, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, useRole } from './shared';
+import { EventMessage, eventDates, eventLine, type EventAnnouncement } from '../EventMessage';
 
 export type EventSummary = {
   id: string;
@@ -25,6 +26,10 @@ export type EventSummary = {
   status: 'planned' | 'live' | 'closed';
   homeMessage: string;
   showMessage: boolean;
+  stall: string;
+  mapUrl: string;
+  timings: string;
+  highlight: string;
   version: number;
   atStall: number;
   sold: number;
@@ -90,8 +95,6 @@ export function EventsPage() {
               venue: String(data.get('venue') || '').trim(),
               startsOn: String(data.get('startsOn')),
               endsOn: String(data.get('endsOn')),
-              homeMessage: String(data.get('homeMessage') || '').trim(),
-              showMessage: data.get('showMessage') === 'on',
             },
             csrfToken,
           ),
@@ -158,7 +161,7 @@ export function EventsPage() {
                     </td>
                     <td>{item.atStall}</td>
                     <td>{item.sold}</td>
-                    <td>{item.showMessage && item.homeMessage ? 'On' : 'Off'}</td>
+                    <td>{item.showMessage ? 'On' : 'Off'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -200,17 +203,10 @@ export function EventsPage() {
                 <input name="endsOn" type="date" required />
               </label>
             </div>
-            <label>
-              Message on the website home page during the event
-              <textarea
-                name="homeMessage"
-                maxLength={300}
-                placeholder="Meet us at Comic Con Hyderabad, Hall 3, Stall 12 — exclusive drops!"
-              />
-            </label>
-            <label className="check-row">
-              <input name="showMessage" type="checkbox" /> Show this message on the event days
-            </label>
+            <p className="muted">
+              The super admin adds the stall, map link and timings for the website message on the
+              event page.
+            </p>
             <div className="cr-editor-actions">
               <button type="button" className="btn" onClick={() => setCreating(false)}>
                 Cancel
@@ -227,7 +223,7 @@ export function EventsPage() {
 export function EventDetailPage() {
   const { id = '' } = useParams();
   const ui = useUI();
-  const { csrfToken, manager } = useRole();
+  const { csrfToken, manager, superAdmin } = useRole();
   const [data, setData] = useState<{
     event: EventSummary;
     board: BoardRow[];
@@ -310,28 +306,6 @@ export function EventDetailPage() {
         status === 'live'
           ? 'The event is live. Bill stall sales from the billing desk.'
           : 'Back to packing.',
-      )
-    )
-      void load();
-  }
-  async function saveMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!data) return;
-    const form = new FormData(event.currentTarget);
-    if (
-      await ui.run(
-        () =>
-          send(
-            'PATCH',
-            `/events/${id}`,
-            {
-              homeMessage: String(form.get('homeMessage') || '').trim(),
-              showMessage: form.get('showMessage') === 'on',
-              version: data.event.version,
-            },
-            csrfToken,
-          ),
-        'Home page message saved.',
       )
     )
       void load();
@@ -577,23 +551,7 @@ export function EventDetailPage() {
           </ul>
         </div>
       )}
-      {manager && open && (
-        <form className="panel" onSubmit={saveMessage}>
-          <h2>WEBSITE HOME PAGE MESSAGE</h2>
-          <p className="muted">
-            Shown to shoppers once a day as a small pop-up, and in the top strip, on {dates(event)}.
-          </p>
-          <label>
-            Message
-            <textarea name="homeMessage" maxLength={300} defaultValue={event.homeMessage} />
-          </label>
-          <label className="check-row">
-            <input name="showMessage" type="checkbox" defaultChecked={event.showMessage} /> Show it
-            on the event days
-          </label>
-          <button className="btn btn-small">Save message</button>
-        </form>
-      )}
+      {open && <WebsiteMessage event={event} editable={superAdmin} onSaved={() => void load()} />}
       {returning && (
         <ReasonDialog
           title="Return everything to the store"
@@ -699,5 +657,171 @@ function ReasonDialog({
         </div>
       </form>
     </Modal>
+  );
+}
+
+/**
+ * The event-day message shoppers see, built from a template. The super admin fills in the
+ * details and sees exactly what shoppers will see; admins see the preview only.
+ */
+function WebsiteMessage({
+  event,
+  editable,
+  onSaved,
+}: {
+  event: EventSummary;
+  editable: boolean;
+  onSaved: () => void;
+}) {
+  const ui = useUI();
+  const { csrfToken } = useRole();
+  const [draft, setDraft] = useState({
+    venue: event.venue,
+    stall: event.stall,
+    mapUrl: event.mapUrl,
+    timings: event.timings,
+    highlight: event.highlight,
+    homeMessage: event.homeMessage,
+    showMessage: event.showMessage,
+  });
+  const [busy, setBusy] = useState(false);
+  const field = (key: keyof typeof draft) => (value: string | boolean) =>
+    setDraft((current) => ({ ...current, [key]: value }));
+  const mapProblem =
+    draft.mapUrl.trim() && !/^https:\/\//i.test(draft.mapUrl.trim())
+      ? 'Paste the full link that starts with https:// (Google Maps → Share → Copy link).'
+      : '';
+
+  async function save(event_: FormEvent<HTMLFormElement>) {
+    event_.preventDefault();
+    if (mapProblem) return;
+    setBusy(true);
+    if (
+      await ui.run(
+        () =>
+          send(
+            'PATCH',
+            `/events/${event.id}`,
+            {
+              venue: draft.venue.trim(),
+              stall: draft.stall.trim(),
+              mapUrl: draft.mapUrl.trim(),
+              timings: draft.timings.trim(),
+              highlight: draft.highlight.trim(),
+              homeMessage: draft.homeMessage.trim(),
+              showMessage: draft.showMessage,
+              version: event.version,
+            },
+            csrfToken,
+          ),
+        draft.showMessage
+          ? 'Saved. Shoppers will see this message on the event days.'
+          : 'Saved. The message is switched off.',
+      )
+    )
+      onSaved();
+    setBusy(false);
+  }
+
+  const preview: EventAnnouncement = {
+    id: event.id,
+    name: event.name,
+    startsOn: event.startsOn,
+    endsOn: event.endsOn,
+    ...draft,
+  };
+  return (
+    <section className="panel website-message">
+      <h2>WEBSITE MESSAGE ON THE EVENT DAYS</h2>
+      <p className="muted">
+        Shoppers see this once a day as a pop-up on the home page, and as one line in the top strip,
+        on {eventDates(event)}.{!editable && ' Only the super admin can change it.'}
+      </p>
+      <div className="website-message-grid">
+        {editable ? (
+          <form onSubmit={save}>
+            <label>
+              Venue
+              <input
+                value={draft.venue}
+                maxLength={200}
+                placeholder="HITEX Exhibition Centre, Hyderabad"
+                onChange={(e) => field('venue')(e.target.value)}
+              />
+            </label>
+            <label>
+              Stall or hall
+              <input
+                value={draft.stall}
+                maxLength={80}
+                placeholder="Hall 3, Stall 12"
+                onChange={(e) => field('stall')(e.target.value)}
+              />
+            </label>
+            <label>
+              Map link for directions
+              <input
+                type="url"
+                value={draft.mapUrl}
+                maxLength={500}
+                placeholder="https://maps.app.goo.gl/…"
+                aria-invalid={Boolean(mapProblem)}
+                onChange={(e) => field('mapUrl')(e.target.value)}
+              />
+              {mapProblem && <span className="form-error">{mapProblem}</span>}
+            </label>
+            <label>
+              Opening hours
+              <input
+                value={draft.timings}
+                maxLength={80}
+                placeholder="10 am – 8 pm"
+                onChange={(e) => field('timings')(e.target.value)}
+              />
+            </label>
+            <label>
+              Offer at the stall (optional)
+              <input
+                value={draft.highlight}
+                maxLength={200}
+                placeholder="Show-only prices on Hot Wheels premium"
+                onChange={(e) => field('highlight')(e.target.value)}
+              />
+            </label>
+            <label>
+              Extra note (optional)
+              <textarea
+                value={draft.homeMessage}
+                maxLength={300}
+                placeholder="Bring a friend — free Tiny Kars sticker with every purchase."
+                onChange={(e) => field('homeMessage')(e.target.value)}
+              />
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.showMessage}
+                onChange={(e) => field('showMessage')(e.target.checked)}
+              />
+              Show this message on the event days
+            </label>
+            <button className="btn btn-primary btn-small" disabled={busy || Boolean(mapProblem)}>
+              Save message
+            </button>
+          </form>
+        ) : null}
+        <div>
+          <p className="website-message-label">
+            {draft.showMessage ? 'Shoppers will see:' : 'Preview (switched off):'}
+          </p>
+          <div className="event-popup-preview">
+            <h3>Tiny Kars at {event.name}</h3>
+            <EventMessage event={preview} />
+          </div>
+          <p className="website-message-label">Top strip:</p>
+          <p className="event-strip-preview">{eventLine(preview)}</p>
+        </div>
+      </div>
+    </section>
   );
 }
