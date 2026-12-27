@@ -1,9 +1,9 @@
-import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import type { Db } from '../db/d1.js';
+import type { FastifyInstance } from '../http/framework.js';
 import type { IdentityConfig } from './routes.js';
 import { requireIdentityRole } from './routes.js';
 
-export async function registerAuditRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+export async function registerAuditRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   app.get<{
     Querystring: { q?: string; action?: string; actorId?: string; limit?: number; offset?: number };
   }>(
@@ -39,14 +39,15 @@ export async function registerAuditRoutes(app: FastifyInstance, pool: Pool, auth
       }
       if (request.query.q?.trim()) {
         values.push(`%${request.query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
-        where.push(`(a.action ILIKE $${values.length} ESCAPE '\\' OR
-          COALESCE(u.name,'System') ILIKE $${values.length} ESCAPE '\\' OR
-          COALESCE(u.email,'') ILIKE $${values.length} ESCAPE '\\' OR
-          a.entity_id::text ILIKE $${values.length} ESCAPE '\\')`);
+        // SQLite's LIKE is case-insensitive for ASCII, like the former ILIKE.
+        where.push(`(a.action LIKE $${values.length} ESCAPE '\\' OR
+          COALESCE(u.name,'System') LIKE $${values.length} ESCAPE '\\' OR
+          COALESCE(u.email,'') LIKE $${values.length} ESCAPE '\\' OR
+          COALESCE(a.entity_id,'') LIKE $${values.length} ESCAPE '\\')`);
       }
       const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-      const count = await pool.query<{ total: string }>(
-        `SELECT count(*)::text AS total FROM identity_audit_log a
+      const count = await pool.query<{ total: number }>(
+        `SELECT count(*) AS total FROM identity_audit_log a
           LEFT JOIN identity_users u ON u.id=a.actor_id ${clause}`,
         values,
       );

@@ -1,5 +1,5 @@
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import type { Db } from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 
@@ -14,7 +14,7 @@ function fail(reply: FastifyReply, status: number, code: string, message: string
  */
 export async function registerPaymentReviewRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  db: Db,
   auth: IdentityConfig,
 ) {
   app.get<{ Querystring: { resolved?: boolean } }>(
@@ -30,12 +30,9 @@ export async function registerPaymentReviewRoutes(
       },
     },
     async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, [
-        'admin',
-        'super_admin',
-      ]);
+      const session = await requireIdentityRole(db, request, reply, auth, ['admin', 'super_admin']);
       if (!session) return reply;
-      const rows = await pool.query(
+      const rows = await db.query<Record<string, string | number | null>>(
         `SELECT e.body_sha256 AS key,e.provider_payment_id,e.provider_order_id,e.reason,
            e.received_at,o.id AS order_id,o.order_number,o.status AS order_status,o.total_paise,
            u.name AS customer_name,u.email AS customer_email,
@@ -51,7 +48,7 @@ export async function registerPaymentReviewRoutes(
       );
       return {
         items: rows.rows.map((row) => ({
-          key: row.key.trim(),
+          key: String(row.key).trim(),
           paymentId: row.provider_payment_id,
           providerOrderId: row.provider_order_id,
           reason: row.reason,
@@ -89,17 +86,15 @@ export async function registerPaymentReviewRoutes(
       },
     },
     async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, [
-        'admin',
-        'super_admin',
-      ]);
+      const session = await requireIdentityRole(db, request, reply, auth, ['admin', 'super_admin']);
       if (!session) return reply;
-      const event = await pool.query(
+      const event = await db.query(
         "SELECT 1 FROM commerce_payment_events WHERE body_sha256=$1 AND outcome='requires_review'",
         [request.params.key],
       );
-      if (!event.rowCount) return fail(reply, 404, 'REVIEW_NOT_FOUND', 'Payment review not found.');
-      const inserted = await pool.query(
+      if (!event.rows.length)
+        return fail(reply, 404, 'REVIEW_NOT_FOUND', 'Payment review not found.');
+      const inserted = await db.query(
         `INSERT INTO commerce_payment_review_resolutions(event_key,note,resolved_by)
          VALUES($1,$2,$3) ON CONFLICT (event_key) DO NOTHING`,
         [request.params.key, request.body.note.trim(), session.user.id],

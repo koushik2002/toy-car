@@ -1,0 +1,29 @@
+// Local review only (npm run dev:local / demo:client). Never deployed: the database, file bucket
+// and settings here exist only on this machine, under the persist folder dev-local chooses.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tiny-kars-local",
+  "main": "server/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tiny-kars-local",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "migrations",
+    },
+  ],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "tiny-kars-local-files" }],
+  "vars": {
+    "NODE_ENV": "development",
+    "PUBLIC_WEB_URL": "http://127.0.0.1:5173",
+    "ALLOWED_ORIGINS": "http://127.0.0.1:5173",
+    // A fixed, local-only key so encrypted demo emails survive restarts. Not a real secret.
+    "OUTBOX_ENCRYPTION_KEY": "1111111111111111111111111111111111111111111111111111111111111111",
+    "PAYMENT_TEST_MODE": "1",
+    "TRUST_PROXY_HOPS": "1",
+    // Every local test browser shares one IP; staging/production keep the default 600.
+    "RATE_LIMIT_PER_MINUTE": "100000",
+  },
+}

@@ -1,9 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool, PoolClient } from 'pg';
+import {
+  assertChanges,
+  assertThat,
+  BusinessRuleError,
+  DatabaseError,
+  nowIso,
+  type Db,
+  type Statement,
+} from '../db/d1.js';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
-import { audit } from './admin.js';
+import { auditStatement } from './admin.js';
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
@@ -124,7 +132,7 @@ const gridColumns = `p.id,p.version,p.code,p.sku,p.name,p.brand,p.series,p.categ
   p.rare,p.offer,p.published_at,p.serial_tracking,p.requires_review,p.updated_at,p.avg_cost_paise,
   (SELECT url FROM catalogue_product_images i WHERE i.product_id=p.id ORDER BY slot LIMIT 1) AS image`;
 
-async function loadRow(db: Pool | PoolClient, id: string) {
+async function loadRow(db: Db, id: string) {
   const result = await db.query<Record<string, unknown>>(
     `SELECT ${gridColumns} FROM catalogue_products p
        LEFT JOIN catalogue_categories c ON c.id=p.category_id WHERE p.id=$1`,
@@ -140,7 +148,7 @@ type RowResult =
 
 export async function registerCatalogueGridRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  pool: Db,
   auth: IdentityConfig,
 ) {
   const managers = ['admin', 'super_admin'] as const;
@@ -151,7 +159,7 @@ export async function registerCatalogueGridRoutes(
     async (request, reply) => {
       if (!(await requireIdentityRole(pool, request, reply, auth, [...managers]))) return reply;
       const rows = await pool.query<{ id: string; name: string; products: number }>(
-        `SELECT c.id,c.name,count(p.id)::int AS products FROM catalogue_categories c
+        `SELECT c.id,c.name,count(p.id) AS products FROM catalogue_categories c
          LEFT JOIN catalogue_products p ON p.category_id=c.id GROUP BY c.id ORDER BY c.name_key`,
       );
       return { items: rows.rows };
@@ -178,7 +186,7 @@ export async function registerCatalogueGridRoutes(
       if (!name) return fail(reply, 400, 'CATEGORY_NAME_REQUIRED', 'Give the category a name.');
       const created = await pool.query<{ id: string; name: string }>(
         `INSERT INTO catalogue_categories(id,name,created_by) VALUES($1,$2,$3)
-         ON CONFLICT (name_key) DO NOTHING RETURNING id,name`,
+         ON CONFLICT DO NOTHING RETURNING id,name`,
         [randomUUID(), name, session.user.id],
       );
       if (!created.rowCount)
@@ -218,7 +226,7 @@ export async function registerCatalogueGridRoutes(
         values.push(`%${query.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
         const n = values.length;
         where.push(
-          `(p.name ILIKE $${n} ESCAPE '\\' OR p.sku ILIKE $${n} ESCAPE '\\' OR p.code ILIKE $${n} ESCAPE '\\' OR p.brand ILIKE $${n} ESCAPE '\\' OR p.series ILIKE $${n} ESCAPE '\\')`,
+          `(p.name LIKE $${n} ESCAPE '\\' OR p.sku LIKE $${n} ESCAPE '\\' OR p.code LIKE $${n} ESCAPE '\\' OR p.brand LIKE $${n} ESCAPE '\\' OR p.series LIKE $${n} ESCAPE '\\')`,
         );
       }
       if (query.brand) {
@@ -237,7 +245,7 @@ export async function registerCatalogueGridRoutes(
       const order = `${sortable[query.sort ?? 'updatedAt']} ${query.dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, p.id`;
       const limit = query.limit ?? 200;
       const total = await pool.query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM catalogue_products p ${predicate}`,
+        `SELECT count(*) AS n FROM catalogue_products p ${predicate}`,
         values,
       );
       const rows = await pool.query<Record<string, unknown>>(
@@ -297,115 +305,109 @@ export async function registerCatalogueGridRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
       if (!session) return reply;
       const results: RowResult[] = [];
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        // Each row saves on its own: one bad or stale row is reported, the rest are kept.
-        for (const entry of request.body.rows) {
-          const errors: Record<string, string> = {};
-          for (const [field, value] of Object.entries(entry.changes)) {
-            const rule = editable[field];
-            if (!rule) errors[field] = 'This column cannot be edited here.';
-            else {
-              const problem = rule.check(value);
-              if (problem) errors[field] = problem;
-            }
-          }
-          if (Object.keys(errors).length) {
-            results.push({ id: entry.id, status: 'invalid', errors });
-            continue;
-          }
-          await client.query('SAVEPOINT grid_row');
-          try {
-            const current = await client.query<Record<string, unknown>>(
-              'SELECT * FROM catalogue_products WHERE id=$1 FOR UPDATE',
-              [entry.id],
-            );
-            if (!current.rowCount || current.rows[0].version !== entry.version) {
-              await client.query('RELEASE SAVEPOINT grid_row');
-              results.push({
-                id: entry.id,
-                status: 'conflict',
-                row: await loadRow(client, entry.id),
-              });
-              continue;
-            }
-            const before = current.rows[0];
-            // Text is trimmed; an emptied offer cell means "no offer".
-            const changes = Object.entries(entry.changes).map(([field, value]) => {
-              const cleaned = typeof value === 'string' ? value.trim() : value;
-              return [field, field === 'offer' && cleaned === '' ? null : cleaned];
-            }) as [string, unknown][];
-            const merged = Object.fromEntries(changes);
-            const price = (merged.pricePaise ?? before.price_paise) as number;
-            const mrp = (merged.mrpPaise ?? before.mrp_paise) as number;
-            if (mrp < price) {
-              await client.query('ROLLBACK TO SAVEPOINT grid_row');
-              results.push({
-                id: entry.id,
-                status: 'invalid',
-                errors: {
-                  [merged.mrpPaise !== undefined ? 'mrpPaise' : 'pricePaise']:
-                    'MRP cannot be lower than the selling price.',
-                },
-              });
-              continue;
-            }
-            if (merged.categoryId) {
-              const category = await client.query(
-                'SELECT 1 FROM catalogue_categories WHERE id=$1',
-                [merged.categoryId],
-              );
-              if (!category.rowCount) {
-                await client.query('ROLLBACK TO SAVEPOINT grid_row');
-                results.push({
-                  id: entry.id,
-                  status: 'invalid',
-                  errors: { categoryId: 'That category no longer exists.' },
-                });
-                continue;
-              }
-            }
-            const real = changes.filter(
-              ([field, value]) => before[editable[field].column] !== value,
-            );
-            if (real.length) {
-              await client.query(
-                `UPDATE catalogue_products SET ${real
-                  .map(([field], index) => `${editable[field].column}=$${index + 2}`)
-                  .join(',')},version=version+1,updated_at=now()${
-                  real.some(([field]) => field === 'name') ? ',requires_review=false' : ''
-                } WHERE id=$1`,
-                [entry.id, ...real.map(([, value]) => value)],
-              );
-              for (const [field, value] of real)
-                await audit(client, request, 'product.cell_updated', session.user.id, entry.id, {
-                  batchId: request.body.batchId,
-                  field,
-                  before: before[editable[field].column],
-                  after: value,
-                });
-            }
-            await client.query('RELEASE SAVEPOINT grid_row');
-            results.push({ id: entry.id, status: 'ok', row: (await loadRow(client, entry.id))! });
-          } catch (error) {
-            await client.query('ROLLBACK TO SAVEPOINT grid_row');
-            throw error;
-          }
-        }
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
+      // Each row saves on its own atomic batch: one bad or stale row is reported, the rest are
+      // kept. A row's change and its audit entries commit together, and only if the row still
+      // has the version the person edited.
+      for (const entry of request.body.rows)
+        results.push(await saveRow(entry, request.body.batchId, session.user.id, request.id));
       return {
         saved: results.filter((result) => result.status === 'ok').length,
         results,
       };
     },
   );
+
+  async function saveRow(
+    entry: { id: string; version: number; changes: Record<string, unknown> },
+    batchId: string,
+    userId: string,
+    requestId: string,
+  ): Promise<RowResult> {
+    const errors: Record<string, string> = {};
+    for (const [field, value] of Object.entries(entry.changes)) {
+      const rule = editable[field];
+      if (!rule) errors[field] = 'This column cannot be edited here.';
+      else {
+        const problem = rule.check(value);
+        if (problem) errors[field] = problem;
+      }
+    }
+    if (Object.keys(errors).length) return { id: entry.id, status: 'invalid', errors };
+    const current = await pool.query<Record<string, unknown>>(
+      'SELECT * FROM catalogue_products WHERE id=$1',
+      [entry.id],
+    );
+    if (!current.rowCount || current.rows[0].version !== entry.version)
+      return { id: entry.id, status: 'conflict', row: await loadRow(pool, entry.id) };
+    const before = current.rows[0];
+    // Text is trimmed; an emptied offer cell means "no offer".
+    const changes = Object.entries(entry.changes).map(([field, value]) => {
+      const cleaned = typeof value === 'string' ? value.trim() : value;
+      return [field, field === 'offer' && cleaned === '' ? null : cleaned];
+    }) as [string, unknown][];
+    const merged = Object.fromEntries(changes);
+    const price = (merged.pricePaise ?? before.price_paise) as number;
+    const mrp = (merged.mrpPaise ?? before.mrp_paise) as number;
+    const priceError = {
+      [merged.mrpPaise !== undefined ? 'mrpPaise' : 'pricePaise']:
+        'MRP cannot be lower than the selling price.',
+    };
+    if (mrp < price) return { id: entry.id, status: 'invalid', errors: priceError };
+    const categoryError = { categoryId: 'That category no longer exists.' };
+    if (merged.categoryId) {
+      const category = await pool.query('SELECT 1 FROM catalogue_categories WHERE id=$1', [
+        merged.categoryId,
+      ]);
+      if (!category.rowCount) return { id: entry.id, status: 'invalid', errors: categoryError };
+    }
+    const real = changes.filter(([field, value]) => before[editable[field].column] !== value);
+    if (real.length) {
+      const statements: Statement[] = [];
+      // The category is checked again inside the batch, in case it was deleted meanwhile.
+      if (merged.categoryId)
+        statements.push(
+          assertThat(
+            'EXISTS (SELECT 1 FROM catalogue_categories WHERE id=$1)',
+            [merged.categoryId],
+            'CATEGORY_MISSING',
+          ),
+        );
+      statements.push(
+        {
+          sql: `UPDATE catalogue_products SET ${real
+            .map(([field], index) => `${editable[field].column}=$${index + 4}`)
+            .join(',')},version=version+1,updated_at=$3${
+            real.some(([field]) => field === 'name') ? ',requires_review=0' : ''
+          } WHERE id=$1 AND version=$2`,
+          params: [entry.id, entry.version, nowIso(), ...real.map(([, value]) => value)],
+        },
+        assertChanges(1, 'STALE_VERSION'),
+        ...real.map(([field, value]) =>
+          auditStatement({ id: requestId }, 'product.cell_updated', userId, entry.id, {
+            batchId,
+            field,
+            before: before[editable[field].column],
+            after: value,
+          }),
+        ),
+      );
+      try {
+        await pool.batch(statements);
+      } catch (error) {
+        // Another person saved this row first: report it like a stale version, with their row.
+        if (error instanceof BusinessRuleError && error.rule === 'STALE_VERSION')
+          return { id: entry.id, status: 'conflict', row: await loadRow(pool, entry.id) };
+        if (error instanceof BusinessRuleError && error.rule === 'CATEGORY_MISSING')
+          return { id: entry.id, status: 'invalid', errors: categoryError };
+        // The website price follows the lowest sticker price, so a price can move under an edit;
+        // the database's MRP ≥ price rule then refuses the row instead of saving a bad pair.
+        if (error instanceof DatabaseError && error.code === '23514')
+          return { id: entry.id, status: 'invalid', errors: priceError };
+        throw error;
+      }
+    }
+    return { id: entry.id, status: 'ok', row: (await loadRow(pool, entry.id))! };
+  }
 
   app.post<{ Params: { id: string }; Body: { sku: string; version: number } }>(
     '/api/admin/products/:id/sku',
@@ -433,64 +435,59 @@ export async function registerCatalogueGridRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
       const sku = request.body.sku.toUpperCase();
-      const client = await pool.connect();
+      // Read → decide → one batch that applies only if the model still has the version the
+      // person saw and nobody else took the new SKU in the meantime.
+      const current = await pool.query<{ sku: string; version: number }>(
+        'SELECT sku,version FROM catalogue_products WHERE id=$1',
+        [request.params.id],
+      );
+      if (!current.rowCount) return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
+      const versionConflict = () =>
+        fail(
+          reply,
+          409,
+          'VERSION_CONFLICT',
+          'Someone else changed this model. Reload it and try again.',
+        );
+      const skuConflict = () =>
+        fail(reply, 409, 'SKU_CONFLICT', `${sku} already belongs to another model or unit.`);
+      if (current.rows[0].version !== request.body.version) return versionConflict();
+      if (current.rows[0].sku === sku) return { row: await loadRow(pool, request.params.id) };
+      const taken = await pool.query<{ product_id: string }>(
+        'SELECT product_id FROM catalogue_codes WHERE code=$1',
+        [sku],
+      );
+      if (taken.rowCount && taken.rows[0].product_id !== request.params.id) return skuConflict();
       try {
-        await client.query('BEGIN');
-        const current = await client.query<{ sku: string; version: number }>(
-          'SELECT sku,version FROM catalogue_products WHERE id=$1 FOR UPDATE',
-          [request.params.id],
-        );
-        if (!current.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'PRODUCT_NOT_FOUND', 'Product not found.');
-        }
-        if (current.rows[0].version !== request.body.version) {
-          await client.query('ROLLBACK');
-          return fail(
-            reply,
-            409,
-            'VERSION_CONFLICT',
-            'Someone else changed this model. Reload it and try again.',
-          );
-        }
-        if (current.rows[0].sku === sku) {
-          await client.query('ROLLBACK');
-          return { row: await loadRow(pool, request.params.id) };
-        }
-        const taken = await client.query<{ product_id: string }>(
-          'SELECT product_id FROM catalogue_codes WHERE code=$1',
-          [sku],
-        );
-        if (taken.rowCount && taken.rows[0].product_id !== request.params.id) {
-          await client.query('ROLLBACK');
-          return fail(
-            reply,
-            409,
+        await pool.batch([
+          assertThat(
+            'NOT EXISTS (SELECT 1 FROM catalogue_codes WHERE code=$1 AND product_id<>$2)',
+            [sku, request.params.id],
             'SKU_CONFLICT',
-            `${sku} already belongs to another model or unit.`,
-          );
-        }
-        await client.query(
-          'UPDATE catalogue_products SET sku=$2,version=version+1,updated_at=now() WHERE id=$1',
-          [request.params.id, sku],
-        );
-        // The old SKU stays in catalogue_codes, so labels already printed with it still scan.
-        await client.query(
-          `INSERT INTO catalogue_codes(code,product_id,kind) VALUES($1,$2,'sku') ON CONFLICT (code) DO NOTHING`,
-          [sku, request.params.id],
-        );
-        await audit(client, request, 'product.sku_changed', session.user.id, request.params.id, {
-          before: current.rows[0].sku,
-          after: sku,
-        });
-        await client.query('COMMIT');
+          ),
+          {
+            sql: 'UPDATE catalogue_products SET sku=$2,version=version+1,updated_at=$4 WHERE id=$1 AND version=$3',
+            params: [request.params.id, sku, request.body.version, nowIso()],
+          },
+          assertChanges(1, 'STALE_VERSION'),
+          // The old SKU stays in catalogue_codes, so labels already printed with it still scan.
+          {
+            sql: `INSERT INTO catalogue_codes(code,product_id,kind) VALUES($1,$2,'sku') ON CONFLICT (code) DO NOTHING`,
+            params: [sku, request.params.id],
+          },
+          auditStatement(request, 'product.sku_changed', session.user.id, request.params.id, {
+            before: current.rows[0].sku,
+            after: sku,
+          }),
+        ]);
       } catch (error) {
-        await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505')
+        if (error instanceof BusinessRuleError && error.rule === 'STALE_VERSION')
+          return versionConflict();
+        if (error instanceof BusinessRuleError && error.rule === 'SKU_CONFLICT')
+          return skuConflict();
+        if (error instanceof DatabaseError && error.code === '23505')
           return fail(reply, 409, 'SKU_CONFLICT', `${sku} already belongs to another model.`);
         throw error;
-      } finally {
-        client.release();
       }
       return { row: await loadRow(pool, request.params.id) };
     },

@@ -1,9 +1,7 @@
-import Fastify from 'fastify';
-import cookie from '@fastify/cookie';
-import cors from '@fastify/cors';
-import rateLimit from '@fastify/rate-limit';
-import swagger from '@fastify/swagger';
-import type { Pool } from 'pg';
+import { createHttpApp } from './http/framework.js';
+import type { Db } from './db/d1.js';
+import type { FileStore } from './platform/files.js';
+import type { ImageProcessor } from './platform/images.js';
 import { registerCatalogueRoutes } from './catalogue/routes.js';
 import { registerAdminCatalogueRoutes } from './catalogue/admin.js';
 import { registerMediaRoutes } from './catalogue/media.js';
@@ -30,37 +28,32 @@ import { registerPrivilegedIdentityRoutes } from './identity/privileged.js';
 import { registerAuditRoutes } from './identity/audit.js';
 import type { ServerConfig } from './config.js';
 
-export async function createApp(
-  pool: Pool,
-  config: ServerConfig,
-  dependencies: { razorpayTransport?: typeof fetch } = {},
-) {
+export interface AppDependencies {
+  razorpayTransport?: typeof fetch;
+  /** R2 storage for product images and supplier invoice files. */
+  files?: FileStore | null;
+  /** Cloudflare Images, for product photo checks and WebP conversion. */
+  images?: ImageProcessor | null;
+}
+
+export async function createApp(db: Db, config: ServerConfig, dependencies: AppDependencies = {}) {
   if (config.production && config.paymentTestMode)
     throw new Error('PAYMENT_TEST_MODE cannot be enabled in production.');
-  const app = Fastify({
-    logger:
-      process.env.NODE_ENV === 'test'
-        ? false
-        : {
-            redact: [
-              'req.headers.authorization',
-              'req.headers.cookie',
-              'res.headers.set-cookie',
-              'req.body.password',
-              'req.body.token',
-            ],
-          },
+  const pool = db;
+  const http = createHttpApp({
+    logger: (typeof process === 'undefined' ? undefined : process.env.NODE_ENV) !== 'test',
     // Trust exactly the configured proxy hops; X-Forwarded-For beyond them is visitor-controlled.
-    trustProxy: (_address: string, hop: number) => hop < (config.trustProxyHops ?? 0),
+    // On Cloudflare the edge's CF-Connecting-IP is used instead.
+    trustProxyHops: config.trustProxyHops ?? 0,
     bodyLimit: 16384,
-    ajv: { customOptions: { removeAdditional: false } },
+    allowedOrigins: config.allowedOrigins,
+    // A storefront page makes several reads (session, menus, cart, wishlist) and shoppers on a
+    // shared mobile network share an IP, so the general ceiling is generous; sign-in has its own
+    // throttle.
+    rateLimit: { max: config.rateLimitPerMinute ?? 600, timeWindowMs: 60_000 },
+    openapi: { title: 'Tiny Kars API', version: '0.1.0' },
   });
-  await app.register(cookie);
-  await app.register(cors, { origin: config.allowedOrigins, credentials: true });
-  // A storefront page makes several reads (session, menus, cart, wishlist) and shoppers on a shared
-  // mobile network share an IP, so the general ceiling is generous; sign-in has its own throttle.
-  await app.register(rateLimit, { max: 600, timeWindow: '1 minute' });
-  await app.register(swagger, { openapi: { info: { title: 'Tiny Kars API', version: '0.1.0' } } });
+  const app = http.instance;
   app.setErrorHandler((error, request, reply) => {
     request.log.error({ err: error }, 'Request failed');
     const failure = error instanceof Error ? (error as Error & { statusCode?: number }) : null;
@@ -75,7 +68,7 @@ export async function createApp(
     });
   });
   app.get('/api/health/live', { schema: { tags: ['Operations'] } }, async () => ({ status: 'ok' }));
-  app.get('/api/openapi.json', { schema: { tags: ['Operations'] } }, async () => app.swagger());
+  app.get('/api/openapi.json', { schema: { tags: ['Operations'] } }, async () => http.swagger());
   app.get('/api/health/ready', { schema: { tags: ['Operations'] } }, async (_request, reply) => {
     await pool.query('SELECT 1');
     return reply.send({ status: 'ready' });
@@ -136,7 +129,10 @@ export async function createApp(
     publicWebUrl: config.publicWebUrl,
     outboxEncryptionKey: config.outboxEncryptionKey,
   });
-  await registerMediaRoutes(app, pool, config);
+  await registerMediaRoutes(app, pool, config, {
+    files: dependencies.files ?? null,
+    images: dependencies.images ?? null,
+  });
   await registerOrderRoutes(app, pool, {
     emailPasswordEnabled: true,
     production: config.production,
@@ -212,9 +208,9 @@ export async function createApp(
   await registerCodeRoutes(app, pool, identity);
   await registerCatalogueGridRoutes(app, pool, identity);
   await registerEventRoutes(app, pool, identity);
-  await registerPurchaseRoutes(app, pool, identity);
+  await registerPurchaseRoutes(app, pool, identity, { files: dependencies.files ?? null });
   await registerStockSheetRoutes(app, pool, identity);
   await registerLabelRoutes(app, pool, identity);
   await registerRazorpayWebhook(app, pool, config, dependencies.razorpayTransport);
-  return app;
+  return http;
 }

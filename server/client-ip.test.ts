@@ -1,11 +1,10 @@
-import pg from 'pg';
-import { afterAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import type { Db } from './db/d1.js';
 import { createApp } from './app.js';
 import { readConfig } from './config.js';
 
-// The pool is never queried by the health route, so no database is needed.
-const pool = new pg.Pool({ connectionString: 'postgresql://127.0.0.1:1/unused' });
-afterAll(() => pool.end());
+// The health route never queries the database, so none is needed.
+const pool = {} as Db;
 
 async function remaining(app: Awaited<ReturnType<typeof createApp>>, forwardedFor: string) {
   const response = await app.inject({
@@ -18,7 +17,6 @@ async function remaining(app: Awaited<ReturnType<typeof createApp>>, forwardedFo
 
 describe('rate limits key on a client IP visitors cannot forge', () => {
   const base = {
-    DATABASE_URL: 'postgresql://127.0.0.1:1/unused',
     OUTBOX_ENCRYPTION_KEY: '11'.repeat(32),
   };
   it('ignores X-Forwarded-For when no proxy is configured', async () => {

@@ -1,6 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import {
+  assertChanges,
+  BusinessRuleError,
+  DatabaseError,
+  nowIso,
+  sql,
+  toIso,
+  type Db,
+} from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 
@@ -12,10 +20,10 @@ type VoucherRow = {
   max_discount_paise: number | null;
   minimum_subtotal_paise: number;
   use_scope: string;
-  starts_at: Date;
-  expires_at: Date;
+  starts_at: string;
+  expires_at: string;
   active: boolean;
-  created_at: Date;
+  created_at: string;
 };
 function expose(row: VoucherRow) {
   return {
@@ -39,13 +47,9 @@ const idParams = {
   type: 'object',
   required: ['id'],
   properties: { id: { type: 'string', format: 'uuid' } },
-} as const;
+};
 
-export async function registerVoucherRoutes(
-  app: FastifyInstance,
-  pool: Pool,
-  auth: IdentityConfig,
-) {
+export async function registerVoucherRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   app.get(
     '/api/admin/vouchers',
     { schema: { tags: ['Admin vouchers'] } },
@@ -111,41 +115,38 @@ export async function registerVoucherRoutes(
         );
       const code = b.code?.toUpperCase() || `TK-${randomBytes(6).toString('hex').toUpperCase()}`;
       const id = randomUUID();
-      const client = await pool.connect();
       let row: VoucherRow;
       try {
-        await client.query('BEGIN');
-        const inserted = await client.query<VoucherRow>(
-          `INSERT INTO commerce_vouchers
-        (id,code,kind,value,max_discount_paise,minimum_subtotal_paise,use_scope,starts_at,expires_at,created_by)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-          [
-            id,
-            code,
-            b.kind,
-            b.value,
-            b.maxDiscountPaise ?? null,
-            b.minimumSubtotalPaise ?? 0,
-            b.useScope,
-            starts,
-            expires,
-            session.user.id,
-          ],
-        );
-        row = inserted.rows[0];
-        await client.query(
-          `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-        VALUES($1,$2,'voucher.created',$3,$4)`,
-          [randomUUID(), session.user.id, id, request.id],
-        );
-        await client.query('COMMIT');
+        // The voucher and its audit entry commit together; the UNIQUE code rejects a duplicate.
+        const [inserted] = await pool.batch([
+          sql(
+            `INSERT INTO commerce_vouchers
+              (id,code,kind,value,max_discount_paise,minimum_subtotal_paise,use_scope,starts_at,expires_at,created_by)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+            [
+              id,
+              code,
+              b.kind,
+              b.value,
+              b.maxDiscountPaise ?? null,
+              b.minimumSubtotalPaise ?? 0,
+              b.useScope,
+              toIso(starts),
+              toIso(expires),
+              session.user.id,
+            ],
+          ),
+          sql(
+            `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
+             VALUES($1,$2,'voucher.created',$3,$4)`,
+            [randomUUID(), session.user.id, id, request.id],
+          ),
+        ]);
+        row = inserted.rows[0] as VoucherRow;
       } catch (error) {
-        await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505')
+        if (error instanceof DatabaseError && error.code === '23505')
           return fail(reply, 409, 'CODE_EXISTS', 'This voucher code is already in use.');
         throw error;
-      } finally {
-        client.release();
       }
       return reply.code(201).send({ voucher: expose(row) });
     },
@@ -161,28 +162,21 @@ export async function registerVoucherRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
-      const client = await pool.connect();
       let row: VoucherRow | undefined;
       try {
-        await client.query('BEGIN');
-        const result = await client.query<VoucherRow>(
-          `UPDATE commerce_vouchers SET active=false
-        WHERE id=$1 RETURNING *`,
-          [request.params.id],
-        );
-        row = result.rows[0];
-        if (row)
-          await client.query(
+        const [updated] = await pool.batch([
+          sql('UPDATE commerce_vouchers SET active=0 WHERE id=$1 RETURNING *', [request.params.id]),
+          assertChanges(1, 'VOUCHER_NOT_FOUND'),
+          sql(
             `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-        VALUES($1,$2,'voucher.disabled',$3,$4)`,
+             VALUES($1,$2,'voucher.disabled',$3,$4)`,
             [randomUUID(), session.user.id, request.params.id, request.id],
-          );
-        await client.query('COMMIT');
+          ),
+        ]);
+        row = updated.rows[0] as VoucherRow;
       } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
+        if (!(error instanceof BusinessRuleError && error.rule === 'VOUCHER_NOT_FOUND'))
+          throw error;
       }
       return row
         ? { voucher: expose(row) }
@@ -226,13 +220,13 @@ export async function registerVoucherRoutes(
         return fail(reply, 400, 'DUPLICATE_PRODUCT', 'List each product once.');
       const voucher = await pool.query<VoucherRow>(
         `SELECT * FROM commerce_vouchers
-      WHERE code=$1 AND active=true AND starts_at<=now() AND expires_at>now()`,
-        [request.body.code.toUpperCase()],
+      WHERE code=$1 AND active=1 AND starts_at<=$2 AND expires_at>$2`,
+        [request.body.code.toUpperCase(), nowIso()],
       );
       if (!voucher.rowCount)
         return fail(reply, 404, 'VOUCHER_UNAVAILABLE', 'This code is not available.');
       const v = voucher.rows[0];
-      const redeemed = await pool.query<{ any_use: boolean; customer_use: boolean }>(
+      const redeemed = await pool.query<{ any_use: number; customer_use: number }>(
         `SELECT EXISTS(SELECT 1 FROM commerce_voucher_redemptions WHERE voucher_id=$1) AS any_use,
           EXISTS(SELECT 1 FROM commerce_voucher_redemptions
             WHERE voucher_id=$1 AND customer_id=$2) AS customer_use`,
@@ -244,8 +238,8 @@ export async function registerVoucherRoutes(
       )
         return fail(reply, 409, 'VOUCHER_USED', 'This code has already been used.');
       const products = await pool.query<{ id: string; price_paise: number; available: number }>(
-        `SELECT id,price_paise,available FROM catalogue_products WHERE id=ANY($1::uuid[])
-        AND published_at IS NOT NULL`,
+        `SELECT id,price_paise,available FROM catalogue_products
+          WHERE id IN (SELECT value FROM json_each($1)) AND published_at IS NOT NULL`,
         [ids],
       );
       if (products.rows.length !== ids.length)

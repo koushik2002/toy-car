@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import { assertThat, BusinessRuleError, nowIso, sql, type Db } from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 
@@ -18,8 +18,8 @@ type PolicyRow = {
   free_above_paise: number | null;
   postcode_rates: Rate[];
   active: boolean;
-  created_at: Date;
-  activated_at: Date | null;
+  created_at: string;
+  activated_at: string | null;
 };
 const idParams = {
   type: 'object',
@@ -27,7 +27,7 @@ const idParams = {
   properties: {
     id: { type: 'string', format: 'uuid' },
   },
-} as const;
+};
 const rateSchema = {
   type: 'object',
   additionalProperties: false,
@@ -37,7 +37,7 @@ const rateSchema = {
     amountPaise: { type: 'integer', minimum: 0, maximum: 2147483647 },
     name: { type: 'string', minLength: 1, maxLength: 100 },
   },
-} as const;
+};
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
 }
@@ -74,11 +74,7 @@ export function shippingCharge(
   };
 }
 
-export async function registerShippingRoutes(
-  app: FastifyInstance,
-  pool: Pool,
-  auth: IdentityConfig,
-) {
+export async function registerShippingRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   app.get(
     '/api/admin/shipping-policies',
     { schema: { tags: ['Admin shipping'] } },
@@ -121,14 +117,12 @@ export async function registerShippingRoutes(
       if (new Set(rates.map((rate) => rate.prefix)).size !== rates.length)
         return fail(reply, 400, 'INVALID_POLICY', 'Each PIN-code prefix can appear only once.');
       const id = randomUUID();
-      const client = await pool.connect();
-      let row: PolicyRow;
-      try {
-        await client.query('BEGIN');
-        const result = await client.query<PolicyRow>(
+      // The policy and its audit entry commit together.
+      const [inserted] = await pool.batch([
+        sql(
           `INSERT INTO commerce_shipping_policies
-      (id,mode,base_paise,free_above_paise,postcode_rates,created_by)
-      VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+            (id,mode,base_paise,free_above_paise,postcode_rates,created_by)
+           VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
           [
             id,
             b.mode,
@@ -137,20 +131,14 @@ export async function registerShippingRoutes(
             JSON.stringify(rates),
             session.user.id,
           ],
-        );
-        row = result.rows[0];
-        await client.query(
+        ),
+        sql(
           `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-      VALUES($1,$2,'shipping_policy.created',$3,$4)`,
+           VALUES($1,$2,'shipping_policy.created',$3,$4)`,
           [randomUUID(), session.user.id, id, request.id],
-        );
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
-      }
+        ),
+      ]);
+      const row = inserted.rows[0] as PolicyRow;
       return reply.code(201).send({ policy: expose(row) });
     },
   );
@@ -162,37 +150,30 @@ export async function registerShippingRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
-      const client = await pool.connect();
       let row: PolicyRow | undefined;
       try {
-        await client.query('BEGIN');
-        await client.query('SELECT pg_advisory_xact_lock(98511433)');
-        const found = await client.query<PolicyRow>(
-          'SELECT * FROM commerce_shipping_policies WHERE id=$1',
-          [request.params.id],
-        );
-        if (found.rowCount) {
-          await client.query(
-            'UPDATE commerce_shipping_policies SET active=false WHERE active=true',
-          );
-          const updated = await client.query<PolicyRow>(
-            `UPDATE commerce_shipping_policies
-          SET active=true,activated_at=now() WHERE id=$1 RETURNING *`,
+        // Switch the active policy in one batch; commerce_one_active_shipping_policy (UNIQUE while
+        // active) guarantees there is never more than one, even with two activations at once.
+        const results = await pool.batch([
+          assertThat(
+            'EXISTS (SELECT 1 FROM commerce_shipping_policies WHERE id=$1)',
             [request.params.id],
-          );
-          row = updated.rows[0];
-          await client.query(
+            'POLICY_NOT_FOUND',
+          ),
+          sql('UPDATE commerce_shipping_policies SET active=0 WHERE active=1'),
+          sql(
+            `UPDATE commerce_shipping_policies SET active=1,activated_at=$2 WHERE id=$1 RETURNING *`,
+            [request.params.id, nowIso()],
+          ),
+          sql(
             `INSERT INTO identity_audit_log(id,actor_id,action,entity_id,request_id)
-          VALUES($1,$2,'shipping_policy.activated',$3,$4)`,
+             VALUES($1,$2,'shipping_policy.activated',$3,$4)`,
             [randomUUID(), session.user.id, request.params.id, request.id],
-          );
-        }
-        await client.query('COMMIT');
+          ),
+        ]);
+        row = results[2].rows[0] as PolicyRow;
       } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      } finally {
-        client.release();
+        if (!(error instanceof BusinessRuleError && error.rule === 'POLICY_NOT_FOUND')) throw error;
       }
       return row
         ? { policy: expose(row) }
@@ -232,7 +213,7 @@ export async function registerShippingRoutes(
       const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
       if (!session) return reply;
       const policy = await pool.query<PolicyRow>(
-        'SELECT * FROM commerce_shipping_policies WHERE active=true',
+        'SELECT * FROM commerce_shipping_policies WHERE active=1',
       );
       if (!policy.rowCount)
         return fail(
@@ -245,8 +226,8 @@ export async function registerShippingRoutes(
       if (new Set(ids).size !== ids.length)
         return fail(reply, 400, 'DUPLICATE_PRODUCT', 'List each product once.');
       const rows = await pool.query<{ id: string; price_paise: number; available: number }>(
-        `SELECT id,price_paise,available FROM catalogue_products WHERE id=ANY($1::uuid[])
-          AND published_at IS NOT NULL`,
+        `SELECT id,price_paise,available FROM catalogue_products
+          WHERE id IN (SELECT value FROM json_each($1)) AND published_at IS NOT NULL`,
         [ids],
       );
       if (rows.rows.length !== ids.length)

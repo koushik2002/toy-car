@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool, PoolClient } from 'pg';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
+import type { Schema } from '../http/schema.js';
+import {
+  assertChanges,
+  assertThat,
+  BusinessRuleError,
+  nowIso,
+  type Db,
+  type Statement,
+} from '../db/d1.js';
 import type { ServerConfig } from '../config.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
@@ -53,7 +61,7 @@ type ExistingOrder = {
   voucher_discount_paise: number;
   wallet_applied_paise: number;
   loyalty_applied_paise: number;
-  payment_expires_at: Date | null;
+  payment_expires_at: string | null;
 };
 
 export class CheckoutFailure extends Error {
@@ -88,7 +96,7 @@ function checkoutResponse(order: ExistingOrder, paymentMode: 'test' | 'razorpay'
   };
 }
 
-const itemSchema = {
+const itemSchema: Schema = {
   type: 'object',
   additionalProperties: false,
   required: ['productId', 'quantity'],
@@ -96,7 +104,7 @@ const itemSchema = {
     productId: { type: 'string', format: 'uuid' },
     quantity: { type: 'integer', minimum: 1, maximum: 100 },
   },
-} as const;
+};
 
 export type PricingInput = {
   items: CheckoutItem[];
@@ -106,15 +114,19 @@ export type PricingInput = {
   redeemPoints?: number;
 };
 
-/** Prices a checkout inside the caller's transaction. Shared by the quote and order routes. */
-export async function priceCheckout(client: PoolClient, customerId: string, input: PricingInput) {
+/**
+ * Prices a checkout from current data. Read-only (D1 has no row locks): the order route re-checks
+ * every value used here inside its atomic batch. Shared by the quote and order routes.
+ */
+export async function priceCheckout(db: Db, customerId: string, input: PricingInput) {
   const items = input.items;
   const ids = items.map((item) => item.productId);
-  const products = await client.query<ProductRow>(
+  const now = nowIso();
+  const products = await db.query<ProductRow>(
     `SELECT id,sku,name,price_paise,available,serial_tracking
        FROM catalogue_products
-      WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL
-      ORDER BY id FOR UPDATE`,
+      WHERE id IN (SELECT value FROM json_each($1)) AND published_at IS NOT NULL
+      ORDER BY id`,
     [ids],
   );
   if (products.rows.length !== ids.length)
@@ -134,10 +146,10 @@ export async function priceCheckout(client: PoolClient, customerId: string, inpu
   if (!Number.isSafeInteger(subtotalPaise) || subtotalPaise > 2147483647)
     throw new CheckoutFailure(400, 'ORDER_TOO_LARGE', 'This order total is too large.');
 
-  const policy = await client.query<PolicyRow>(
-    'SELECT * FROM commerce_shipping_policies WHERE active=true FOR SHARE',
+  const policy = await db.query<PolicyRow>(
+    'SELECT * FROM commerce_shipping_policies WHERE active=1',
   );
-  if (!policy.rowCount)
+  if (!policy.rows.length)
     throw new CheckoutFailure(
       503,
       'SHIPPING_NOT_CONFIGURED',
@@ -153,23 +165,25 @@ export async function priceCheckout(client: PoolClient, customerId: string, inpu
   let voucherDiscountPaise = 0;
   let voucher: VoucherRow | undefined;
   if (input.voucherCode) {
-    const result = await client.query<VoucherRow>(
+    const result = await db.query<VoucherRow>(
       `SELECT id,code,kind,value,max_discount_paise,minimum_subtotal_paise,use_scope
          FROM commerce_vouchers
-        WHERE code=$1 AND active=true AND starts_at<=now() AND expires_at>now()
-        FOR UPDATE`,
-      [input.voucherCode.toUpperCase()],
+        WHERE code=$1 AND active=1 AND starts_at<=$2 AND expires_at>$2`,
+      [input.voucherCode.toUpperCase(), now],
     );
-    if (!result.rowCount)
+    if (!result.rows.length)
       throw new CheckoutFailure(409, 'VOUCHER_UNAVAILABLE', 'This code is not available.');
     voucher = result.rows[0];
-    const used = await client.query<{ any_use: boolean; customer_use: boolean }>(
+    const used = await db.query<{ any_use: number; customer_use: number }>(
       `SELECT EXISTS(SELECT 1 FROM commerce_voucher_redemptions WHERE voucher_id=$1) AS any_use,
         EXISTS(SELECT 1 FROM commerce_voucher_redemptions
           WHERE voucher_id=$1 AND customer_id=$2) AS customer_use`,
       [voucher.id, customerId],
     );
-    if ((voucher.use_scope === 'global_once' && used.rows[0].any_use) || used.rows[0].customer_use)
+    if (
+      (voucher.use_scope === 'global_once' && Boolean(used.rows[0].any_use)) ||
+      Boolean(used.rows[0].customer_use)
+    )
       throw new CheckoutFailure(409, 'VOUCHER_USED', 'This code has already been used.');
     if (subtotalPaise < voucher.minimum_subtotal_paise)
       throw new CheckoutFailure(
@@ -183,15 +197,14 @@ export async function priceCheckout(client: PoolClient, customerId: string, inpu
         : Math.floor((subtotalPaise * voucher.value) / 10000);
     voucherDiscountPaise = Math.min(subtotalPaise, raw, voucher.max_discount_paise ?? 2147483647);
   }
-  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [customerId]);
   const walletPaise = input.walletPaise || 0;
   if (walletPaise) {
-    const balance = await client.query<{ balance: number }>(
-      `SELECT COALESCE(SUM(amount_paise),0)::integer AS balance
+    const balance = await db.query<{ balance: number }>(
+      `SELECT COALESCE(SUM(amount_paise),0) AS balance
          FROM commerce_wallet_entries WHERE customer_id=$1`,
       [customerId],
     );
-    if (balance.rows[0].balance < walletPaise)
+    if (Number(balance.rows[0].balance) < walletPaise)
       throw new CheckoutFailure(
         409,
         'INSUFFICIENT_CREDIT',
@@ -201,12 +214,12 @@ export async function priceCheckout(client: PoolClient, customerId: string, inpu
   const redeemPoints = input.redeemPoints || 0;
   let loyaltyAppliedPaise = 0;
   if (redeemPoints) {
-    const result = await client.query<{
+    const result = await db.query<{
       redeem_paise_per_point: number;
       minimum_redeem_points: number;
       maximum_redeem_points: number | null;
-    }>('SELECT * FROM commerce_loyalty_policies WHERE active=true');
-    if (!result.rowCount)
+    }>('SELECT * FROM commerce_loyalty_policies WHERE active=1');
+    if (!result.rows.length)
       throw new CheckoutFailure(409, 'LOYALTY_UNAVAILABLE', 'Loyalty redemption is not active.');
     const rule = result.rows[0];
     if (redeemPoints < rule.minimum_redeem_points)
@@ -221,12 +234,12 @@ export async function priceCheckout(client: PoolClient, customerId: string, inpu
         'LOYALTY_MAXIMUM',
         `Redeem no more than ${rule.maximum_redeem_points} points.`,
       );
-    const balance = await client.query<{ balance: number }>(
-      `SELECT COALESCE(SUM(points),0)::integer AS balance
+    const balance = await db.query<{ balance: number }>(
+      `SELECT COALESCE(SUM(points),0) AS balance
          FROM commerce_loyalty_entries WHERE customer_id=$1`,
       [customerId],
     );
-    if (balance.rows[0].balance < redeemPoints)
+    if (Number(balance.rows[0].balance) < redeemPoints)
       throw new CheckoutFailure(
         409,
         'INSUFFICIENT_POINTS',
@@ -262,7 +275,7 @@ export async function priceCheckout(client: PoolClient, customerId: string, inpu
 
 export async function registerCheckoutRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  db: Db,
   auth: IdentityConfig,
   config: ServerConfig,
   transport: typeof fetch = fetch,
@@ -312,7 +325,7 @@ export async function registerCheckoutRoutes(
       },
     },
     async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
+      const session = await requireIdentityRole(db, request, reply, auth, ['customer']);
       if (!session) return reply;
       const gateway = configuredPaymentGateway(config, transport);
       if (!gateway)
@@ -328,20 +341,22 @@ export async function registerCheckoutRoutes(
       if (new Set(ids).size !== ids.length)
         return fail(reply, 400, 'DUPLICATE_PRODUCT', 'List each product once.');
 
-      const previous = await pool.query<ExistingOrder>(
-        `SELECT id,gateway_order_id,total_paise,subtotal_paise,shipping_paise,
-          discount_paise,voucher_discount_paise,wallet_applied_paise,
-          loyalty_applied_paise,payment_expires_at FROM commerce_orders
-         WHERE customer_id=$1 AND checkout_key=$2`,
-        [session.user.id, checkoutKey],
-      );
-      if (previous.rowCount && previous.rows[0].gateway_order_id)
+      const findByKey = async () =>
+        (
+          await db.query<ExistingOrder>(
+            `SELECT ${orderColumns} FROM commerce_orders WHERE customer_id=$1 AND checkout_key=$2`,
+            [session.user.id, checkoutKey],
+          )
+        ).rows[0];
+      const previous = await findByKey();
+      if (previous?.gateway_order_id)
         return reply
           .header('Cache-Control', 'no-store')
-          .send(checkoutResponse(previous.rows[0], paymentMode, config.razorpayKeyId));
+          .send(checkoutResponse(previous, paymentMode, config.razorpayKeyId));
 
       // Opening the provider payment happens AFTER the reservation commits, so a slow provider
-      // never holds product locks that counter billing and other shoppers are waiting on.
+      // never holds up counter billing or other shoppers (and Razorpay is never called inside
+      // a batch). Each step is safe to retry: the gateway order is recorded only once.
       const openPayment = async (localOrderId: string, amountPaise: number) => {
         let providerOrderId: string;
         try {
@@ -354,47 +369,39 @@ export async function registerCheckoutRoutes(
           ).id;
         } catch (error) {
           request.log.error({ err: error }, 'Payment provider could not open a payment');
-          await cancelUnstartedCheckout(pool, localOrderId);
+          await cancelUnstartedCheckout(db, localOrderId);
           return null;
         }
-        const tx = await pool.connect();
-        try {
-          await tx.query('BEGIN');
-          const result = await tx.query<ExistingOrder>(
-            `UPDATE commerce_orders SET gateway_order_id=$2,updated_at=now()
-              WHERE id=$1 AND status='pending_payment' AND gateway_order_id IS NULL
-              RETURNING id,gateway_order_id,total_paise,subtotal_paise,
-                shipping_paise,discount_paise,voucher_discount_paise,wallet_applied_paise,
-                loyalty_applied_paise,payment_expires_at`,
-            [localOrderId, providerOrderId],
-          );
-          if (result.rowCount)
-            await tx.query(
-              `INSERT INTO commerce_payments
-                (id,order_id,provider,amount_paise,status,source_key)
-               VALUES($1,$2,$3,$4,'pending',$5)
-               ON CONFLICT (source_key) DO NOTHING`,
-              [
-                randomUUID(),
-                localOrderId,
-                gateway.provider,
-                amountPaise,
-                `payment-order:${localOrderId}`,
-              ],
-            );
-          await tx.query('COMMIT');
-          if (result.rowCount) return result.rows[0];
-        } catch (error) {
-          await tx.query('ROLLBACK');
-          throw error;
-        } finally {
-          tx.release();
-        }
+        const now = nowIso();
+        // One batch: record the gateway order only while the order is still pending and has none,
+        // and open the pending payment attempt only if that record is ours.
+        const [updated] = await db.batch([
+          {
+            sql: `UPDATE commerce_orders SET gateway_order_id=?2,updated_at=?3
+                   WHERE id=?1 AND status='pending_payment' AND gateway_order_id IS NULL
+                   RETURNING ${orderColumns}`,
+            params: [localOrderId, providerOrderId, now],
+          },
+          {
+            sql: `INSERT INTO commerce_payments
+                    (id,order_id,provider,amount_paise,status,source_key)
+                  SELECT ?1,?2,?3,?4,'pending',?5
+                   WHERE (SELECT gateway_order_id FROM commerce_orders WHERE id=?2) = ?6
+                  ON CONFLICT (source_key) DO NOTHING`,
+            params: [
+              randomUUID(),
+              localOrderId,
+              gateway.provider,
+              amountPaise,
+              `payment-order:${localOrderId}`,
+              providerOrderId,
+            ],
+          },
+        ]);
+        if (updated.rows.length) return updated.rows[0] as ExistingOrder;
         // A parallel retry opened the payment first, or the order expired meanwhile.
-        const current = await pool.query<ExistingOrder>(
-          `SELECT id,gateway_order_id,total_paise,subtotal_paise,shipping_paise,
-            discount_paise,voucher_discount_paise,wallet_applied_paise,
-            loyalty_applied_paise,payment_expires_at FROM commerce_orders
+        const current = await db.query<ExistingOrder>(
+          `SELECT ${orderColumns} FROM commerce_orders
            WHERE id=$1 AND status='pending_payment' AND gateway_order_id IS NOT NULL`,
           [localOrderId],
         );
@@ -408,16 +415,16 @@ export async function registerCheckoutRoutes(
           'Online payment could not be started. Nothing was charged and your items were released; please place the order again.',
         );
 
-      if (previous.rowCount) {
+      if (previous) {
         // The order was reserved but its payment never opened (the provider failed or the reply
         // was lost). Resume it while it is still pending; otherwise ask for a fresh checkout.
-        const pending = await pool.query(
+        const pending = await db.query(
           `SELECT 1 FROM commerce_orders
-            WHERE id=$1 AND status='pending_payment' AND payment_expires_at>now()`,
-          [previous.rows[0].id],
+            WHERE id=$1 AND status='pending_payment' AND payment_expires_at>$2`,
+          [previous.id, nowIso()],
         );
-        const opened = pending.rowCount
-          ? await openPayment(previous.rows[0].id, previous.rows[0].total_paise)
+        const opened = pending.rows.length
+          ? await openPayment(previous.id, previous.total_paise)
           : null;
         if (!opened) return paymentNotStarted();
         return reply
@@ -426,153 +433,47 @@ export async function registerCheckoutRoutes(
       }
 
       const orderId = randomUUID();
-      const expiry = new Date(Date.now() + 15 * 60 * 1000);
-      const client = await pool.connect();
-      let reservedTotal: number;
+      let reservedTotal = 0;
+      let lastRule = '';
       try {
-        await client.query('BEGIN');
-        const {
-          byId,
-          subtotalPaise,
-          shippingPaise,
-          voucher,
-          voucherDiscountPaise,
-          walletPaise,
-          redeemPoints,
-          loyaltyAppliedPaise,
-          discountPaise,
-          totalPaise,
-          shippingPolicyId,
-          shippingZone,
-        } = await priceCheckout(client, session.user.id, {
-          items,
-          postalCode: address.postalCode,
-          voucherCode: request.body.voucherCode,
-          walletPaise: request.body.walletPaise,
-          redeemPoints: request.body.redeemPoints,
-        });
-
-        await client.query(
-          `INSERT INTO commerce_orders
-            (id,customer_id,channel,status,subtotal_paise,shipping_paise,tax_paise,
-             discount_paise,total_paise,address_snapshot,checkout_key,payment_expires_at,
-             voucher_discount_paise,wallet_applied_paise,loyalty_applied_paise,whatsapp_opt_in,
-             shipping_policy_id,shipping_zone)
-           VALUES($1,$2,'online','pending_payment',$3,$4,0,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-          [
-            orderId,
-            session.user.id,
-            subtotalPaise,
-            shippingPaise,
-            discountPaise,
-            totalPaise,
-            JSON.stringify(address),
-            checkoutKey,
-            expiry,
-            voucherDiscountPaise,
-            walletPaise,
-            loyaltyAppliedPaise,
-            request.body.whatsappOptIn === true,
-            shippingPolicyId,
-            shippingZone,
-          ],
-        );
-        for (const item of items) {
-          const product = byId.get(item.productId)!;
-          await client.query(
-            `INSERT INTO commerce_order_items
-              (id,order_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [
-              randomUUID(),
-              orderId,
-              product.id,
-              product.sku,
-              product.name,
-              item.quantity,
-              product.price_paise,
-              product.price_paise * item.quantity,
-            ],
-          );
-          const updated = await client.query<{ available: number }>(
-            `UPDATE catalogue_products SET available=available-$2,updated_at=now()
-              WHERE id=$1 RETURNING available`,
-            [product.id, item.quantity],
-          );
-          await client.query(
-            `INSERT INTO inventory_movements
-              (id,product_id,delta,after_available,reason,source_key,actor_id)
-             VALUES($1,$2,$3,$4,'Reserved for online checkout',$5,$6)`,
-            [
-              randomUUID(),
-              product.id,
-              -item.quantity,
-              updated.rows[0].available,
-              `checkout:${orderId}:${product.id}`,
-              session.user.id,
-            ],
-          );
-          if (product.serial_tracking) {
-            const reserved = await client.query(
-              `UPDATE inventory_units SET state='reserved',sale_reference=$2
-                WHERE id IN (
-                  SELECT id FROM inventory_units
-                   WHERE product_id=$1 AND state='available' AND event_id IS NULL
-                   ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT $3
-                ) RETURNING id`,
-              [product.id, orderId, item.quantity],
+        // Read → decide → one atomic batch that re-checks everything it read. When another
+        // request wins a race (last piece, voucher, credit), the batch fails as a whole and we
+        // price again from fresh data, which then reports the precise reason to the shopper.
+        for (let attempt = 0; attempt < reserveAttempts && !reservedTotal; attempt++) {
+          const priced = await priceCheckout(db, session.user.id, {
+            items,
+            postalCode: address.postalCode,
+            voucherCode: request.body.voucherCode,
+            walletPaise: request.body.walletPaise,
+            redeemPoints: request.body.redeemPoints,
+          });
+          await assertSerialStock(db, items, priced.byId);
+          try {
+            await db.batch(
+              reservationStatements(priced, {
+                orderId,
+                customerId: session.user.id,
+                checkoutKey,
+                address,
+                whatsappOptIn: request.body.whatsappOptIn === true,
+                items,
+              }),
             );
-            if (reserved.rows.length !== item.quantity)
-              throw new CheckoutFailure(
-                409,
-                'SERIAL_STOCK_MISMATCH',
-                `${product.name} inventory needs an administrator to reconcile its serials.`,
-              );
+            reservedTotal = priced.totalPaise;
+          } catch (error) {
+            if (!(error instanceof BusinessRuleError)) throw error;
+            lastRule = error.rule;
           }
         }
-        if (voucher)
-          await client.query(
-            `INSERT INTO commerce_voucher_redemptions
-              (id,voucher_id,customer_id,order_id,discount_paise)
-             VALUES($1,$2,$3,$4,$5)`,
-            [randomUUID(), voucher.id, session.user.id, orderId, voucherDiscountPaise],
-          );
-        if (walletPaise)
-          await client.query(
-            `INSERT INTO commerce_wallet_entries
-              (id,customer_id,order_id,amount_paise,kind,reason,source_key)
-             VALUES($1,$2,$3,$4,'checkout','Applied to online checkout',$5)`,
-            [randomUUID(), session.user.id, orderId, -walletPaise, `checkout:${orderId}`],
-          );
-        if (redeemPoints)
-          await client.query(
-            `INSERT INTO commerce_loyalty_entries
-              (id,customer_id,order_id,points,kind,reason,source_key)
-             VALUES($1,$2,$3,$4,'redeem','Applied to online checkout',$5)`,
-            [randomUUID(), session.user.id, orderId, -redeemPoints, `checkout:${orderId}`],
-          );
-        await client.query(
-          `INSERT INTO commerce_order_events(id,order_id,status,note,source_key)
-           VALUES($1,$2,'pending_payment','Checkout created',$3)`,
-          [randomUUID(), orderId, `checkout:${checkoutKey}`],
-        );
-
-        reservedTotal = totalPaise;
-        await client.query('COMMIT');
+        if (!reservedTotal) throw raceFailure(lastRule);
       } catch (error) {
-        await client.query('ROLLBACK');
         if ((error as { code?: string }).code === '23505') {
-          const existing = await pool.query<ExistingOrder>(
-            `SELECT id,gateway_order_id,total_paise,subtotal_paise,shipping_paise,
-              discount_paise,voucher_discount_paise,wallet_applied_paise,
-              loyalty_applied_paise,payment_expires_at FROM commerce_orders
-             WHERE customer_id=$1 AND checkout_key=$2`,
-            [session.user.id, checkoutKey],
-          );
-          if (existing.rowCount && existing.rows[0].gateway_order_id)
+          // The same checkout key was used by a parallel request: return its order.
+          const existing = await findByKey();
+          if (existing?.gateway_order_id)
             return reply
               .header('Cache-Control', 'no-store')
-              .send(checkoutResponse(existing.rows[0], paymentMode, config.razorpayKeyId));
+              .send(checkoutResponse(existing, paymentMode, config.razorpayKeyId));
         }
         if (error instanceof CheckoutFailure)
           return fail(reply, error.status, error.code, error.message);
@@ -583,8 +484,6 @@ export async function registerCheckoutRoutes(
           'CHECKOUT_UNAVAILABLE',
           'Checkout is temporarily unavailable. No payment was taken.',
         );
-      } finally {
-        client.release();
       }
       const opened = await openPayment(orderId, reservedTotal);
       if (!opened) return paymentNotStarted();
@@ -621,27 +520,27 @@ export async function registerCheckoutRoutes(
       },
     },
     async (request, reply) => {
-      const session = await requireIdentityRole(pool, request, reply, auth, ['customer']);
+      const session = await requireIdentityRole(db, request, reply, auth, ['customer']);
       if (!session) return reply;
       if (!config.razorpayKeyId || !config.razorpayKeySecret)
         return fail(reply, 503, 'PAYMENTS_NOT_CONFIGURED', 'Online payment is not available.');
       const { paymentId, providerOrderId, signature } = request.body;
-      const order = await pool.query<{ gateway_order_id: string | null }>(
+      const order = await db.query<{ gateway_order_id: string | null }>(
         "SELECT gateway_order_id FROM commerce_orders WHERE id=$1 AND customer_id=$2 AND channel='online'",
         [request.params.id, session.user.id],
       );
-      if (!order.rowCount || order.rows[0].gateway_order_id !== providerOrderId)
+      if (!order.rows.length || order.rows[0].gateway_order_id !== providerOrderId)
         return fail(reply, 404, 'ORDER_NOT_FOUND', 'Order not found.');
       // Razorpay signs order|payment with our secret; a forged browser callback cannot pass.
       if (!verifyCheckoutSignature(providerOrderId, paymentId, signature, config.razorpayKeySecret))
         return fail(reply, 400, 'INVALID_PAYMENT_SIGNATURE', 'The payment could not be verified.');
       try {
-        const result = await reconcileRazorpayPayment(pool, config, transport, {
+        const result = await reconcileRazorpayPayment(db, config, transport, {
           paymentId,
           providerOrderId,
           eventKey: createHash('sha256').update(`checkout-confirm:${paymentId}`).digest('hex'),
         });
-        const current = await pool.query<{ status: string }>(
+        const current = await db.query<{ status: string }>(
           'SELECT status FROM commerce_orders WHERE id=$1',
           [request.params.id],
         );
@@ -664,121 +563,384 @@ export async function registerCheckoutRoutes(
   );
 }
 
-/**
- * Gives back everything a pending online checkout reserved (stock, units, voucher, wallet,
- * points) and cancels it. The caller must hold the order row lock inside a transaction.
- */
-async function releaseCheckout(
-  client: PoolClient,
-  orderId: string,
-  reason: { movement: string; ledger: string; event: string },
-) {
-  const items = await client.query<{ product_id: string; quantity: number }>(
-    `SELECT product_id,quantity FROM commerce_order_items WHERE order_id=$1 ORDER BY product_id`,
-    [orderId],
-  );
-  for (const item of items.rows) {
-    const product = await client.query<{ available: number }>(
-      `UPDATE catalogue_products SET available=available+$2,updated_at=now()
-        WHERE id=$1 RETURNING available`,
-      [item.product_id, item.quantity],
+const orderColumns = `id,gateway_order_id,total_paise,subtotal_paise,shipping_paise,
+  discount_paise,voucher_discount_paise,wallet_applied_paise,loyalty_applied_paise,payment_expires_at`;
+
+/** Attempts to reserve before giving up when other requests keep winning the same stock. */
+const reserveAttempts = 3;
+
+type Priced = Awaited<ReturnType<typeof priceCheckout>>;
+
+/** Pieces that are tracked one by one must exist in the store (not at an event) for every unit. */
+async function assertSerialStock(db: Db, items: CheckoutItem[], byId: Priced['byId']) {
+  for (const item of items) {
+    const product = byId.get(item.productId)!;
+    if (!product.serial_tracking) continue;
+    const free = await db.query<{ count: number }>(
+      `SELECT count(*) AS count FROM inventory_units
+        WHERE product_id=$1 AND state='available' AND event_id IS NULL`,
+      [product.id],
     );
-    await client.query(
-      `INSERT INTO inventory_movements
-        (id,product_id,delta,after_available,reason,source_key)
-       VALUES($1,$2,$3,$4,$6,$5)`,
-      [
-        randomUUID(),
-        item.product_id,
-        item.quantity,
-        product.rows[0].available,
-        `checkout-expired:${orderId}:${item.product_id}`,
-        reason.movement,
-      ],
-    );
+    if (Number(free.rows[0].count) < item.quantity)
+      throw new CheckoutFailure(
+        409,
+        'SERIAL_STOCK_MISMATCH',
+        `${product.name} inventory needs an administrator to reconcile its serials.`,
+      );
   }
-  await client.query(
-    `UPDATE inventory_units SET state='available',sale_reference=NULL
-      WHERE sale_reference=$1 AND state='reserved'`,
-    [orderId],
-  );
-  await client.query('DELETE FROM commerce_voucher_redemptions WHERE order_id=$1', [orderId]);
-  await client.query(
-    `INSERT INTO commerce_wallet_entries
-      (id,customer_id,order_id,amount_paise,kind,reason,source_key)
-     SELECT $2,customer_id,order_id,-amount_paise,'reversal',$4,$3
-       FROM commerce_wallet_entries WHERE order_id=$1 AND kind='checkout'
-     ON CONFLICT (source_key) DO NOTHING`,
-    [orderId, randomUUID(), `checkout-expired:${orderId}`, reason.ledger],
-  );
-  await client.query(
-    `INSERT INTO commerce_loyalty_entries
-      (id,customer_id,order_id,points,kind,reason,source_key)
-     SELECT $2,customer_id,order_id,-points,'reversal',$4,$3
-       FROM commerce_loyalty_entries WHERE order_id=$1 AND kind='redeem'
-     ON CONFLICT (source_key) DO NOTHING`,
-    [orderId, randomUUID(), `checkout-expired:${orderId}`, reason.ledger],
-  );
-  await client.query(`UPDATE commerce_orders SET status='cancelled',updated_at=now() WHERE id=$1`, [
-    orderId,
-  ]);
-  await client.query(
-    `INSERT INTO commerce_order_events(id,order_id,status,note,source_key)
-     VALUES($1,$2,'cancelled',$4,$3)`,
-    [randomUUID(), orderId, `checkout-expired:${orderId}`, reason.event],
+}
+
+/** A race was lost on every attempt: report it the way the locked PostgreSQL version did. */
+function raceFailure(rule: string) {
+  if (rule === 'SERIAL_STOCK_MISMATCH')
+    return new CheckoutFailure(
+      409,
+      'SERIAL_STOCK_MISMATCH',
+      'A piece in your order needs an administrator to reconcile its serials.',
+    );
+  if (rule === 'VOUCHER_USED')
+    return new CheckoutFailure(409, 'VOUCHER_USED', 'This code has already been used.');
+  if (rule === 'VOUCHER_UNAVAILABLE')
+    return new CheckoutFailure(409, 'VOUCHER_UNAVAILABLE', 'This code is not available.');
+  if (rule === 'INSUFFICIENT_CREDIT')
+    return new CheckoutFailure(409, 'INSUFFICIENT_CREDIT', 'Your store-credit balance is too low.');
+  if (rule === 'INSUFFICIENT_POINTS')
+    return new CheckoutFailure(
+      409,
+      'INSUFFICIENT_POINTS',
+      'Your loyalty-points balance is too low.',
+    );
+  return new CheckoutFailure(
+    409,
+    'INSUFFICIENT_STOCK',
+    'An item in your order does not have enough stock.',
   );
 }
 
-export async function expirePendingCheckouts(pool: Pool, limit = 20) {
-  const client = await pool.connect();
-  let expired = 0;
-  try {
-    await client.query('BEGIN');
-    const orders = await client.query<{ id: string }>(
-      `SELECT id FROM commerce_orders
-        WHERE status='pending_payment' AND payment_expires_at<now()
-        ORDER BY payment_expires_at,id FOR UPDATE SKIP LOCKED LIMIT $1`,
-      [limit],
+/**
+ * The whole reservation as one atomic batch (formerly one PostgreSQL transaction holding row
+ * locks). Every value priceCheckout read is re-checked inside the batch, so a concurrent change
+ * fails the whole batch and nothing is reserved:
+ *   - price and publication unchanged (PRICE_CHANGED), shipping policy unchanged (SHIPPING_CHANGED);
+ *   - stock: available is decremented only when enough is left (INSUFFICIENT_STOCK), and each
+ *     tracked piece is reserved only while it is available and not at an event
+ *     (SERIAL_STOCK_MISMATCH), so two shoppers can never hold the same physical car and a piece
+ *     allocated to an event is never sold online;
+ *   - voucher still valid and unused (VOUCHER_UNAVAILABLE, VOUCHER_USED, plus UNIQUE constraints);
+ *   - store credit and points balances still cover what is applied (INSUFFICIENT_CREDIT/POINTS);
+ *   - the checkout key is unique per customer (UNIQUE index → 23505 → the first order is returned).
+ */
+function reservationStatements(
+  priced: Priced,
+  context: {
+    orderId: string;
+    customerId: string;
+    checkoutKey: string;
+    address: Address;
+    whatsappOptIn: boolean;
+    items: CheckoutItem[];
+  },
+): Statement[] {
+  const { orderId, customerId, checkoutKey, address, items } = context;
+  const now = nowIso();
+  const expiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  const statements: Statement[] = [
+    // First, so a parallel request with the same checkout key fails on the UNIQUE index.
+    {
+      sql: `INSERT INTO commerce_orders
+              (id,customer_id,channel,status,subtotal_paise,shipping_paise,tax_paise,
+               discount_paise,total_paise,address_snapshot,checkout_key,payment_expires_at,
+               voucher_discount_paise,wallet_applied_paise,loyalty_applied_paise,whatsapp_opt_in,
+               shipping_policy_id,shipping_zone,created_at,updated_at)
+            VALUES(?1,?2,'online','pending_payment',?3,?4,0,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16)`,
+      params: [
+        orderId,
+        customerId,
+        priced.subtotalPaise,
+        priced.shippingPaise,
+        priced.discountPaise,
+        priced.totalPaise,
+        JSON.stringify(address),
+        checkoutKey,
+        expiry,
+        priced.voucherDiscountPaise,
+        priced.walletPaise,
+        priced.loyaltyAppliedPaise,
+        context.whatsappOptIn,
+        priced.shippingPolicyId,
+        priced.shippingZone,
+        now,
+      ],
+    },
+    assertThat(
+      '(SELECT id FROM commerce_shipping_policies WHERE active=1) = ?1',
+      [priced.shippingPolicyId],
+      'SHIPPING_CHANGED',
+    ),
+  ];
+  for (const item of items) {
+    const product = priced.byId.get(item.productId)!;
+    statements.push(
+      assertThat(
+        '(SELECT price_paise FROM catalogue_products WHERE id=?1 AND published_at IS NOT NULL) = ?2',
+        [product.id, product.price_paise],
+        'PRICE_CHANGED',
+      ),
+      {
+        sql: `INSERT INTO commerce_order_items
+                (id,order_id,product_id,sku,name,quantity,unit_price_paise,line_total_paise)
+              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)`,
+        params: [
+          randomUUID(),
+          orderId,
+          product.id,
+          product.sku,
+          product.name,
+          item.quantity,
+          product.price_paise,
+          product.price_paise * item.quantity,
+        ],
+      },
+      {
+        sql: `UPDATE catalogue_products SET available=available-?2,updated_at=?3
+               WHERE id=?1 AND available>=?2`,
+        params: [product.id, item.quantity, now],
+      },
+      assertChanges(1, 'INSUFFICIENT_STOCK'),
+      {
+        sql: `INSERT INTO inventory_movements
+                (id,product_id,delta,after_available,reason,source_key,actor_id)
+              VALUES(?1,?2,?3,(SELECT available FROM catalogue_products WHERE id=?2),
+                'Reserved for online checkout',?4,?5)`,
+        params: [
+          randomUUID(),
+          product.id,
+          -item.quantity,
+          `checkout:${orderId}:${product.id}`,
+          customerId,
+        ],
+      },
     );
-    for (const order of orders.rows) {
-      await releaseCheckout(client, order.id, {
-        movement: 'Released expired online checkout',
-        ledger: 'Released expired checkout',
-        event: 'Payment window expired',
-      });
-      expired += 1;
-    }
-    await client.query('COMMIT');
+    if (product.serial_tracking)
+      statements.push(
+        {
+          sql: `UPDATE inventory_units SET state='reserved',sale_reference=?2
+                 WHERE id IN (
+                   SELECT id FROM inventory_units
+                    WHERE product_id=?1 AND state='available' AND event_id IS NULL
+                    ORDER BY created_at,id LIMIT ?3)`,
+          params: [product.id, orderId, item.quantity],
+        },
+        assertChanges(item.quantity, 'SERIAL_STOCK_MISMATCH'),
+      );
+  }
+  if (priced.voucher) {
+    statements.push(
+      assertThat(
+        'EXISTS (SELECT 1 FROM commerce_vouchers WHERE id=?1 AND active=1 AND starts_at<=?2 AND expires_at>?2)',
+        [priced.voucher.id, now],
+        'VOUCHER_UNAVAILABLE',
+      ),
+      assertThat(
+        priced.voucher.use_scope === 'global_once'
+          ? 'NOT EXISTS (SELECT 1 FROM commerce_voucher_redemptions WHERE voucher_id=?1)'
+          : 'NOT EXISTS (SELECT 1 FROM commerce_voucher_redemptions WHERE voucher_id=?1 AND customer_id=?2)',
+        priced.voucher.use_scope === 'global_once'
+          ? [priced.voucher.id]
+          : [priced.voucher.id, customerId],
+        'VOUCHER_USED',
+      ),
+      {
+        sql: `INSERT INTO commerce_voucher_redemptions
+                (id,voucher_id,customer_id,order_id,discount_paise)
+              VALUES(?1,?2,?3,?4,?5)`,
+        params: [randomUUID(), priced.voucher.id, customerId, orderId, priced.voucherDiscountPaise],
+      },
+    );
+  }
+  if (priced.walletPaise)
+    statements.push(
+      assertThat(
+        '(SELECT coalesce(sum(amount_paise),0) FROM commerce_wallet_entries WHERE customer_id=?1) >= ?2',
+        [customerId, priced.walletPaise],
+        'INSUFFICIENT_CREDIT',
+      ),
+      {
+        sql: `INSERT INTO commerce_wallet_entries
+                (id,customer_id,order_id,amount_paise,kind,reason,source_key)
+              VALUES(?1,?2,?3,?4,'checkout','Applied to online checkout',?5)`,
+        params: [randomUUID(), customerId, orderId, -priced.walletPaise, `checkout:${orderId}`],
+      },
+    );
+  if (priced.redeemPoints)
+    statements.push(
+      assertThat(
+        '(SELECT coalesce(sum(points),0) FROM commerce_loyalty_entries WHERE customer_id=?1) >= ?2',
+        [customerId, priced.redeemPoints],
+        'INSUFFICIENT_POINTS',
+      ),
+      assertThat(
+        '(SELECT redeem_paise_per_point * ?1 FROM commerce_loyalty_policies WHERE active=1) = ?2',
+        [priced.redeemPoints, priced.loyaltyAppliedPaise],
+        'LOYALTY_CHANGED',
+      ),
+      {
+        sql: `INSERT INTO commerce_loyalty_entries
+                (id,customer_id,order_id,points,kind,reason,source_key)
+              VALUES(?1,?2,?3,?4,'redeem','Applied to online checkout',?5)`,
+        params: [randomUUID(), customerId, orderId, -priced.redeemPoints, `checkout:${orderId}`],
+      },
+    );
+  statements.push({
+    sql: `INSERT INTO commerce_order_events(id,order_id,status,note,source_key)
+          VALUES(?1,?2,'pending_payment','Checkout created',?3)`,
+    params: [randomUUID(), orderId, `checkout:${checkoutKey}`],
+  });
+  return statements;
+}
+
+/**
+ * Statements that give back everything a pending online checkout reserved (stock, pieces,
+ * voucher, wallet, points) and cancel it. The first statement claims the order: it must still
+ * be pending (and, when `unstartedOnly`, have no gateway order), otherwise ORDER_NOT_PENDING
+ * fails the batch and nothing is released — so a payment confirmed at the same moment wins
+ * cleanly and stock is never given back twice.
+ */
+async function releaseCheckoutStatements(
+  db: Db,
+  orderId: string,
+  reason: { movement: string; ledger: string; event: string },
+  unstartedOnly = false,
+): Promise<Statement[]> {
+  const now = nowIso();
+  const items = await db.query<{ product_id: string; quantity: number }>(
+    `SELECT product_id,quantity FROM commerce_order_items WHERE order_id=$1 ORDER BY product_id`,
+    [orderId],
+  );
+  const statements: Statement[] = [
+    {
+      sql: `UPDATE commerce_orders SET status='cancelled',updated_at=?2
+             WHERE id=?1 AND status='pending_payment'${unstartedOnly ? ' AND gateway_order_id IS NULL' : ''}`,
+      params: [orderId, now],
+    },
+    assertChanges(1, 'ORDER_NOT_PENDING'),
+    // The item list read above must be the order's full list.
+    assertThat(
+      '(SELECT count(*) FROM commerce_order_items WHERE order_id=?1) = ?2',
+      [orderId, items.rows.length],
+      'ORDER_CHANGED',
+    ),
+  ];
+  for (const item of items.rows)
+    statements.push(
+      {
+        sql: `UPDATE catalogue_products SET available=available+?2,updated_at=?3 WHERE id=?1`,
+        params: [item.product_id, item.quantity, now],
+      },
+      {
+        sql: `INSERT INTO inventory_movements
+                (id,product_id,delta,after_available,reason,source_key)
+              VALUES(?1,?2,?3,(SELECT available FROM catalogue_products WHERE id=?2),?5,?4)`,
+        params: [
+          randomUUID(),
+          item.product_id,
+          item.quantity,
+          `checkout-expired:${orderId}:${item.product_id}`,
+          reason.movement,
+        ],
+      },
+    );
+  statements.push(
+    {
+      sql: `UPDATE inventory_units SET state='available',sale_reference=NULL
+             WHERE sale_reference=?1 AND state='reserved'`,
+      params: [orderId],
+    },
+    { sql: 'DELETE FROM commerce_voucher_redemptions WHERE order_id=?1', params: [orderId] },
+    {
+      sql: `INSERT INTO commerce_wallet_entries
+              (id,customer_id,order_id,amount_paise,kind,reason,source_key)
+            SELECT ?2,customer_id,order_id,-amount_paise,'reversal',?4,?3
+              FROM commerce_wallet_entries WHERE order_id=?1 AND kind='checkout'
+            ON CONFLICT (source_key) DO NOTHING`,
+      params: [orderId, randomUUID(), `checkout-expired:${orderId}`, reason.ledger],
+    },
+    {
+      sql: `INSERT INTO commerce_loyalty_entries
+              (id,customer_id,order_id,points,kind,reason,source_key)
+            SELECT ?2,customer_id,order_id,-points,'reversal',?4,?3
+              FROM commerce_loyalty_entries WHERE order_id=?1 AND kind='redeem'
+            ON CONFLICT (source_key) DO NOTHING`,
+      params: [orderId, randomUUID(), `checkout-expired:${orderId}`, reason.ledger],
+    },
+    {
+      sql: `INSERT INTO commerce_order_events(id,order_id,status,note,source_key)
+            VALUES(?1,?2,'cancelled',?4,?3)`,
+      params: [randomUUID(), orderId, `checkout-expired:${orderId}`, reason.event],
+    },
+  );
+  return statements;
+}
+
+/** Runs a release batch; false when the order is no longer pending (someone else settled it). */
+async function runRelease(db: Db, statements: Statement[]) {
+  try {
+    await db.batch(statements);
+    return true;
   } catch (error) {
-    await client.query('ROLLBACK');
+    if (error instanceof BusinessRuleError) return false;
     throw error;
-  } finally {
-    client.release();
+  }
+}
+
+/**
+ * Cancels pending checkouts whose payment window has passed and gives their stock back. Runs
+ * every minute from server/jobs.ts. Each order is released in its own atomic batch, so a payment
+ * confirmed at the same moment simply makes that one release a no-op; overlapping runs cannot
+ * release an order twice (the batch claims it with a conditional UPDATE + assert).
+ */
+export async function expirePendingCheckouts(db: Db, limit = 20) {
+  const orders = await db.query<{ id: string }>(
+    `SELECT id FROM commerce_orders
+      WHERE status='pending_payment' AND payment_expires_at<$1
+      ORDER BY payment_expires_at,id LIMIT $2`,
+    [nowIso(), limit],
+  );
+  let expired = 0;
+  for (const order of orders.rows) {
+    const statements = await releaseCheckoutStatements(db, order.id, {
+      movement: 'Released expired online checkout',
+      ledger: 'Released expired checkout',
+      event: 'Payment window expired',
+    });
+    // Re-check the expiry inside the batch too.
+    statements.splice(
+      2,
+      0,
+      assertThat(
+        '(SELECT payment_expires_at FROM commerce_orders WHERE id=?1) < ?2',
+        [order.id, nowIso()],
+        'ORDER_NOT_EXPIRED',
+      ),
+    );
+    if (await runRelease(db, statements)) expired += 1;
   }
   return expired;
 }
 
 /** Cancels a checkout straight away when the payment provider could not open a payment for it. */
-async function cancelUnstartedCheckout(pool: Pool, orderId: string) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const order = await client.query(
-      `SELECT 1 FROM commerce_orders
-        WHERE id=$1 AND status='pending_payment' AND gateway_order_id IS NULL FOR UPDATE`,
-      [orderId],
-    );
-    if (order.rowCount)
-      await releaseCheckout(client, orderId, {
+async function cancelUnstartedCheckout(db: Db, orderId: string) {
+  await runRelease(
+    db,
+    await releaseCheckoutStatements(
+      db,
+      orderId,
+      {
         movement: 'Released online checkout: payment could not start',
         ledger: 'Released checkout: payment could not start',
         event: 'Payment could not be started',
-      });
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+      },
+      true,
+    ),
+  );
 }

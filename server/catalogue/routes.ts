@@ -1,5 +1,8 @@
-import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import { registerColumns, type Db } from '../db/d1.js';
+import type { FastifyInstance } from '../http/framework.js';
+
+// The computed `images` column of productColumns is JSON text; the D1 adapter parses it back.
+registerColumns('json', ['images']);
 
 const querySchema = {
   type: 'object',
@@ -62,19 +65,19 @@ export function product(row: Row) {
     variantGroup: row.variant_group,
     variantLabel: row.variant_label,
     requiresReview: row.requires_review ?? false,
-    images: row.images || [],
+    images: (typeof row.images === 'string' ? JSON.parse(row.images) : row.images) || [],
     // Shown to shoppers as "At event" while the website has none left.
     atEvent: row.at_event ?? null,
     createdAt: row.created_at,
   };
 }
 
-export const productColumns = `p.*, COALESCE((SELECT jsonb_agg(jsonb_build_object('slot',i.slot,'url',i.url,'alt',i.alt) ORDER BY i.slot)
-  FROM catalogue_product_images i WHERE i.product_id=p.id), '[]'::jsonb) AS images,
+export const productColumns = `p.*, (SELECT json_group_array(json_object('slot',i.slot,'url',i.url,'alt',i.alt) ORDER BY i.slot)
+  FROM catalogue_product_images i WHERE i.product_id=p.id) AS images,
   (SELECT e.name FROM event_stock es JOIN events e ON e.id=es.event_id
     WHERE es.product_id=p.id AND es.quantity>0 AND e.status<>'closed' ORDER BY e.starts_on LIMIT 1) AS at_event`;
 
-export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) {
+export async function registerCatalogueRoutes(app: FastifyInstance, pool: Db) {
   app.get<{ Querystring: Filters }>(
     '/api/products',
     { schema: { tags: ['Catalogue'], querystring: querySchema } },
@@ -98,7 +101,7 @@ export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) 
       if (f.q?.trim()) {
         values.push(`%${f.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
         where.push(
-          `(p.name ILIKE $${values.length} ESCAPE '\\' OR p.brand ILIKE $${values.length} ESCAPE '\\' OR p.sku ILIKE $${values.length} ESCAPE '\\')`,
+          `(p.name LIKE $${values.length} ESCAPE '\\' OR p.brand LIKE $${values.length} ESCAPE '\\' OR p.sku LIKE $${values.length} ESCAPE '\\')`,
         );
       }
       if (f.brand) add('p.brand', f.brand);
@@ -109,11 +112,11 @@ export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) 
       if (f.minPrice !== undefined) add('p.price_paise', f.minPrice, '>=');
       if (f.maxPrice !== undefined) add('p.price_paise', f.maxPrice, '<=');
       if (f.inStock) where.push('p.available > 0');
-      if (f.rare) where.push('p.rare = true');
+      if (f.rare) where.push('p.rare = 1');
       if (f.offer) add('p.offer', f.offer);
       const predicate = where.join(' AND ');
-      const count = await pool.query<{ total: string }>(
-        `SELECT count(*)::text AS total FROM catalogue_products p WHERE ${predicate}`,
+      const count = await pool.query<{ total: number }>(
+        `SELECT count(*) AS total FROM catalogue_products p WHERE ${predicate}`,
         values,
       );
       const total = Number(count.rows[0].total);
@@ -135,26 +138,33 @@ export async function registerCatalogueRoutes(app: FastifyInstance, pool: Pool) 
         `SELECT ${productColumns} FROM catalogue_products p WHERE ${predicate} ORDER BY ${order} LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
         [...values, limit, offset],
       );
-      const facets = await pool.query<{
-        brands: string[];
-        series: string[];
-        scales: string[];
-        conditions: string[];
-        years: number[];
-        offers: string[];
-      }>(`SELECT
-      ARRAY(SELECT DISTINCT brand FROM catalogue_products WHERE published_at IS NOT NULL ORDER BY brand) AS brands,
-      ARRAY(SELECT DISTINCT series FROM catalogue_products WHERE published_at IS NOT NULL AND series <> '' ORDER BY series) AS series,
-      ARRAY(SELECT DISTINCT scale FROM catalogue_products WHERE published_at IS NOT NULL AND scale <> '' ORDER BY scale) AS scales,
-      ARRAY(SELECT DISTINCT condition FROM catalogue_products WHERE published_at IS NOT NULL ORDER BY condition) AS conditions,
-      ARRAY(SELECT DISTINCT manufacture_year FROM catalogue_products WHERE published_at IS NOT NULL AND manufacture_year IS NOT NULL ORDER BY manufacture_year DESC) AS years,
-      ARRAY(SELECT DISTINCT offer FROM catalogue_products WHERE published_at IS NOT NULL AND offer IS NOT NULL ORDER BY offer) AS offers`);
+      // Each facet is a JSON array of the distinct values (SQLite has no ARRAY()).
+      const distinct = (column: string, extra = '', direction = 'ASC') =>
+        `(SELECT json_group_array(${column}) FROM (SELECT DISTINCT ${column} FROM catalogue_products
+           WHERE published_at IS NOT NULL${extra} ORDER BY ${column} ${direction}))`;
+      const facetRow = (
+        await pool.query<Record<string, string>>(`SELECT
+      ${distinct('brand')} AS brands,
+      ${distinct('series', " AND series <> ''")} AS series,
+      ${distinct('scale', " AND scale <> ''")} AS scales,
+      ${distinct('condition')} AS conditions,
+      ${distinct('manufacture_year', ' AND manufacture_year IS NOT NULL', 'DESC')} AS years,
+      ${distinct('offer', ' AND offer IS NOT NULL')} AS offers`)
+      ).rows[0];
+      const facets = {
+        brands: JSON.parse(facetRow.brands) as string[],
+        series: JSON.parse(facetRow.series) as string[],
+        scales: JSON.parse(facetRow.scales) as string[],
+        conditions: JSON.parse(facetRow.conditions) as string[],
+        years: JSON.parse(facetRow.years) as number[],
+        offers: JSON.parse(facetRow.offers) as string[],
+      };
       reply.header('Cache-Control', 'private, no-store');
       return {
         items: rows.rows.map(product),
         nextCursor: offset + limit < total ? String(offset + limit) : null,
         total,
-        facets: facets.rows[0],
+        facets,
       };
     },
   );

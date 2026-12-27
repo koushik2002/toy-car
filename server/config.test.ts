@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { readConfig } from './config.js';
 
 const development = {
-  DATABASE_URL: 'postgresql://localhost/tinykars_test',
   PUBLIC_WEB_URL: 'http://localhost:5173',
   ALLOWED_ORIGINS: 'http://localhost:5173',
   OUTBOX_ENCRYPTION_KEY: '11'.repeat(32),

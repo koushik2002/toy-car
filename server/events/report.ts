@@ -1,5 +1,5 @@
-import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import type { FastifyInstance } from '../http/framework.js';
+import type { Db } from '../db/d1.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { PdfWriter, rupees } from '../pdf.js';
@@ -20,19 +20,26 @@ export type ReportPiece = {
   bills: string | null;
 };
 
+const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** A stored UTC timestamp in India time, as "27 Dec 2026, 04:29 PM" (India has no daylight saving). */
+export function indiaTime(value: unknown): string | null {
+  if (value === null || value === undefined || value === '') return null;
+  const date = new Date(new Date(String(value)).getTime() + 330 * 60000);
+  if (Number.isNaN(date.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hours = date.getUTCHours();
+  return `${pad(date.getUTCDate())} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}, ${pad(hours % 12 || 12)}:${pad(date.getUTCMinutes())} ${hours < 12 ? 'AM' : 'PM'}`;
+}
+
 /**
  * Everything about one event, from its records: each piece taken (sold here, returned, still at
  * the stall, or removed), what it sold for and its profit, and the payments taken. Sales on
  * cancelled bills do not count. Sold amounts are after discounts and before GST; the payments
  * include GST.
  */
-export async function loadEventReport(pool: Pool, eventId: string) {
+export async function loadEventReport(pool: Db, eventId: string) {
   const event = await pool.query<Record<string, unknown>>(
-    `SELECT id,name,venue,status,auto_closed,
-       to_char(starts_at AT TIME ZONE 'Asia/Kolkata','DD Mon YYYY, HH12:MI AM') AS starts,
-       to_char(ends_at AT TIME ZONE 'Asia/Kolkata','DD Mon YYYY, HH12:MI AM') AS ends,
-       to_char(closed_at AT TIME ZONE 'Asia/Kolkata','DD Mon YYYY, HH12:MI AM') AS closed
-       FROM events WHERE id=$1`,
+    'SELECT id,name,venue,status,auto_closed,starts_at,ends_at,closed_at FROM events WHERE id=$1',
     [eventId],
   );
   if (!event.rowCount) return null;
@@ -41,9 +48,10 @@ export async function loadEventReport(pool: Pool, eventId: string) {
   const pieces = await pool.query<Record<string, unknown>>(
     `WITH sales AS (
        SELECT iu.unit_id,
-         sum(COALESCE(iu.net_paise, it.unit_price_paise*it.quantity - it.discount_paise))::bigint AS sold,
-         sum(COALESCE(iu.pieces, u.pieces_total))::int AS cars,
-         string_agg(DISTINCT bi.invoice_number, ', ') AS bills
+         sum(COALESCE(iu.net_paise, it.unit_price_paise*it.quantity - it.discount_paise)) AS sold,
+         sum(COALESCE(iu.pieces, u.pieces_total)) AS cars,
+         -- SQLite's DISTINCT group_concat takes no separator; invoice numbers have no commas.
+         replace(group_concat(DISTINCT bi.invoice_number), ',', ', ') AS bills
          FROM billing_invoice_item_units iu
          JOIN billing_invoice_items it ON it.id=iu.invoice_item_id
          JOIN billing_invoices bi ON bi.id=it.invoice_id
@@ -64,14 +72,14 @@ export async function loadEventReport(pool: Pool, eventId: string) {
     [eventId],
   );
   const payments = await pool.query<{ method: string; amount: string }>(
-    `SELECT pm.method,sum(pm.amount_paise)::bigint AS amount FROM billing_invoice_payments pm
+    `SELECT pm.method,sum(pm.amount_paise) AS amount FROM billing_invoice_payments pm
        JOIN billing_invoices bi ON bi.id=pm.invoice_id WHERE ${valid}
       GROUP BY pm.method ORDER BY pm.method`,
     [eventId],
   );
   const bills = await pool.query<{ bills: string; collected: string; tax: string }>(
-    `SELECT count(*)::int AS bills,COALESCE(sum(total_paise),0)::bigint AS collected,
-            COALESCE(sum(tax_paise),0)::bigint AS tax
+    `SELECT count(*) AS bills,COALESCE(sum(total_paise),0) AS collected,
+            COALESCE(sum(tax_paise),0) AS tax
        FROM billing_invoices bi WHERE ${valid}`,
     [eventId],
   );
@@ -122,10 +130,10 @@ export async function loadEventReport(pool: Pool, eventId: string) {
       name: e.name as string,
       venue: e.venue as string,
       status: e.status as string,
-      autoClosed: e.auto_closed as boolean,
-      starts: e.starts as string,
-      ends: e.ends as string,
-      closed: (e.closed as string | null) ?? null,
+      autoClosed: Boolean(e.auto_closed),
+      starts: indiaTime(e.starts_at) as string,
+      ends: indiaTime(e.ends_at) as string,
+      closed: indiaTime(e.closed_at),
     },
     totals: {
       piecesTaken: rows.length,
@@ -246,7 +254,7 @@ export async function eventReportPdf(
   return pdf.save();
 }
 
-export function registerEventReportRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+export function registerEventReportRoutes(app: FastifyInstance, pool: Db, auth: IdentityConfig) {
   const params = {
     type: 'object',
     required: ['id'],

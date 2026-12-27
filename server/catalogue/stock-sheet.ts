@@ -1,9 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance, FastifyReply } from 'fastify';
-import type { Pool } from 'pg';
+import {
+  assertChanges,
+  assertThat,
+  BusinessRuleError,
+  DatabaseError,
+  nowIso,
+  registerColumns,
+  type Db,
+  type Statement,
+} from '../db/d1.js';
+import type { FastifyInstance, FastifyReply } from '../http/framework.js';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
-import { audit } from './admin.js';
+import { auditStatement } from './admin.js';
+
+// The payment split of a piece's bill comes back as a JSON array (formatted below).
+registerColumns('json', ['payment_parts']);
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
@@ -30,22 +42,22 @@ const statusSql = `CASE
     WHEN u.state='sold' THEN 'sold'
     ELSE 'removed' END`;
 
-// The bill a piece was sold on, with its payment split, e.g. "Cash ₹500.00 + Upi ₹1,000.00".
-const invoiceJoin = `LEFT JOIN LATERAL (
-    SELECT bi.invoice_number,bi.event_id,
-      (SELECT string_agg(upper(replace(pm.method,'_',' ')) || ' ₹' ||
-              to_char(pm.amount_paise/100.0,'FM99,99,99,990.00'),' + ' ORDER BY pm.position)
-         FROM billing_invoice_payments pm WHERE pm.invoice_id=bi.id) AS payment
-      FROM billing_invoice_item_units iu
+// The bill a piece was sold on (SQLite has no LATERAL: the first matching invoice per piece is
+// picked by a scalar subquery, as LIMIT 1 did). Its payment split is formatted in expose(),
+// e.g. "CASH ₹500.00 + UPI ₹1,000.00".
+const invoiceJoin = `LEFT JOIN billing_invoices inv ON inv.id=(
+    SELECT bi.id FROM billing_invoice_item_units iu
       JOIN billing_invoice_items it ON it.id=iu.invoice_item_id
       JOIN billing_invoices bi ON bi.id=it.invoice_id
      WHERE iu.unit_id=u.id AND bi.invoice_number=u.sale_reference
-     LIMIT 1) inv ON true`;
+     LIMIT 1)`;
 const sheetColumns = `u.code,u.product_id,p.name,p.brand,p.scale,u.pieces_total,u.pieces_left,
     u.purchase_price_paise,u.sticker_price_paise,u.sold_price_paise,u.sold_via,u.sold_at,
     ${statusSql} AS status,e.name AS event_name,u.removed_reason,
     COALESCE(inv.invoice_number,o.order_number,u.sale_reference) AS bill_no,
-    COALESCE(inv.payment,CASE WHEN o.id IS NOT NULL THEN 'Online' END) AS payment,
+    (SELECT json_group_array(json_object('method',pm.method,'amount',pm.amount_paise) ORDER BY pm.position)
+       FROM billing_invoice_payments pm WHERE pm.invoice_id=inv.id) AS payment_parts,
+    o.id AS online_order_id,
     r.receipt_number AS stock_in,s.name AS supplier,u.created_at AS received_at`;
 const sheetFrom = `FROM inventory_units u
   JOIN catalogue_products p ON p.id=u.product_id
@@ -53,7 +65,35 @@ const sheetFrom = `FROM inventory_units u
   LEFT JOIN events e ON e.id=COALESCE(u.event_id,inv.event_id)
   LEFT JOIN purchase_receipts r ON r.id=u.purchase_receipt_id
   LEFT JOIN suppliers s ON s.id=r.supplier_id
-  LEFT JOIN commerce_orders o ON u.sold_via='website' AND o.id::text=u.sale_reference`;
+  LEFT JOIN commerce_orders o ON u.sold_via='website' AND o.id=u.sale_reference`;
+
+/** Rupees with Indian digit grouping, e.g. 123456789 paise → "12,34,567.89". */
+export function indianRupees(paise: number) {
+  const negative = paise < 0;
+  const whole = Math.floor(Math.abs(paise) / 100);
+  const fraction = String(Math.abs(paise) % 100).padStart(2, '0');
+  // The last three digits form one group; every two digits before them form another.
+  let digits = String(whole);
+  const groups = [digits.slice(-3)];
+  digits = digits.slice(0, -3);
+  while (digits) {
+    groups.unshift(digits.slice(-2));
+    digits = digits.slice(0, -2);
+  }
+  return (negative ? '-' : '') + groups.join(',') + '.' + fraction;
+}
+
+/** "CASH ₹200.00 + UPI ₹250.00", or "Online" for a website order, or null. */
+function paymentText(row: Record<string, unknown>) {
+  const parts = (row.payment_parts as { method: string; amount: number }[] | null) ?? [];
+  if (parts.length)
+    return parts
+      .map(
+        (part) => `${part.method.replaceAll('_', ' ').toUpperCase()} ₹${indianRupees(part.amount)}`,
+      )
+      .join(' + ');
+  return row.online_order_id ? 'Online' : null;
+}
 
 function expose(row: Record<string, unknown>) {
   const purchase = row.purchase_price_paise as number | null;
@@ -74,7 +114,7 @@ function expose(row: Record<string, unknown>) {
     soldVia: row.sold_via,
     eventName: row.event_name,
     billNo: row.status === 'sold' || row.status === 'ordered' ? row.bill_no : null,
-    payment: row.status === 'sold' ? row.payment : null,
+    payment: row.status === 'sold' ? paymentText(row) : null,
     soldAt: row.sold_at,
     removedReason: row.removed_reason || null,
     stockIn: row.stock_in,
@@ -85,7 +125,7 @@ function expose(row: Record<string, unknown>) {
 
 export async function registerStockSheetRoutes(
   app: FastifyInstance,
-  pool: Pool,
+  pool: Db,
   auth: IdentityConfig,
 ) {
   app.get<{ Querystring: SheetQuery }>(
@@ -124,14 +164,12 @@ export async function registerStockSheetRoutes(
       if (query.q?.trim())
         add(
           (n) =>
-            `(u.code ILIKE $${n} ESCAPE '\\' OR p.name ILIKE $${n} ESCAPE '\\' OR p.brand ILIKE $${n} ESCAPE '\\' OR inv.invoice_number ILIKE $${n} ESCAPE '\\')`,
+            `(u.code LIKE $${n} ESCAPE '\\' OR p.name LIKE $${n} ESCAPE '\\' OR p.brand LIKE $${n} ESCAPE '\\' OR inv.invoice_number LIKE $${n} ESCAPE '\\')`,
           `%${query.q.trim().replace(/[\\%_]/g, '\\$&')}%`,
         );
       // Sold dates are the shop's calendar days in India.
-      if (query.soldFrom)
-        add((n) => `(u.sold_at AT TIME ZONE 'Asia/Kolkata')::date >= $${n}::date`, query.soldFrom);
-      if (query.soldTo)
-        add((n) => `(u.sold_at AT TIME ZONE 'Asia/Kolkata')::date <= $${n}::date`, query.soldTo);
+      if (query.soldFrom) add((n) => `date(u.sold_at,'+330 minutes') >= $${n}`, query.soldFrom);
+      if (query.soldTo) add((n) => `date(u.sold_at,'+330 minutes') <= $${n}`, query.soldTo);
       const from = `${sheetFrom} ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
       // One after the other: the local single-connection database cannot run them together.
       const rows = await pool.query(
@@ -146,9 +184,9 @@ export async function registerStockSheetRoutes(
         sold_count: string;
       }>(
         `SELECT count(*) AS pieces,COALESCE(sum(u.purchase_price_paise),0) AS purchase,
-             COALESCE(sum(u.sold_price_paise) FILTER (WHERE u.state='sold'),0) AS sold,
-             COALESCE(sum(u.purchase_price_paise) FILTER (WHERE u.state='sold'),0) AS sold_purchase,
-             count(*) FILTER (WHERE u.state='sold') AS sold_count
+             COALESCE(sum(CASE WHEN u.state='sold' THEN u.sold_price_paise END),0) AS sold,
+             COALESCE(sum(CASE WHEN u.state='sold' THEN u.purchase_price_paise END),0) AS sold_purchase,
+             sum(CASE WHEN u.state='sold' THEN 1 ELSE 0 END) AS sold_count
              ${from}`,
         values,
       );
@@ -205,72 +243,89 @@ export async function registerStockSheetRoutes(
       const b = request.body;
       const current = request.params.code.toUpperCase();
       const wanted = b.code?.trim().toUpperCase();
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const before = await client.query<{
-          id: string;
-          product_id: string;
-          purchase_price_paise: number | null;
-          sticker_price_paise: number | null;
-        }>(
-          'SELECT id,product_id,purchase_price_paise,sticker_price_paise FROM inventory_units WHERE code=$1 FOR UPDATE',
-          [current],
+      const before = await pool.query<{
+        id: string;
+        product_id: string;
+        purchase_price_paise: number | null;
+        sticker_price_paise: number | null;
+      }>(
+        'SELECT id,product_id,purchase_price_paise,sticker_price_paise FROM inventory_units WHERE code=$1',
+        [current],
+      );
+      const notFound = () =>
+        fail(reply, 404, 'UNIT_NOT_FOUND', `No piece has the SKU ${request.params.code}.`);
+      const taken = () =>
+        fail(
+          reply,
+          409,
+          'SKU_TAKEN',
+          `${wanted} is already the SKU or barcode of another piece or model.`,
         );
-        if (!before.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'UNIT_NOT_FOUND', `No piece has the SKU ${request.params.code}.`);
-        }
-        await client.query(
-          `UPDATE inventory_units SET purchase_price_paise=COALESCE($2,purchase_price_paise),
-             sticker_price_paise=COALESCE($3,sticker_price_paise) WHERE id=$1`,
-          [before.rows[0].id, b.purchasePricePaise ?? null, b.stickerPricePaise ?? null],
-        );
-        if (wanted && wanted !== current) {
-          const taken = await client.query('SELECT 1 FROM catalogue_codes WHERE code=$1', [wanted]);
-          if (taken.rowCount) {
-            await client.query('ROLLBACK');
-            return fail(
-              reply,
-              409,
-              'SKU_TAKEN',
-              `${wanted} is already the SKU or barcode of another piece or model.`,
-            );
-          }
-          await client.query('UPDATE inventory_units SET code=$2 WHERE id=$1', [
-            before.rows[0].id,
-            wanted,
-          ]);
+      if (!before.rowCount) return notFound();
+      const unit = before.rows[0];
+      const changesCode = Boolean(wanted && wanted !== current);
+      if (changesCode) {
+        const existing = await pool.query('SELECT 1 FROM catalogue_codes WHERE code=$1', [wanted]);
+        if (existing.rowCount) return taken();
+      }
+      // One atomic batch. Every write matches the piece only while it still has the SKU that was
+      // read, so of two changes racing on the same piece exactly one applies; the other finds no
+      // piece with that SKU any more (as it would have after waiting for a row lock).
+      const statements: Statement[] = [
+        {
+          sql: `UPDATE inventory_units SET purchase_price_paise=COALESCE($3,purchase_price_paise),
+             sticker_price_paise=COALESCE($4,sticker_price_paise) WHERE id=$1 AND code=$2`,
+          params: [unit.id, current, b.purchasePricePaise ?? null, b.stickerPricePaise ?? null],
+        },
+        assertChanges(1, 'UNIT_CHANGED'),
+      ];
+      if (changesCode)
+        statements.push(
+          assertThat(
+            'NOT EXISTS (SELECT 1 FROM catalogue_codes WHERE code=$1)',
+            [wanted],
+            'SKU_TAKEN',
+          ),
+          {
+            sql: 'UPDATE inventory_units SET code=$3 WHERE id=$1 AND code=$2',
+            params: [unit.id, current, wanted],
+          },
+          assertChanges(1, 'UNIT_CHANGED'),
           // The old number stays as a second label of the same piece.
-          await client.query("UPDATE catalogue_codes SET kind='serial' WHERE code=$1", [current]);
-          await client.query(
-            "INSERT INTO catalogue_codes(code,product_id,unit_id,kind) VALUES($1,$2,$3,'unit')",
-            [wanted, before.rows[0].product_id, before.rows[0].id],
-          );
-          await audit(client, request, 'unit.sku_changed', session.user.id, before.rows[0].id, {
+          {
+            sql: "UPDATE catalogue_codes SET kind='serial' WHERE code=$1 AND unit_id=$2",
+            params: [current, unit.id],
+          },
+          {
+            sql: "INSERT INTO catalogue_codes(code,product_id,unit_id,kind) VALUES($1,$2,$3,'unit')",
+            params: [wanted, unit.product_id, unit.id],
+          },
+          auditStatement(request, 'unit.sku_changed', session.user.id, unit.id, {
             from: current,
             to: wanted,
-          });
-        }
-        if (b.purchasePricePaise !== undefined || b.stickerPricePaise !== undefined)
-          await audit(client, request, 'unit.prices_changed', session.user.id, before.rows[0].id, {
+          }),
+        );
+      if (b.purchasePricePaise !== undefined || b.stickerPricePaise !== undefined)
+        statements.push(
+          auditStatement(request, 'unit.prices_changed', session.user.id, unit.id, {
             code: request.params.code,
             before: {
-              purchasePricePaise: before.rows[0].purchase_price_paise,
-              stickerPricePaise: before.rows[0].sticker_price_paise,
+              purchasePricePaise: unit.purchase_price_paise,
+              stickerPricePaise: unit.sticker_price_paise,
             },
             after: b,
-          });
-        await client.query('COMMIT');
+          }),
+        );
+      try {
+        await pool.batch(statements);
       } catch (error) {
-        await client.query('ROLLBACK');
-        if ((error as { code?: string }).code === '23505')
+        if (error instanceof BusinessRuleError && error.rule === 'UNIT_CHANGED') return notFound();
+        if (error instanceof BusinessRuleError && error.rule === 'SKU_TAKEN') return taken();
+        if (error instanceof DatabaseError && error.code === '23505')
           return fail(reply, 409, 'SKU_TAKEN', `${wanted} is already used by another piece.`);
         throw error;
-      } finally {
-        client.release();
       }
-      return { unit: await loadUnit(wanted ?? current) };
+      return { unit: await loadUnit(changesCode ? wanted! : current) };
     },
   );
 
@@ -292,62 +347,58 @@ export async function registerStockSheetRoutes(
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, ['super_admin']);
       if (!session) return reply;
-      const client = await pool.connect();
+      const code = request.params.code.toUpperCase();
+      const reason = request.body.reason.trim();
+      const unit = await pool.query<{ id: string; product_id: string }>(
+        'SELECT id,product_id FROM inventory_units WHERE code=$1',
+        [code],
+      );
+      if (!unit.rowCount)
+        return fail(reply, 404, 'UNIT_NOT_FOUND', `No piece has the SKU ${request.params.code}.`);
+      const { id, product_id: productId } = unit.rows[0];
+      const now = nowIso();
+      // One atomic batch: the piece leaves stock only if it is still in the store (not sold,
+      // ordered or at an event), and the model count, movement and audit entry go with it.
       try {
-        await client.query('BEGIN');
-        const unit = await client.query<{ id: string; product_id: string }>(
-          'SELECT id,product_id FROM inventory_units WHERE code=$1',
-          [request.params.code.toUpperCase()],
-        );
-        if (!unit.rowCount) {
-          await client.query('ROLLBACK');
-          return fail(reply, 404, 'UNIT_NOT_FOUND', `No piece has the SKU ${request.params.code}.`);
-        }
-        // The model is locked first, the same order checkout and billing use.
-        await client.query('SELECT 1 FROM catalogue_products WHERE id=$1 FOR UPDATE', [
-          unit.rows[0].product_id,
+        await pool.batch([
+          {
+            sql: `UPDATE inventory_units SET state='quarantine',removed_reason=$2,removed_at=$3
+                   WHERE id=$1 AND state='available' AND event_id IS NULL`,
+            params: [id, reason, now],
+          },
+          assertChanges(1, 'UNIT_NOT_IN_STOCK'),
+          {
+            sql: 'UPDATE catalogue_products SET available=available-1,updated_at=$2 WHERE id=$1',
+            params: [productId, now],
+          },
+          assertChanges(1, 'PRODUCT_NOT_FOUND'),
+          {
+            sql: `INSERT INTO inventory_movements(id,product_id,unit_id,delta,after_available,reason,source_key,actor_id)
+                  SELECT $1,$2,$3,-1,available,$4,$5,$6 FROM catalogue_products WHERE id=$2`,
+            params: [
+              randomUUID(),
+              productId,
+              id,
+              `SKU ${request.params.code} removed: ${reason}`.slice(0, 500),
+              `unit-removed:${id}`,
+              session.user.id,
+            ],
+          },
+          assertChanges(1, 'MOVEMENT_NOT_RECORDED'),
+          auditStatement(request, 'unit.removed', session.user.id, id, {
+            code: request.params.code,
+            reason,
+          }),
         ]);
-        const removed = await client.query(
-          `UPDATE inventory_units SET state='quarantine',removed_reason=$2,removed_at=now()
-            WHERE id=$1 AND state='available' AND event_id IS NULL RETURNING id`,
-          [unit.rows[0].id, request.body.reason.trim()],
-        );
-        if (!removed.rowCount) {
-          await client.query('ROLLBACK');
+      } catch (error) {
+        if (error instanceof BusinessRuleError && error.rule === 'UNIT_NOT_IN_STOCK')
           return fail(
             reply,
             409,
             'UNIT_NOT_IN_STOCK',
             'Only a piece that is in stock (not sold, ordered or at an event) can be removed.',
           );
-        }
-        const product = await client.query<{ available: number }>(
-          'UPDATE catalogue_products SET available=available-1,updated_at=now() WHERE id=$1 RETURNING available',
-          [unit.rows[0].product_id],
-        );
-        await client.query(
-          `INSERT INTO inventory_movements(id,product_id,unit_id,delta,after_available,reason,source_key,actor_id)
-           VALUES($1,$2,$3,-1,$4,$5,$6,$7)`,
-          [
-            randomUUID(),
-            unit.rows[0].product_id,
-            unit.rows[0].id,
-            product.rows[0].available,
-            `SKU ${request.params.code} removed: ${request.body.reason.trim()}`.slice(0, 500),
-            `unit-removed:${unit.rows[0].id}`,
-            session.user.id,
-          ],
-        );
-        await audit(client, request, 'unit.removed', session.user.id, unit.rows[0].id, {
-          code: request.params.code,
-          reason: request.body.reason.trim(),
-        });
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
         throw error;
-      } finally {
-        client.release();
       }
       return { unit: await loadUnit(request.params.code) };
     },

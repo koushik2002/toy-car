@@ -1,0 +1,43 @@
+// Tiny Kars staging on Cloudflare Workers + D1 (no containers).
+//
+// NOT DEPLOYED YET. Deploying this replaces the container-based staging Worker of the same name.
+// Before deploying: apply migrations (npm run d1:migrate:remote), set the secrets listed in
+// docs/d1-runbook.md, and provision the super admin.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tiny-kars-staging",
+  "main": "server/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "keep_vars": true,
+  "observability": { "enabled": true },
+  "routes": [{ "pattern": "staging.tinykars.com", "custom_domain": true }],
+  // The React app. Only /api/* runs the Worker; every other path is a static file, and unknown
+  // paths fall back to index.html for the single-page app.
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"],
+  },
+  "vars": {
+    "PUBLIC_WEB_URL": "https://staging.tinykars.com",
+    "ALLOWED_ORIGINS": "https://staging.tinykars.com",
+    // Cloudflare's CF-Connecting-IP identifies visitors; no other proxy sits in front.
+    "TRUST_PROXY_HOPS": "0",
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tiny-kars-staging-d1",
+      "database_id": "578535a3-bd7e-4f52-8eb9-70e27bd2839d",
+      "migrations_dir": "migrations",
+    },
+  ],
+  // Product photos: checked, turned upright and converted to WebP (replaces sharp).
+  "images": { "binding": "IMAGES" },
+  // Background jobs: emails, order confirmations, checkout expiry, event open/close.
+  "triggers": { "crons": ["* * * * *"] },
+}
