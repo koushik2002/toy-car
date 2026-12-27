@@ -2986,6 +2986,9 @@ suite('production catalogue and identity against PostgreSQL', () => {
       },
     });
     expect(created.statusCode, created.body).toBe(201);
+    // It starts today, so it is live at once; this test packs it first, as if made the day before.
+    expect(created.json().event.status).toBe('live');
+    await pool.query("UPDATE events SET status='planned' WHERE id=$1", [created.json().event.id]);
     const event = created.json().event as { id: string; version: number };
     // The website message is the super admin's: an admin cannot switch it on.
     const announce = (headers: Record<string, string>, payload: Record<string, unknown>) =>
@@ -3124,11 +3127,10 @@ suite('production catalogue and identity against PostgreSQL', () => {
       (board.json().board as { productId: string }[]).find((row) => row.productId === bulk),
     ).toMatchObject({ taken: 2, returned: 1, sold: 1, atStall: 0, store: 2 });
 
-    // Closing needs an empty stall; "return everything" settles the rest with a reason.
+    // "Return everything" puts the stall back on sale with a reason, without scanning.
     await scan(codeOf(bulk), 'out');
     const close = () =>
       app.inject({ method: 'POST', url: `/api/events/${event.id}/close`, headers: admin });
-    expect((await close()).json().error.code).toBe('EVENT_STOCK_LEFT');
     const returned = await app.inject({
       method: 'POST',
       url: `/api/events/${event.id}/return-all`,
@@ -3137,7 +3139,11 @@ suite('production catalogue and identity against PostgreSQL', () => {
     });
     expect(returned.json()).toEqual({ returned: 1 });
     expect(await store(bulk)).toBe(2);
-    expect((await close()).json()).toEqual({ closed: true });
+    // Ending the event puts whatever is still at the stall back on the website too.
+    await scan(codeOf(bulk), 'out');
+    expect(await store(bulk)).toBe(1);
+    expect((await close()).json()).toEqual({ closed: true, returned: 1 });
+    expect(await store(bulk)).toBe(2);
     expect(
       (await app.inject({ method: 'GET', url: '/api/storefront/event-announcement' })).json()
         .announcement,
@@ -3147,7 +3153,7 @@ suite('production catalogue and identity against PostgreSQL', () => {
       'SELECT count(*)::int AS n FROM event_movements WHERE event_id=$1',
       [event.id],
     );
-    expect(audit.rows[0].n).toBe(8);
+    expect(audit.rows[0].n).toBe(10);
   });
 
   it('stocks in supplier deliveries piece by piece with their own SKUs and prices', async () => {
@@ -4066,6 +4072,247 @@ suite('production catalogue and identity against PostgreSQL', () => {
       ).rowCount,
     ).toBe(0);
     expect(await piece(set.code)).toMatchObject({ pieces_left: 2, pieces_sold_paise: 260000 });
+  });
+
+  it('opens and closes events on their times and reports every piece with its profit', async () => {
+    const password = 'clock password 123';
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const ids = { admin: randomUUID(), seller: randomUUID() };
+    const emails = {
+      admin: `clock-admin-${randomUUID()}@example.com`,
+      seller: `clock-seller-${randomUUID()}@example.com`,
+    };
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+       VALUES($1,'Clock Admin',$2,$5,'admin',now()),($3,'Clock Seller',$4,$5,'seller',now())`,
+      [ids.admin, emails.admin, ids.seller, emails.seller, hash],
+    );
+    await pool.query(
+      `INSERT INTO billing_settings(id,legal_name,invoice_prefix,default_tax_bps,active,created_by,activated_at)
+       SELECT $1,'Tiny Kars','TK',0,true,$2,now()
+        WHERE NOT EXISTS (SELECT 1 FROM billing_settings WHERE active)`,
+      [randomUUID(), ids.admin],
+    );
+    const taxBps = (
+      await pool.query<{ default_tax_bps: number }>(
+        'SELECT default_tax_bps FROM billing_settings WHERE active',
+      )
+    ).rows[0].default_tax_bps;
+    const headersFor = async (email: string) => {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: origin,
+        payload: { email, password },
+      });
+      return {
+        ...origin,
+        cookie: String(login.headers['set-cookie']).split(';')[0],
+        'x-csrf-token': login.json().csrfToken,
+      };
+    };
+    const admin = await headersFor(emails.admin);
+    const seller = await headersFor(emails.seller);
+    const { runEventClock } = await import('./events/routes.js');
+    // India time a few minutes either side of now, as the date-time picker sends it.
+    const ist = (offsetMinutes: number) =>
+      new Date(Date.now() + offsetMinutes * 60000 + 330 * 60000).toISOString().slice(0, 16);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/events',
+          headers: admin,
+          payload: { name: 'Backwards', startsAt: ist(60), endsAt: ist(30) },
+        })
+      ).json().error.code,
+    ).toBe('EVENT_DATES');
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/events',
+      headers: admin,
+      payload: {
+        name: `Clock Expo ${randomUUID().slice(0, 6)}`,
+        startsAt: ist(10),
+        endsAt: ist(120),
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const event = created.json().event as {
+      id: string;
+      status: string;
+      startsAt: string;
+      endsAt: string;
+    };
+    expect(event).toMatchObject({ status: 'planned', startsAt: ist(10), endsAt: ist(120) });
+    // Sales open by themselves once the start time comes.
+    await runEventClock(pool);
+    expect(
+      (await pool.query('SELECT status FROM events WHERE id=$1', [event.id])).rows[0].status,
+    ).toBe('planned');
+    await pool.query("UPDATE events SET starts_at=now()-interval '1 minute' WHERE id=$1", [
+      event.id,
+    ]);
+    await runEventClock(pool);
+    const status = async () =>
+      (await pool.query('SELECT status,auto_closed FROM events WHERE id=$1', [event.id])).rows[0];
+    expect(await status()).toEqual({ status: 'live', auto_closed: false });
+
+    const brand = `Clock ${randomUUID().slice(0, 6)}`;
+    const stocked = await app.inject({
+      method: 'POST',
+      url: '/api/admin/stock-in',
+      headers: admin,
+      payload: {
+        supplierName: `Clock Supplier ${randomUUID().slice(0, 6)}`,
+        rows: [
+          { name: 'Sold Car', brand, purchasePricePaise: 50000, stickerPricePaise: 80000 },
+          { name: 'Unsold Car', brand, purchasePricePaise: 40000, stickerPricePaise: 60000 },
+          {
+            name: 'Six Set',
+            brand,
+            purchasePricePaise: 120000,
+            stickerPricePaise: 180000,
+            piecesInSet: 6,
+          },
+        ],
+      },
+    });
+    const pieces = stocked.json().receipt.pieces as {
+      code: string;
+      productId: string;
+      name: string;
+    }[];
+    const piece = (name: string) => pieces.find((p) => p.name === name)!;
+    for (const p of pieces)
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/events/${event.id}/scan`,
+            headers: seller,
+            payload: { code: p.code, direction: 'out', idempotencyKey: randomUUID() },
+          })
+        ).statusCode,
+      ).toBe(200);
+    const sell = (items: Record<string, unknown>[], total: number) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/billing/invoices',
+        headers: admin,
+        payload: {
+          channel: 'offline',
+          eventId: event.id,
+          idempotencyKey: randomUUID(),
+          customerName: 'Expo visitor',
+          payments: [{ method: 'upi', amountPaise: total + Math.floor((total * taxBps) / 10000) }],
+          items,
+        },
+      });
+    const first = await sell(
+      [
+        {
+          productId: piece('Sold Car').productId,
+          quantity: 1,
+          unitCodes: [piece('Sold Car').code],
+          discountPaise: 5000,
+        },
+      ],
+      75000,
+    );
+    expect(first.statusCode, first.body).toBe(201);
+    const cars = await sell(
+      [
+        {
+          productId: piece('Six Set').productId,
+          quantity: 2,
+          unitCodes: [piece('Six Set').code],
+          pieceSale: true,
+          unitPricePaise: 35000,
+        },
+      ],
+      70000,
+    );
+    expect(cars.statusCode, cars.body).toBe(201);
+
+    // Past its end time the clock closes it: unsold pieces go back on the website.
+    await pool.query("UPDATE events SET ends_at=now()-interval '1 second' WHERE id=$1", [event.id]);
+    expect(await runEventClock(pool)).toBe(1);
+    expect(await runEventClock(pool)).toBe(0);
+    expect(await status()).toEqual({ status: 'closed', auto_closed: true });
+    const unit = async (code: string) =>
+      (
+        await pool.query('SELECT state,event_id,pieces_left FROM inventory_units WHERE code=$1', [
+          code,
+        ])
+      ).rows[0];
+    expect(await unit(piece('Unsold Car').code)).toEqual({
+      state: 'available',
+      event_id: null,
+      pieces_left: 1,
+    });
+    expect(await unit(piece('Six Set').code)).toEqual({
+      state: 'available',
+      event_id: null,
+      pieces_left: 4,
+    });
+    expect(
+      (
+        await pool.query('SELECT available FROM catalogue_products WHERE id=$1', [
+          piece('Unsold Car').productId,
+        ])
+      ).rows[0].available,
+    ).toBe(1);
+
+    // The report: every piece, what it sold for, its profit and the payments.
+    expect(
+      (await app.inject({ method: 'GET', url: `/api/events/${event.id}/report`, headers: seller }))
+        .statusCode,
+    ).toBe(403);
+    const report = (
+      await app.inject({ method: 'GET', url: `/api/events/${event.id}/report`, headers: admin })
+    ).json().report;
+    expect(report.event).toMatchObject({ status: 'closed', autoClosed: true });
+    expect(report.totals).toMatchObject({
+      piecesTaken: 3,
+      piecesSold: 1,
+      setsPartSold: 1,
+      returned: 1,
+      atEvent: 0,
+      bills: 2,
+      soldPaise: 75000 + 70000,
+      costPaise: 50000 + 40000,
+      profitPaise: 25000 + 30000,
+    });
+    expect(report.payments).toEqual([{ method: 'upi', amountPaise: report.totals.collectedPaise }]);
+    const byName = (name: string) => report.pieces.find((p: { name: string }) => p.name === name);
+    expect(byName('Sold Car')).toMatchObject({
+      outcome: 'sold',
+      soldPaise: 75000,
+      profitPaise: 25000,
+    });
+    expect(byName('Six Set')).toMatchObject({
+      outcome: 'part_sold',
+      carsSold: 2,
+      costPaise: 40000,
+    });
+    expect(byName('Unsold Car')).toMatchObject({ outcome: 'returned', soldPaise: null });
+
+    const pdf = await app.inject({
+      method: 'GET',
+      url: `/api/events/${event.id}/report.pdf`,
+      headers: admin,
+    });
+    expect(pdf.headers['content-type']).toBe('application/pdf');
+    expect(pdf.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    const invoice = await app.inject({
+      method: 'GET',
+      url: `/api/billing/invoices/${first.json().invoice.id}/pdf`,
+      headers: admin,
+    });
+    expect(invoice.headers['content-type']).toBe('application/pdf');
+    expect(invoice.headers['content-disposition']).toMatch(/\.pdf"$/);
+    expect(invoice.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
   });
 
   it('edits a bill by credit note and replacement, cancels bills and puts stock back', async () => {

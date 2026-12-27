@@ -236,6 +236,13 @@ export function InvoicePage() {
         >
           <Download size={17} /> Download invoice
         </a>
+        <a
+          className="btn"
+          href={`${apiBase}/billing/invoices/${value.id}/pdf`}
+          download={`${value.invoice_number}.pdf`}
+        >
+          <Download size={17} /> Download PDF
+        </a>
       </div>
       <div className="notice">
         <ReceiptText size={18} />

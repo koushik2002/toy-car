@@ -11,7 +11,7 @@ import {
   ScanBarcode,
   Undo2,
 } from 'lucide-react';
-import { dateTime, money, mutate, request, send } from '../api';
+import { apiBase, dateTime, money, mutate, request, send } from '../api';
 import { Badge, Empty, ErrorPanel, Modal, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, useRole } from './shared';
@@ -23,6 +23,10 @@ export type EventSummary = {
   venue: string;
   startsOn: string;
   endsOn: string;
+  /** Start and end in India time, 2026-12-27T10:00. */
+  startsAt: string;
+  endsAt: string;
+  autoClosed: boolean;
   status: 'planned' | 'live' | 'closed';
   homeMessage: string;
   showMessage: boolean;
@@ -73,8 +77,17 @@ const kindWords = {
   written_off: 'Written off',
   returned: 'Sale cancelled, back at the stall',
 } as const;
-const dates = (event: { startsOn: string; endsOn: string }) =>
-  event.startsOn === event.endsOn ? event.startsOn : `${event.startsOn} → ${event.endsOn}`;
+/** "27 Dec, 10:00 am" from the India-time value the server sends. */
+export function whenText(local: string) {
+  const [day, time] = local.split('T');
+  const [year, month, date] = day.split('-').map(Number);
+  const [hour, minute] = time.split(':').map(Number);
+  const months = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+  const clock = `${hour % 12 || 12}:${String(minute).padStart(2, '0')} ${hour < 12 ? 'am' : 'pm'}`;
+  return `${date} ${months[month - 1]} ${year}, ${clock}`;
+}
+const dates = (event: { startsAt: string; endsAt: string }) =>
+  `${whenText(event.startsAt)} → ${whenText(event.endsAt)}`;
 
 export function EventsPage() {
   const ui = useUI();
@@ -93,8 +106,8 @@ export function EventsPage() {
             {
               name: String(data.get('name') || '').trim(),
               venue: String(data.get('venue') || '').trim(),
-              startsOn: String(data.get('startsOn')),
-              endsOn: String(data.get('endsOn')),
+              startsAt: String(data.get('startsAt')),
+              endsAt: String(data.get('endsAt')),
             },
             csrfToken,
           ),
@@ -195,14 +208,18 @@ export function EventsPage() {
             </label>
             <div className="billing-field-grid">
               <label>
-                First day
-                <input name="startsOn" type="date" required />
+                Starts
+                <input name="startsAt" type="datetime-local" required />
               </label>
               <label>
-                Last day
-                <input name="endsOn" type="date" required />
+                Ends
+                <input name="endsAt" type="datetime-local" required />
               </label>
             </div>
+            <p className="muted">
+              Sales open at the start time. At the end time the event closes by itself: every piece
+              not sold goes back on the website, and the report is ready on the event page.
+            </p>
             <p className="muted">
               The super admin adds the stall, map link and timings for the website message on the
               event page.
@@ -298,20 +315,29 @@ export function EventDetailPage() {
     }
   }
 
-  async function setStatus(status: 'live' | 'planned') {
+  async function setStatus(status: 'live') {
     if (!data) return;
     if (
       await ui.run(
         () => send('PATCH', `/events/${id}`, { status, version: data.event.version }, csrfToken),
-        status === 'live'
-          ? 'The event is live. Bill stall sales from the billing desk.'
-          : 'Back to packing.',
+        'The event is live. Bill stall sales from the billing desk.',
       )
     )
       void load();
   }
   async function close() {
-    if (await ui.run(() => mutate(`/events/${id}/close`, {}, csrfToken), 'Event closed.'))
+    if (
+      !window.confirm(
+        'End the event now? Every piece not sold goes back on the website, and the report is ready.',
+      )
+    )
+      return;
+    if (
+      await ui.run(
+        () => mutate(`/events/${id}/close`, {}, csrfToken),
+        'Event ended. Unsold pieces are back on the website.',
+      )
+    )
       void load();
   }
   async function exportBoard() {
@@ -383,15 +409,18 @@ export function EventDetailPage() {
       <p className="muted">
         <CalendarDays size={14} /> {dates(event)} {event.venue && `· ${event.venue}`}
       </p>
+      <p className="notice event-clock">
+        {event.status === 'closed'
+          ? `Ended${event.autoClosed ? ' automatically at its end time' : ''}. Unsold pieces went back on the website.`
+          : event.status === 'planned'
+            ? `Packing. Sales open by themselves at ${whenText(event.startsAt)}.`
+            : `Selling. At ${whenText(event.endsAt)} the event closes by itself and every piece not sold goes back on the website.`}
+      </p>
       {manager && open && (
         <div className="admin-toolbar cr-actions">
-          {event.status === 'planned' ? (
+          {event.status === 'planned' && (
             <button className="btn btn-primary btn-small" onClick={() => void setStatus('live')}>
-              <Radio size={15} /> Open the stall (go live)
-            </button>
-          ) : (
-            <button className="btn btn-small" onClick={() => void setStatus('planned')}>
-              Pause sales
+              <Radio size={15} /> Open sales now
             </button>
           )}
           <button
@@ -402,7 +431,7 @@ export function EventDetailPage() {
             <Undo2 size={15} /> Return everything to the store
           </button>
           <button className="btn btn-small" onClick={() => void close()}>
-            Close event
+            End event now
           </button>
         </div>
       )}
@@ -551,6 +580,7 @@ export function EventDetailPage() {
           </ul>
         </div>
       )}
+      {manager && <EventReport eventId={event.id} status={event.status} />}
       {open && <WebsiteMessage event={event} editable={superAdmin} onSaved={() => void load()} />}
       {returning && (
         <ReasonDialog
@@ -822,6 +852,198 @@ function WebsiteMessage({
           <p className="event-strip-preview">{eventLine(preview)}</p>
         </div>
       </div>
+    </section>
+  );
+}
+
+type Report = {
+  event: { name: string; status: string };
+  totals: {
+    piecesTaken: number;
+    piecesSold: number;
+    setsPartSold: number;
+    returned: number;
+    atEvent: number;
+    removed: number;
+    soldPaise: number;
+    costPaise: number;
+    profitPaise: number;
+    bills: number;
+    collectedPaise: number;
+    taxPaise: number;
+  };
+  payments: { method: string; amountPaise: number }[];
+  pieces: {
+    code: string;
+    name: string;
+    brand: string;
+    purchasePricePaise: number | null;
+    stickerPricePaise: number | null;
+    piecesTotal: number;
+    carsSold: number;
+    soldPaise: number | null;
+    costPaise: number | null;
+    profitPaise: number | null;
+    outcome: 'sold' | 'part_sold' | 'returned' | 'at_event' | 'removed';
+    bills: string | null;
+  }[];
+};
+const outcomeWords = {
+  sold: 'Sold',
+  part_sold: 'Some cars sold',
+  returned: 'Back on website',
+  at_event: 'At the event',
+  removed: 'Removed',
+} as const;
+const methodWords: Record<string, string> = {
+  cash: 'Cash',
+  upi: 'UPI',
+  card: 'Card',
+  bank_transfer: 'Bank transfer',
+};
+
+/** The event's report: every piece, what sold and for how much, profit and payments. */
+function EventReport({ eventId, status }: { eventId: string; status: string }) {
+  const ui = useUI();
+  const report = useResource<{ report: Report }>(`/events/${eventId}/report?${status}`);
+  async function downloadPdf() {
+    const response = await fetch(`${apiBase}/events/${eventId}/report.pdf`, {
+      credentials: 'include',
+    });
+    if (!response.ok) return ui.toast('The report could not be downloaded.', true);
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download =
+      (response.headers.get('Content-Disposition') ?? '').match(/filename="(.+)"/)?.[1] ??
+      'event-report.pdf';
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+  async function downloadExcel() {
+    if (!report.data) return;
+    const { default: writeXlsxFile } = await import('write-excel-file/browser');
+    const header = [
+      'SKU',
+      'Product',
+      'Brand',
+      'Set of',
+      'Purchase ₹',
+      'Sticker ₹',
+      'Cars sold',
+      'Sold for ₹',
+      'Profit ₹',
+      'Result',
+      'Bill',
+    ].map((value) => ({ value, fontWeight: 'bold' as const }));
+    const r = (paise: number | null) => (paise === null ? '' : paise / 100);
+    await writeXlsxFile(
+      [
+        header,
+        ...report.data.report.pieces.map((piece) =>
+          [
+            piece.code,
+            piece.name,
+            piece.brand,
+            piece.piecesTotal,
+            r(piece.purchasePricePaise),
+            r(piece.stickerPricePaise),
+            piece.carsSold,
+            r(piece.soldPaise),
+            r(piece.profitPaise),
+            outcomeWords[piece.outcome],
+            piece.bills ?? '',
+          ].map((value) => ({ value })),
+        ),
+      ],
+      { stickyRowsCount: 1 },
+    ).toFile(`${report.data.report.event.name.replace(/[^\w-]+/g, '-')}-report.xlsx`);
+  }
+  if (report.error) return <ErrorPanel error={report.error} retry={report.reload} />;
+  if (!report.data) return null;
+  const { totals, payments, pieces } = report.data.report;
+  return (
+    <section className="panel event-report">
+      <div className="event-report-head">
+        <h2>{status === 'closed' ? 'EVENT REPORT' : 'REPORT SO FAR'}</h2>
+        <div className="cr-actions">
+          <button className="btn btn-primary btn-small" onClick={() => void downloadPdf()}>
+            <Download size={15} /> Download report (PDF)
+          </button>
+          <button
+            className="btn btn-small"
+            onClick={() => void downloadExcel()}
+            disabled={!pieces.length}
+          >
+            <Download size={15} /> Excel
+          </button>
+        </div>
+      </div>
+      <div className="event-report-totals">
+        {(
+          [
+            ['Pieces taken', String(totals.piecesTaken)],
+            ['Sold', String(totals.piecesSold + totals.setsPartSold)],
+            ['Back on website', String(totals.returned)],
+            ['Sales', money(totals.soldPaise)],
+            ['Profit', money(totals.profitPaise)],
+          ] as [string, string][]
+        ).map(([label, value]) => (
+          <div key={label}>
+            <span>{label}</span>
+            <b>{value}</b>
+          </div>
+        ))}
+      </div>
+      <p className="muted">
+        {totals.bills} bill{totals.bills === 1 ? '' : 's'} · collected{' '}
+        {money(totals.collectedPaise)}
+        {payments.length
+          ? ` (${payments.map((p) => `${methodWords[p.method] ?? p.method} ${money(p.amountPaise)}`).join(' + ')})`
+          : ''}
+        . Sales are after discounts and before GST.
+      </p>
+      {pieces.length > 0 && (
+        <div className="table-wrap">
+          <table className="sheet">
+            <thead>
+              <tr>
+                <th>SKU</th>
+                <th>Product</th>
+                <th>Purchase</th>
+                <th>Sold for</th>
+                <th>Profit</th>
+                <th>Result</th>
+                <th>Bill</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pieces.map((piece) => (
+                <tr key={piece.code}>
+                  <td className="mono">{piece.code}</td>
+                  <td>
+                    {piece.name}
+                    {piece.piecesTotal > 1 && <small>Set of {piece.piecesTotal}</small>}
+                  </td>
+                  <td>
+                    {piece.purchasePricePaise === null ? '—' : money(piece.purchasePricePaise)}
+                  </td>
+                  <td>{piece.soldPaise === null ? '—' : money(piece.soldPaise)}</td>
+                  <td className={piece.profitPaise !== null && piece.profitPaise < 0 ? 'red' : ''}>
+                    {piece.profitPaise === null ? '—' : money(piece.profitPaise)}
+                  </td>
+                  <td>
+                    {piece.outcome === 'part_sold'
+                      ? `${piece.carsSold} of ${piece.piecesTotal} cars sold`
+                      : outcomeWords[piece.outcome]}
+                  </td>
+                  <td>{piece.bills ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </section>
   );
 }

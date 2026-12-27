@@ -749,8 +749,8 @@ test.describe('events', () => {
     await page.getByRole('button', { name: 'New event' }).click();
     const dialog = page.getByRole('dialog', { name: 'New event' });
     await dialog.getByLabel('Event name').fill(name);
-    await dialog.getByLabel('First day').fill(today);
-    await dialog.getByLabel('Last day').fill(today);
+    await dialog.getByLabel('Starts').fill(`${today}T00:00`);
+    await dialog.getByLabel('Ends').fill(`${today}T23:59`);
     await dialog.getByRole('button', { name: 'Create event' }).click();
     await page.getByRole('link', { name }).click();
 
@@ -764,16 +764,20 @@ test.describe('events', () => {
     await expect(page.getByText(`At event · ${name}`)).toBeVisible();
 
     await page.goBack();
+    await expect(page.locator('.event-clock')).toContainText('closes by itself');
+    // One comes back by scanning; ending the event returns the rest without scanning.
     await page.getByRole('radio', { name: /Bring back/ }).click();
     const back = page.getByLabel(/Scan items coming back/);
-    for (let index = 0; index < code.available; index += 1) {
-      await back.fill(code.code);
-      await back.press('Enter');
-      await expect(page.locator('.pos-feedback')).toContainText('brought back');
-      await expect(page.locator('.pos-feedback')).toContainText(`${index + 1} in the store`);
-    }
-    await page.getByRole('button', { name: 'Close event' }).click();
+    await back.fill(code.code);
+    await back.press('Enter');
+    await expect(page.locator('.pos-feedback')).toContainText('brought back');
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'End event now' }).click();
     await expect(page.getByText('Closed', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'EVENT REPORT' })).toBeVisible();
+    const report = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download report (PDF)' }).click();
+    expect((await report).suggestedFilename()).toMatch(/^tiny-kars-event-.+\.pdf$/);
     await page.goto(`/product/${product.id}`);
     await expect(page.getByText(`At event · ${name}`)).toHaveCount(0);
   });
@@ -789,8 +793,8 @@ test.describe('events', () => {
     await page.getByRole('button', { name: 'New event' }).click();
     const dialog = page.getByRole('dialog', { name: 'New event' });
     await dialog.getByLabel('Event name').fill(name);
-    await dialog.getByLabel('First day').fill(today);
-    await dialog.getByLabel('Last day').fill(today);
+    await dialog.getByLabel('Starts').fill(`${today}T00:00`);
+    await dialog.getByLabel('Ends').fill(`${today}T23:59`);
     await dialog.getByRole('button', { name: 'Create event' }).click();
     await page.getByRole('link', { name }).click();
     await page.getByLabel('Venue', { exact: true }).fill('HITEX Exhibition Centre');

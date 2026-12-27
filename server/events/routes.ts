@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import { resolveCode } from '../catalogue/codes.js';
+import { registerEventReportRoutes } from './report.js';
 
 function fail(reply: FastifyReply, status: number, code: string, message: string) {
   return reply.code(status).send({ error: { code, message }, requestId: reply.request.id });
@@ -28,6 +29,9 @@ const eventFields = {
   venue: { type: 'string', maxLength: 200 },
   startsOn: { type: 'string', format: 'date' },
   endsOn: { type: 'string', format: 'date' },
+  // Start and end in India time, as a date-time picker gives them: 2026-12-27T10:00.
+  startsAt: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}$' },
+  endsAt: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}$' },
   homeMessage: { type: 'string', maxLength: 300 },
   showMessage: { type: 'boolean' },
   stall: { type: 'string', maxLength: 80 },
@@ -38,8 +42,10 @@ const eventFields = {
 type EventBody = {
   name: string;
   venue?: string;
-  startsOn: string;
-  endsOn: string;
+  startsOn?: string;
+  endsOn?: string;
+  startsAt?: string;
+  endsAt?: string;
   homeMessage?: string;
   showMessage?: boolean;
   stall?: string;
@@ -78,6 +84,9 @@ function exposeEvent(row: Record<string, unknown>) {
     venue: row.venue,
     startsOn: day(row.starts_on),
     endsOn: day(row.ends_on),
+    startsAt: row.starts_local,
+    endsAt: row.ends_local,
+    autoClosed: row.auto_closed ?? false,
     status: row.status,
     homeMessage: row.home_message,
     showMessage: row.show_message,
@@ -92,6 +101,8 @@ function exposeEvent(row: Record<string, unknown>) {
   };
 }
 const eventSelect = `SELECT e.*,
+    to_char(e.starts_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD"T"HH24:MI') AS starts_local,
+    to_char(e.ends_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD"T"HH24:MI') AS ends_local,
     COALESCE((SELECT sum(quantity) FROM event_stock s WHERE s.event_id=e.id),0) AS at_stall,
     COALESCE((SELECT sum(CASE m.kind WHEN 'sold' THEN quantity ELSE -quantity END) FROM event_movements m WHERE m.event_id=e.id AND m.kind IN ('sold','returned')),0) AS sold
    FROM events e`;
@@ -232,7 +243,130 @@ async function moveOne(
   };
 }
 
+/**
+ * Puts everything still at an event back in the store, so it is on the website again, without
+ * scanning each piece. Used at the end of an event (by the clock or by hand) and by "return all".
+ */
+async function returnAllStock(
+  client: PoolClient,
+  input: {
+    eventId: string;
+    eventName: string;
+    reason: string;
+    actorId: string | null;
+    batch: string;
+  },
+) {
+  const stock = await client.query<{ product_id: string; quantity: number }>(
+    `SELECT s.product_id,s.quantity FROM event_stock s
+       JOIN catalogue_products p ON p.id=s.product_id
+      WHERE s.event_id=$1 AND s.quantity>0 ORDER BY s.product_id FOR UPDATE OF p, s`,
+    [input.eventId],
+  );
+  let total = 0;
+  for (const row of stock.rows) {
+    const store = await client.query<{ available: number }>(
+      'UPDATE catalogue_products SET available=available+$2,updated_at=now() WHERE id=$1 RETURNING available',
+      [row.product_id, row.quantity],
+    );
+    await client.query('UPDATE event_stock SET quantity=0 WHERE event_id=$1 AND product_id=$2', [
+      input.eventId,
+      row.product_id,
+    ]);
+    await client.query(
+      "UPDATE inventory_units SET event_id=NULL WHERE event_id=$1 AND product_id=$2 AND state='available'",
+      [input.eventId, row.product_id],
+    );
+    await client.query(
+      `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
+       VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        randomUUID(),
+        row.product_id,
+        row.quantity,
+        store.rows[0].available,
+        `Back from event: ${input.eventName}. ${input.reason}`.slice(0, 500),
+        `return-all:${input.batch}:${row.product_id}:store`,
+        input.actorId,
+      ],
+    );
+    await client.query(
+      `INSERT INTO event_movements(id,event_id,product_id,kind,quantity,reason,source_key,actor_id)
+       VALUES($1,$2,$3,'back',$4,$5,$6,$7)`,
+      [
+        randomUUID(),
+        input.eventId,
+        row.product_id,
+        row.quantity,
+        input.reason,
+        `return-all:${input.batch}:${row.product_id}`,
+        input.actorId,
+      ],
+    );
+    total += row.quantity;
+  }
+  return total;
+}
+
+/** Ends an event: unsold pieces go back on the website and the shop message comes down. */
+async function endEvent(
+  client: PoolClient,
+  event: { id: string; name: string },
+  actorId: string | null,
+) {
+  const returned = await returnAllStock(client, {
+    eventId: event.id,
+    eventName: event.name,
+    reason: actorId ? 'Event ended' : 'Event ended at its end time',
+    actorId,
+    batch: `end-${event.id}`,
+  });
+  await client.query(
+    `UPDATE events SET status='closed',closed_at=now(),closed_by=$2,auto_closed=$3,show_message=false,
+       version=version+1 WHERE id=$1`,
+    [event.id, actorId, actorId === null],
+  );
+  return returned;
+}
+
+/**
+ * The event clock, run every few seconds by the server: events go live at their start time and
+ * close at their end time. Each event is handled once even with several servers running.
+ */
+export async function runEventClock(pool: Pool) {
+  await pool.query(
+    `UPDATE events SET status='live',version=version+1
+      WHERE status='planned' AND starts_at<=now() AND ends_at>now()`,
+  );
+  const due = await pool.query<{ id: string }>(
+    "SELECT id FROM events WHERE status<>'closed' AND ends_at<=now() ORDER BY ends_at LIMIT 20",
+  );
+  let closed = 0;
+  for (const { id } of due.rows) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const event = await client.query<{ id: string; name: string }>(
+        "SELECT id,name FROM events WHERE id=$1 AND status<>'closed' AND ends_at<=now() FOR UPDATE SKIP LOCKED",
+        [id],
+      );
+      if (event.rowCount) {
+        await endEvent(client, event.rows[0], null);
+        closed += 1;
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  return closed;
+}
+
 export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth: IdentityConfig) {
+  registerEventReportRoutes(app, pool, auth);
   const transaction = async <T>(work: (client: PoolClient) => Promise<T>) => {
     const client = await pool.connect();
     try {
@@ -268,7 +402,8 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
         body: {
           type: 'object',
           additionalProperties: false,
-          required: ['name', 'startsOn', 'endsOn'],
+          required: ['name'],
+          anyOf: [{ required: ['startsAt', 'endsAt'] }, { required: ['startsOn', 'endsOn'] }],
           properties: eventFields,
         },
       },
@@ -277,21 +412,27 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
       const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
       if (!session) return reply;
       const b = request.body;
-      if (b.endsOn < b.startsOn)
-        return fail(reply, 400, 'EVENT_DATES', 'The event cannot end before it starts.');
+      // Days without times run from the start of the first day to the end of the last.
+      const startsAt = b.startsAt ?? `${b.startsOn}T00:00`;
+      const endsAt = b.endsAt ?? `${b.endsOn}T23:59`;
+      if (endsAt <= startsAt)
+        return fail(reply, 400, 'EVENT_DATES', 'The event must end after it starts.');
       if (session.user.role !== 'super_admin' && touchesAnnouncement(b))
         return fail(reply, 403, 'FORBIDDEN', 'Only the super admin sets the website message.');
       const id = randomUUID();
       await pool.query(
-        `INSERT INTO events(id,name,venue,starts_on,ends_on,home_message,show_message,stall,map_url,
-           timings,highlight,created_by)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        // An event whose start time has already come is selling from the moment it is made.
+        `INSERT INTO events(id,name,venue,starts_at,ends_at,home_message,show_message,stall,map_url,
+           timings,highlight,created_by,status)
+         VALUES($1,$2,$3,$4::timestamp AT TIME ZONE 'Asia/Kolkata',$5::timestamp AT TIME ZONE 'Asia/Kolkata',
+           $6,$7,$8,$9,$10,$11,$12,
+           CASE WHEN $4::timestamp AT TIME ZONE 'Asia/Kolkata'<=now() THEN 'live' ELSE 'planned' END)`,
         [
           id,
           b.name.trim(),
           b.venue?.trim() ?? '',
-          b.startsOn,
-          b.endsOn,
+          startsAt,
+          endsAt,
           b.homeMessage?.trim() ?? '',
           b.showMessage ?? false,
           b.stall?.trim() ?? '',
@@ -335,8 +476,8 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
       const columns: Record<string, string> = {
         name: 'name',
         venue: 'venue',
-        startsOn: 'starts_on',
-        endsOn: 'ends_on',
+        startsAt: 'starts_at',
+        endsAt: 'ends_at',
         homeMessage: 'home_message',
         showMessage: 'show_message',
         stall: 'stall',
@@ -347,21 +488,31 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
       };
       if (session.user.role !== 'super_admin' && touchesAnnouncement(b))
         return fail(reply, 403, 'FORBIDDEN', 'Only the super admin sets the website message.');
-      if (b.startsOn || b.endsOn) {
-        const current = await pool.query<{ starts_on: Date; ends_on: Date }>(
-          'SELECT starts_on,ends_on FROM events WHERE id=$1',
+      // Days without times mean the whole day; the end must stay after the start.
+      const { startsOn, endsOn, ...timed } = b;
+      if (startsOn && !timed.startsAt) timed.startsAt = `${startsOn}T00:00`;
+      if (endsOn && !timed.endsAt) timed.endsAt = `${endsOn}T23:59`;
+      if (timed.startsAt || timed.endsAt) {
+        const current = await pool.query<{ starts_local: string; ends_local: string }>(
+          `SELECT to_char(starts_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD"T"HH24:MI') AS starts_local,
+                  to_char(ends_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD"T"HH24:MI') AS ends_local
+             FROM events WHERE id=$1`,
           [request.params.id],
         );
         if (!current.rowCount) return fail(reply, 404, 'EVENT_NOT_FOUND', 'Event not found.');
-        const starts = b.startsOn ?? day(current.rows[0].starts_on);
-        const ends = b.endsOn ?? day(current.rows[0].ends_on);
-        if (ends < starts)
-          return fail(reply, 400, 'EVENT_DATES', 'The event cannot end before it starts.');
+        const starts = timed.startsAt ?? current.rows[0].starts_local;
+        const ends = timed.endsAt ?? current.rows[0].ends_local;
+        if (ends <= starts)
+          return fail(reply, 400, 'EVENT_DATES', 'The event must end after it starts.');
       }
-      const entries = Object.entries(b).filter(([key]) => key in columns);
+      const entries = Object.entries(timed).filter(([key]) => key in columns);
       const values = entries.map(([, value]) => (typeof value === 'string' ? value.trim() : value));
+      const setter = (key: string, index: number) =>
+        key === 'startsAt' || key === 'endsAt'
+          ? `${columns[key]}=$${index + 3}::timestamp AT TIME ZONE 'Asia/Kolkata'`
+          : `${columns[key]}=$${index + 3}`;
       const updated = await pool.query(
-        `UPDATE events SET ${entries.map(([key], index) => `${columns[key]}=$${index + 3}`).join(',')},
+        `UPDATE events SET ${entries.map(([key], index) => setter(key, index)).join(',')},
             version=version+1
           WHERE id=$1 AND version=$2 AND status<>'closed'
           RETURNING id`,
@@ -520,58 +671,13 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
           [request.params.id],
         );
         if (!event.rowCount) throw new EventFailure(409, 'EVENT_CLOSED', 'This event is closed.');
-        const stock = await client.query<{ product_id: string; quantity: number }>(
-          `SELECT s.product_id,s.quantity FROM event_stock s
-             JOIN catalogue_products p ON p.id=s.product_id
-            WHERE s.event_id=$1 AND s.quantity>0 ORDER BY s.product_id FOR UPDATE OF p, s`,
-          [request.params.id],
-        );
-        let total = 0;
-        for (const row of stock.rows) {
-          const store = await client.query<{ available: number }>(
-            'UPDATE catalogue_products SET available=available+$2,updated_at=now() WHERE id=$1 RETURNING available',
-            [row.product_id, row.quantity],
-          );
-          await client.query(
-            'UPDATE event_stock SET quantity=0 WHERE event_id=$1 AND product_id=$2',
-            [request.params.id, row.product_id],
-          );
-          await client.query(
-            "UPDATE inventory_units SET event_id=NULL WHERE event_id=$1 AND product_id=$2 AND state='available'",
-            [request.params.id, row.product_id],
-          );
-          await client.query(
-            `INSERT INTO inventory_movements(id,product_id,delta,after_available,reason,source_key,actor_id)
-             VALUES($1,$2,$3,$4,$5,$6,$7)`,
-            [
-              randomUUID(),
-              row.product_id,
-              row.quantity,
-              store.rows[0].available,
-              `Back from event without scanning: ${event.rows[0].name}. ${request.body.reason.trim()}`.slice(
-                0,
-                500,
-              ),
-              `return-all:${batch}:${row.product_id}:store`,
-              session.user.id,
-            ],
-          );
-          await client.query(
-            `INSERT INTO event_movements(id,event_id,product_id,kind,quantity,reason,source_key,actor_id)
-             VALUES($1,$2,$3,'back',$4,$5,$6,$7)`,
-            [
-              randomUUID(),
-              request.params.id,
-              row.product_id,
-              row.quantity,
-              request.body.reason.trim(),
-              `return-all:${batch}:${row.product_id}`,
-              session.user.id,
-            ],
-          );
-          total += row.quantity;
-        }
-        return total;
+        return returnAllStock(client, {
+          eventId: request.params.id,
+          eventName: event.rows[0].name,
+          reason: request.body.reason.trim(),
+          actorId: session.user.id,
+          batch,
+        });
       }).catch((error) => respondFailure(reply, error));
       if (typeof returned !== 'number') return returned;
       return { returned };
@@ -649,28 +755,16 @@ export async function registerEventRoutes(app: FastifyInstance, pool: Pool, auth
     async (request, reply) => {
       const session = await requireIdentityRole(pool, request, reply, auth, [...managers]);
       if (!session) return reply;
+      // Ending by hand works like the clock: whatever is still at the stall goes back on sale.
       const result = await transaction(async (client) => {
-        const event = await client.query(
-          "SELECT 1 FROM events WHERE id=$1 AND status<>'closed' FOR UPDATE",
+        const event = await client.query<{ id: string; name: string }>(
+          "SELECT id,name FROM events WHERE id=$1 AND status<>'closed' FOR UPDATE",
           [request.params.id],
         );
         if (!event.rowCount)
           throw new EventFailure(409, 'EVENT_CLOSED', 'This event is already closed.');
-        const left = await client.query<{ n: number }>(
-          'SELECT COALESCE(sum(quantity),0)::int AS n FROM event_stock WHERE event_id=$1',
-          [request.params.id],
-        );
-        if (left.rows[0].n > 0)
-          throw new EventFailure(
-            409,
-            'EVENT_STOCK_LEFT',
-            `${left.rows[0].n} items are still at the event. Scan them back, return them, or write them off first.`,
-          );
-        await client.query(
-          "UPDATE events SET status='closed',closed_at=now(),closed_by=$2,show_message=false,version=version+1 WHERE id=$1",
-          [request.params.id, session.user.id],
-        );
-        return { closed: true };
+        const returned = await endEvent(client, event.rows[0], session.user.id);
+        return { closed: true, returned };
       }).catch((error) => respondFailure(reply, error));
       return result;
     },

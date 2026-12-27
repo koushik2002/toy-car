@@ -1746,3 +1746,46 @@
 .table-wrap:has(> table.sheet) {
   contain: layout paint;
 }
+
+/* Event clock note and report. */
+.event-clock {
+  margin: 0 0 16px;
+}
+.event-report {
+  margin-top: 20px;
+}
+.event-report-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.event-report-totals {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+.event-report-totals div {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.event-report-totals span {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+}
+.event-report-totals b {
+  font-size: 20px;
+}
+.event-report td small {
+  display: block;
+  color: var(--muted);
+}
+@media (max-width: 768px) {
+  .event-report-totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { IdentityConfig } from '../identity/routes.js';
 import { requireIdentityRole } from '../identity/routes.js';
 import type { ServerConfig } from '../config.js';
+import { PdfWriter, rupees } from '../pdf.js';
 
 /** Request to issue an invoice (online order or counter/event sale). */
 type IssueBody = {
@@ -377,6 +378,103 @@ export async function priceCoupon(
   return discountPaise > 0 ? { id: v.id, code: v.code, discountPaise } : null;
 }
 
+/** The bill as a PDF to download or send: the same rows and totals as the printed bill. */
+export async function invoicePdf(invoice: Record<string, unknown>) {
+  const settings = invoice.settings_snapshot as Record<string, unknown>;
+  const items = invoice.items as Record<string, unknown>[];
+  const tenders =
+    (invoice.payments as { method: string; amount_paise: number }[] | undefined) ?? [];
+  const words: Record<string, string> = {
+    cash: 'Cash',
+    upi: 'UPI',
+    card: 'Card',
+    bank_transfer: 'Bank transfer',
+    online: 'Paid online',
+    test: 'Test payment',
+  };
+  const pdf = await PdfWriter.create(
+    String(invoice.invoice_number),
+    `${settings.legalName} · ${invoice.invoice_number}`,
+  );
+  pdf.heading(String(settings.legalName ?? 'Tiny Kars'), 18);
+  pdf.text(settings.gstin ? `GSTIN: ${settings.gstin}` : 'GST not registered');
+  pdf.text(`${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}  ${invoice.invoice_number}`, {
+    bold: true,
+    size: 12,
+  });
+  pdf.text(
+    new Date(String(invoice.created_at)).toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }),
+    { gap: 10 },
+  );
+  pdf.text('BILL TO', { size: 8 });
+  pdf.text(String(invoice.customer_name), { bold: true, size: 11 });
+  const contact = [invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · ');
+  if (invoice.customer_address) pdf.text(String(invoice.customer_address));
+  if (contact) pdf.text(contact);
+  pdf.space(8);
+  pdf.table(
+    [
+      { title: 'Sl no', width: 34 },
+      { title: 'SKU', width: 60 },
+      { title: 'Product name', width: 190 },
+      { title: 'Qty', width: 32, align: 'right' },
+      { title: 'Price', width: 70, align: 'right' },
+      { title: 'Disc', width: 60, align: 'right' },
+      { title: 'Net price', width: 74, align: 'right' },
+    ],
+    items.map((item, index) => [
+      String(index + 1),
+      item.sku && item.sku !== 'CUSTOM' ? String(item.sku) : '-',
+      String(item.name),
+      String(item.quantity),
+      rupees(Number(item.unit_price_paise)),
+      Number(item.discount_paise) ? `-${rupees(Number(item.discount_paise))}` : '-',
+      rupees(Number(item.line_total_paise) - Number(item.discount_paise || 0)),
+    ]),
+  );
+  pdf.space(8);
+  pdf.pairs(
+    [
+      ['Total', rupees(Number(invoice.subtotal_paise))],
+      ...(Number(invoice.discount_paise)
+        ? ([
+            [
+              invoice.coupon_code ? `Discount (incl. coupon ${invoice.coupon_code})` : 'Discount',
+              `-${rupees(Number(invoice.discount_paise))}`,
+            ],
+          ] as [string, string][])
+        : []),
+      ...(Number(invoice.shipping_paise)
+        ? ([['Shipping', rupees(Number(invoice.shipping_paise))]] as [string, string][])
+        : []),
+      ...(Number(invoice.tax_paise)
+        ? ([['GST', rupees(Number(invoice.tax_paise))]] as [string, string][])
+        : []),
+      ['Grand total', rupees(Number(invoice.total_paise))],
+    ],
+    { boldLast: true },
+  );
+  pdf.space(6);
+  pdf.text(
+    `Paid by ${
+      tenders.length
+        ? tenders
+            .map(
+              (tender) => `${words[tender.method] ?? tender.method} ${rupees(tender.amount_paise)}`,
+            )
+            .join(' + ')
+        : (words[String(invoice.payment_method)] ?? String(invoice.payment_method))
+    }`,
+  );
+  if (invoice.note) pdf.text(String(invoice.note), { gap: 8 });
+  pdf.text('Thank you for collecting with Tiny Kars.', { size: 9 });
+  return pdf.save();
+}
+
 async function sellerOwnsInvoice(pool: Pool, invoiceId: string, sellerId: string) {
   const result = await pool.query(
     `SELECT 1 FROM billing_invoices
@@ -697,6 +795,35 @@ export async function registerBillingRoutes(
       return reply
         .header('Cache-Control', 'no-store')
         .send({ invoice, canEdit: !blocked, editBlockedReason: blocked?.message ?? null });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/billing/invoices/:id/pdf',
+    { schema: { tags: ['Billing'], params: idParams } },
+    async (request, reply) => {
+      const session = await requireIdentityRole(pool, request, reply, auth, [
+        'seller',
+        'admin',
+        'super_admin',
+      ]);
+      if (!session) return reply;
+      if (
+        session.user.role === 'seller' &&
+        !(await sellerOwnsInvoice(pool, request.params.id, session.user.id))
+      )
+        return fail(reply, 404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+      const invoice = await invoiceDetail(pool, request.params.id);
+      if (!invoice) return fail(reply, 404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+      const filename = String((invoice as Record<string, unknown>).invoice_number).replace(
+        /[^A-Za-z0-9-]/g,
+        '_',
+      );
+      return reply
+        .header('Content-Type', 'application/pdf')
+        .header('Cache-Control', 'private, no-store')
+        .header('Content-Disposition', `attachment; filename="${filename}.pdf"`)
+        .send(await invoicePdf(invoice as Record<string, unknown>));
     },
   );
 

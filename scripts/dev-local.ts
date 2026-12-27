@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import pg from 'pg';
 import { createApp } from '../server/app.js';
+import { runEventClock } from '../server/events/routes.js';
 import { readConfig } from '../server/config.js';
 import { migrate } from '../server/migrate.js';
 import { localReviewAccounts, localReviewPassword } from './local-review-accounts.js';
@@ -146,6 +147,11 @@ const config = readConfig({
 });
 const app = await createApp(pool, config);
 await app.listen({ host: '127.0.0.1', port: apiPort });
+// Events go live at their start time and close (unsold pieces back online) at their end.
+const eventClock = setInterval(() => {
+  void runEventClock(pool).catch((error) => app.log.error({ err: error }, 'Event clock failed'));
+}, 15000);
+eventClock.unref();
 
 const vite = spawn(
   process.execPath,
