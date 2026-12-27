@@ -4,12 +4,12 @@
 // (`coerceTypes: 'array'`), defaults are filled in, and the first error is reported.
 
 export type Schema = {
-  type?: string | string[];
-  properties?: Record<string, Schema>;
-  required?: string[];
+  type?: string | readonly string[];
+  properties?: { readonly [key: string]: Schema };
+  required?: readonly string[];
   additionalProperties?: boolean | Schema;
   items?: Schema;
-  enum?: unknown[];
+  enum?: readonly unknown[];
   const?: unknown;
   pattern?: string;
   format?: string;
@@ -24,9 +24,9 @@ export type Schema = {
   uniqueItems?: boolean;
   minProperties?: number;
   maxProperties?: number;
-  anyOf?: Schema[];
-  oneOf?: Schema[];
-  allOf?: Schema[];
+  anyOf?: readonly Schema[];
+  oneOf?: readonly Schema[];
+  allOf?: readonly Schema[];
   nullable?: boolean;
   default?: unknown;
   [key: string]: unknown;

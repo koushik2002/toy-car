@@ -1,19 +1,20 @@
 // Identity, sessions, team roles and email outbox (D1)
 // Ported from server/integration.test.ts (PostgreSQL) to run against a local D1 database in
 // Miniflare. Each file gets a fresh database with every migration applied.
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createApp } from './app.js';
-import { decryptPayload, hashToken } from './identity/security.js';
+import { createHttpApp } from './http/framework.js';
+import { registerIdentityRoutes } from './identity/routes.js';
+import { registerPrivilegedIdentityRoutes } from './identity/privileged.js';
+import { registerAuditRoutes } from './identity/audit.js';
+import { decryptPayload } from './identity/security.js';
 import { hashPassword } from './identity/passwords.js';
 import { pruneIdentity, sendPendingEmails } from './notifications/worker.js';
 import type { ServerConfig } from './config.js';
-import type { Db } from './db/d1.js';
-import { r2BindingStore, type R2BucketLike } from './platform/files.js';
+import { NOW, type Db } from './db/d1.js';
+import { splitStatements } from './db/migrations.js';
+import { buildProvisionSql, sqlLiteral } from './identity/provision-admin.js';
 import { createTestDatabase } from './test-support/d1.js';
-import { registerRazorpayWebhook } from './commerce/webhook.js';
-import { sendOrderConfirmations } from './commerce/notification-worker.js';
-import { expirePendingCheckouts } from './commerce/checkout.js';
 
 // D1 serialises writes but requests still interleave, so these run truly at the same time.
 const simultaneously = <T>(tasks: (() => Promise<T>)[]): Promise<T[]> =>
@@ -30,14 +31,20 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
   };
   let harness: Awaited<ReturnType<typeof createTestDatabase>>;
   let pool: Db;
-  let app: Awaited<ReturnType<typeof createApp>>;
+  let app: ReturnType<typeof createHttpApp>;
   const origin = { origin: config.allowedOrigins[0] };
   const email = `buyer-${randomUUID()}@example.com`;
 
   beforeAll(async () => {
     harness = await createTestDatabase();
     pool = harness.db;
-    app = await createApp(pool, config, { files: r2BindingStore(harness.env.FILES as R2BucketLike) });
+    // Only this area's routes, wired exactly as server/app.ts wires them, so these tests do not
+    // depend on other areas' modules.
+    app = createHttpApp({ allowedOrigins: config.allowedOrigins });
+    const identity = { ...config, emailPasswordEnabled: true };
+    await registerIdentityRoutes(app.instance, pool, identity);
+    await registerPrivilegedIdentityRoutes(app.instance, pool, identity);
+    await registerAuditRoutes(app.instance, pool, identity);
   }, 60000);
   afterAll(async () => {
     await app?.close();
@@ -227,10 +234,10 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
       decryptPayload(result.rows[0].encrypted_payload, config.outboxEncryptionKey).url,
     );
     const token = new URLSearchParams(link.hash.slice(1)).get('token');
-    await pool.query(
-      "UPDATE identity_tokens SET expires_at=now()-interval '1 second' WHERE token_hash=$1",
-      [result.rows[0].token_hash],
-    );
+    await pool.query('UPDATE identity_tokens SET expires_at=$2 WHERE token_hash=$1', [
+      result.rows[0].token_hash,
+      new Date(Date.now() - 1000).toISOString(),
+    ]);
     expect(
       (
         await app.inject({
@@ -242,7 +249,7 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
       ).statusCode,
     ).toBe(400);
     await pool.query(
-      "UPDATE identity_users SET email_verified_at=now(),role='admin' WHERE email=$1",
+      `UPDATE identity_users SET email_verified_at=${NOW},role='admin' WHERE email=$1`,
       [another],
     );
     expect(
@@ -261,10 +268,10 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
     const adminEmail = `admin-${randomUUID()}@example.com`;
     const password = 'a long administrator password 123';
     const id = randomUUID();
-    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    const hash = await hashPassword(password);
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-      VALUES ($1,'Test Admin',$2,$3,'admin',now())`,
+      VALUES ($1,'Test Admin',$2,$3,'admin',${NOW})`,
       [id, adminEmail, hash],
     );
     expect(
@@ -302,10 +309,10 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
     const candidateEmail = `staff-${randomUUID()}@example.com`;
     const candidateId = randomUUID();
     const password = 'a long role test password 123';
-    const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
+    const passwordHash = await hashPassword(password);
     await pool.query(
       `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
-      VALUES($1,'Owner',$2,$3,'super_admin',now()),($4,'Staff Candidate',$5,$3,'customer',now())`,
+      VALUES($1,'Owner',$2,$3,'super_admin',${NOW}),($4,'Staff Candidate',$5,$3,'customer',${NOW})`,
       [adminId, adminEmail, passwordHash, candidateId, candidateEmail],
     );
     const adminLogin = await app.inject({
@@ -461,7 +468,7 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
       last_error: 'provider_http_503',
     });
     expect(failed.rows[0].encrypted_payload).not.toBe('');
-    await pool.query('UPDATE identity_outbox SET available_at=now() WHERE id=$1', [id]);
+    await pool.query(`UPDATE identity_outbox SET available_at=${NOW} WHERE id=$1`, [id]);
     expect(await sendPendingEmails(pool, config)).toBe(1);
     expect(keys).toEqual([id, id]);
     const sent = await pool.query<{ status: string; encrypted_payload: string }>(
@@ -476,13 +483,13 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
     const key = randomBytes(32).toString('hex');
     await pool.query(
       `INSERT INTO identity_outbox(id,event_key,kind,encrypted_payload,created_at)
-      VALUES ($1,$2,'verify_email','encrypted-old-link',now()-interval '8 days')`,
-      [id, `old:${id}`],
+      VALUES ($1,$2,'verify_email','encrypted-old-link',$3)`,
+      [id, `old:${id}`, new Date(Date.now() - 8 * 86400000).toISOString()],
     );
     await pool.query(
       `INSERT INTO identity_throttle(key_hash,window_start)
-      VALUES ($1,now()-interval '2 days')`,
-      [key],
+      VALUES ($1,$2)`,
+      [key, new Date(Date.now() - 2 * 86400000).toISOString()],
     );
     await pruneIdentity(pool);
     const old = await pool.query<{ status: string; encrypted_payload: string }>(
@@ -492,6 +499,248 @@ describe('Identity, sessions, team roles and email outbox (D1)', () => {
     expect(old.rows[0]).toEqual({ status: 'failed', encrypted_payload: '' });
     expect(
       (await pool.query('SELECT 1 FROM identity_throttle WHERE key_hash=$1', [key])).rowCount,
+    ).toBe(0);
+  });
+  it('creates one account when the same email registers several times at once', async () => {
+    const racer = `race-${randomUUID()}@example.com`;
+    const responses = await simultaneously(
+      ['Racer One', 'Racer Two', 'Racer Three'].map(
+        (name) => () =>
+          app.inject({
+            method: 'POST',
+            url: '/api/auth/register',
+            headers: origin,
+            payload: { name, email: racer, password: 'a long racing password 123' },
+          }),
+      ),
+    );
+    expect(responses.map((response) => response.statusCode)).toEqual([202, 202, 202]);
+    const users = await pool.query<{ id: string }>('SELECT id FROM identity_users WHERE email=$1', [
+      racer,
+    ]);
+    expect(users.rows).toHaveLength(1);
+    // The losing registrations rolled back completely: no orphan link, email or audit entry.
+    const userId = users.rows[0].id;
+    expect(
+      (await pool.query('SELECT 1 FROM identity_tokens WHERE user_id=$1', [userId])).rows,
+    ).toHaveLength(1);
+    expect(
+      (
+        await pool.query(
+          `SELECT 1 FROM identity_outbox o JOIN identity_tokens t
+           ON o.event_key=t.purpose || ':' || t.token_hash WHERE t.user_id=$1`,
+          [userId],
+        )
+      ).rows,
+    ).toHaveLength(1);
+    expect(
+      (
+        await pool.query(
+          "SELECT 1 FROM identity_audit_log WHERE entity_id=$1 AND action='account.registered'",
+          [userId],
+        )
+      ).rows,
+    ).toHaveLength(1);
+  });
+
+  it('verifies an email once when the link is opened twice at the same moment', async () => {
+    const clicker = `click-${randomUUID()}@example.com`;
+    await app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      headers: origin,
+      payload: { name: 'Clicker', email: clicker, password: 'a long clicking password 123' },
+    });
+    const mail = await pool.query<{ encrypted_payload: string }>(
+      `SELECT o.encrypted_payload FROM identity_outbox o
+       JOIN identity_tokens t ON o.event_key=t.purpose || ':' || t.token_hash
+       JOIN identity_users u ON u.id=t.user_id WHERE u.email=$1`,
+      [clicker],
+    );
+    const link = new URL(
+      decryptPayload(mail.rows[0].encrypted_payload, config.outboxEncryptionKey).url,
+    );
+    const token = new URLSearchParams(link.hash.slice(1)).get('token');
+    const responses = await simultaneously(
+      [1, 2].map(
+        () => () =>
+          app.inject({
+            method: 'POST',
+            url: '/api/auth/verify-email',
+            headers: origin,
+            payload: { token },
+          }),
+      ),
+    );
+    expect(responses.map((response) => response.statusCode).sort()).toEqual([200, 400]);
+    expect(
+      (
+        await pool.query(
+          `SELECT 1 FROM identity_audit_log a JOIN identity_users u ON u.id=a.entity_id
+           WHERE u.email=$1 AND a.action='account.email_verified'`,
+          [clicker],
+        )
+      ).rows,
+    ).toHaveLength(1);
+  });
+
+  it('sends each email once when two outbox runs overlap', async () => {
+    // Clear anything earlier tests left pending so this run only sees its own mail.
+    await pool.query(
+      "UPDATE identity_outbox SET status='failed',encrypted_payload='' WHERE status IN ('pending','processing')",
+    );
+    const recipients = [1, 2, 3].map((n) => `overlap-${n}-${randomUUID()}@example.com`);
+    for (const to of recipients)
+      await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        headers: origin,
+        payload: { name: 'Overlap', email: to, password: 'a long overlap password 123' },
+      });
+    const keys: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, options: RequestInit) => {
+        keys.push(new Headers(options.headers).get('Idempotency-Key') || '');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return new Response(JSON.stringify({ id: `email_${keys.length}` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+    const claimed = await simultaneously([
+      () => sendPendingEmails(pool, config),
+      () => sendPendingEmails(pool, config),
+      () => sendPendingEmails(pool, config),
+    ]);
+    expect(claimed.reduce((sum, count) => sum + count, 0)).toBe(3);
+    expect(keys).toHaveLength(3);
+    expect(new Set(keys).size).toBe(3);
+    const rows = await pool.query<{ status: string; attempts: number }>(
+      `SELECT o.status,o.attempts FROM identity_outbox o
+       JOIN identity_tokens t ON o.event_key=t.purpose || ':' || t.token_hash
+       JOIN identity_users u ON u.id=t.user_id WHERE u.email IN (SELECT value FROM json_each($1))`,
+      [recipients],
+    );
+    expect(rows.rows).toEqual([
+      { status: 'sent', attempts: 1 },
+      { status: 'sent', attempts: 1 },
+      { status: 'sent', attempts: 1 },
+    ]);
+    // A later run finds nothing left to send.
+    expect(await sendPendingEmails(pool, config)).toBe(0);
+    expect(keys).toHaveLength(3);
+  });
+
+  it('provisions a super admin from the private SQL file and resets it safely', async () => {
+    const ownerEmail = `Owner.${randomUUID()}@Example.com`;
+    const lower = ownerEmail.toLowerCase();
+    const apply = async (password: string) => {
+      const script = buildProvisionSql({
+        email: ownerEmail,
+        passwordHash: await hashPassword(password),
+      });
+      expect(script).not.toContain(password);
+      expect(script).not.toMatch(/\?\d/); // parameterless: wrangler executes the file as text
+      for (const statement of splitStatements(script)) await pool.query(statement);
+    };
+    await apply('first owner password 123');
+    const created = await pool.query<{
+      role: string;
+      email_verified_at: string | null;
+      auth_version: number;
+    }>('SELECT role,email_verified_at,auth_version FROM identity_users WHERE email=$1', [lower]);
+    expect(created.rows[0]).toMatchObject({ role: 'super_admin', auth_version: 1 });
+    expect(created.rows[0].email_verified_at).toBeTruthy();
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: origin,
+      payload: { email: lower, password: 'first owner password 123' },
+    });
+    expect(login.statusCode).toBe(200);
+    expect(login.json().user.role).toBe('super_admin');
+    const cookie = String(login.headers['set-cookie']).split(';')[0];
+
+    // Running it again resets the password and signs the old session out.
+    await apply('second owner password 456');
+    const updated = await pool.query<{ auth_version: number }>(
+      'SELECT auth_version FROM identity_users WHERE email=$1',
+      [lower],
+    );
+    expect(updated.rows).toHaveLength(1);
+    expect(updated.rows[0].auth_version).toBe(2);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/auth/me', headers: { cookie } })).json().user,
+    ).toBeNull();
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          headers: origin,
+          payload: { email: lower, password: 'first owner password 123' },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          headers: origin,
+          payload: { email: lower, password: 'second owner password 456' },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await pool.query(
+          "SELECT 1 FROM identity_audit_log a JOIN identity_users u ON u.id=a.entity_id WHERE u.email=$1 AND a.action='super_admin.provisioned'",
+          [lower],
+        )
+      ).rows,
+    ).toHaveLength(2);
+    expect(sqlLiteral("o'brien@example.com")).toBe("'o''brien@example.com'");
+  });
+  it('lists audit entries for admins with case-insensitive search and parsed metadata', async () => {
+    const adminEmail = `auditor-${randomUUID()}@example.com`;
+    const password = 'a long auditor password 123';
+    await pool.query(
+      `INSERT INTO identity_users(id,name,email,password_hash,role,email_verified_at)
+      VALUES ($1,'Auditor',$2,$3,'admin',${NOW})`,
+      [randomUUID(), adminEmail, await hashPassword(password)],
+    );
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: origin,
+      payload: { email: adminEmail, password },
+    });
+    const cookie = String(login.headers['set-cookie']).split(';')[0];
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/admin/audit-logs?q=ROLE_CHANGED&limit=5',
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.total).toBeGreaterThan(0);
+    expect(body.items[0]).toMatchObject({
+      action: 'user.role_changed',
+      metadata: { from: 'customer', to: 'staff' },
+      actor: { role: 'super_admin' },
+    });
+    // Wildcards in the search box are matched literally.
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: '/api/admin/audit-logs?q=%25%25',
+          headers: { cookie },
+        })
+      ).json().total,
     ).toBe(0);
   });
 });
