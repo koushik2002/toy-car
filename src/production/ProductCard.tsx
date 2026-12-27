@@ -79,7 +79,7 @@ export function ProductCard({ product }: { product: CatalogueProduct }) {
           {product.name}
         </Link>
         <p className="product-series">
-          {product.series} <span>·</span> {product.condition}
+          {[product.series, product.condition].filter(Boolean).join(' · ')}
         </p>
         <div className="product-bottom">
           <div>

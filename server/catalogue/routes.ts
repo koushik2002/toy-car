@@ -101,7 +101,7 @@ export async function registerCatalogueRoutes(app: FastifyInstance, pool: Db) {
       if (f.q?.trim()) {
         values.push(`%${f.q.trim().replace(/[\\%_]/g, '\\$&')}%`);
         where.push(
-          `(p.name LIKE $${values.length} ESCAPE '\\' OR p.brand LIKE $${values.length} ESCAPE '\\' OR p.sku LIKE $${values.length} ESCAPE '\\')`,
+          `(p.name LIKE $${values.length} ESCAPE '\\' OR p.brand LIKE $${values.length} ESCAPE '\\' OR p.series LIKE $${values.length} ESCAPE '\\' OR p.sku LIKE $${values.length} ESCAPE '\\')`,
         );
       }
       if (f.brand) add('p.brand', f.brand);

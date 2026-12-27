@@ -144,7 +144,9 @@ export function Layout({ children }: { children: ReactNode }) {
   const [menu, setMenu] = useState(false);
   const [mega, setMega] = useState('');
   const [searchFocus, setSearchFocus] = useState(false);
-  const [suggestions, setSuggestions] = useState<CatalogueProduct[]>([]);
+  const [suggestions, setSuggestions] = useState<CatalogueProduct[] | null>(null);
+  const [searchError, setSearchError] = useState(false);
+  const emptyShop = browsable && overview?.productCount === 0;
   const offers = useOffers();
   const hasOffers = offers.length > 0;
   const offerLink = `/shop?offer=${encodeURIComponent(offers[0] || '')}`;
@@ -156,6 +158,7 @@ export function Layout({ children }: { children: ReactNode }) {
     setMenu(false);
     setMega('');
     setSearchFocus(false);
+    setQuery(new URLSearchParams(location.search).get('q') ?? '');
     ui.closeCart();
     window.scrollTo({ top: 0, behavior: 'instant' });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -163,24 +166,27 @@ export function Layout({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const term = query.trim();
-    if (!browsable || !term) {
-      setSuggestions([]);
-      return;
-    }
+    setSuggestions(null);
+    setSearchError(false);
+    if (!browsable || !term || !searchFocus || emptyShop) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void request<CatalogueResult>(`/products?q=${encodeURIComponent(term)}&limit=5`, {
         signal: controller.signal,
       }).then(
-        (result) => setSuggestions(result.items),
-        () => {},
+        (result) => {
+          if (!controller.signal.aborted) setSuggestions(result.items);
+        },
+        () => {
+          if (!controller.signal.aborted) setSearchError(true);
+        },
       );
     }, 220);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, browsable]);
+  }, [query, browsable, searchFocus, emptyShop]);
 
   const brands = overview?.brands ?? [];
   const freeAbove = cart.freeShippingAbovePaise;
@@ -226,59 +232,75 @@ export function Layout({ children }: { children: ReactNode }) {
         </span>
       </div>
       <header className="site-header">
-        <div className="container header-main">
+        <div className={`container header-main${emptyShop ? ' no-search' : ''}`}>
           <Logo />
-          <div className="header-search">
-            <form
-              role="search"
-              onSubmit={(event) => {
-                event.preventDefault();
-                setSearchFocus(false);
-                navigate(browsable ? `/shop?q=${encodeURIComponent(query.trim())}` : loginTo);
+          {!emptyShop && (
+            <div
+              className="header-search"
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setSearchFocus(false);
               }}
             >
-              <Search size={19} />
-              <input
-                aria-label="Search models, brands, or series"
-                placeholder={
-                  browsable
-                    ? 'Find your next grail. Search cars, brands & more…'
-                    : 'Sign in to search the collection…'
-                }
-                value={query}
-                onFocus={() => setSearchFocus(true)}
-                onBlur={() => setTimeout(() => setSearchFocus(false), 150)}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Escape') setSearchFocus(false);
+              <form
+                role="search"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  setSearchFocus(false);
+                  const target = query.trim()
+                    ? `/shop?q=${encodeURIComponent(query.trim())}`
+                    : '/shop';
+                  navigate(
+                    browsable ? target : `/account/login?next=${encodeURIComponent(target)}`,
+                  );
                 }}
-              />
-              <kbd>↵</kbd>
-            </form>
-            {searchFocus && query.trim() && browsable && (
-              <div className="search-suggestions">
-                {suggestions.length ? (
-                  suggestions.map((product) => (
-                    <Link to={`/product/${product.id}`} key={product.id}>
-                      <Photo url={product.images[0]?.url} alt="" />
-                      <span>
-                        <strong>{product.name}</strong>
-                        <small>
-                          {product.brand} · {product.scale}
-                        </small>
-                      </span>
-                      <b>{money(product.pricePaise)}</b>
-                    </Link>
-                  ))
-                ) : (
-                  <p>No models found yet. Try a brand such as “Hot Wheels”.</p>
-                )}
-                <Link to={`/shop?q=${encodeURIComponent(query.trim())}`} className="search-all">
-                  See all results <ArrowRight size={15} />
-                </Link>
-              </div>
-            )}
-          </div>
+              >
+                <Search size={19} />
+                <input
+                  aria-label="Search models, brands, or series"
+                  maxLength={100}
+                  enterKeyHint="search"
+                  placeholder={browsable ? 'Search cars, brands or series' : 'Sign in to search'}
+                  value={query}
+                  onFocus={() => setSearchFocus(true)}
+                  onChange={(event) => {
+                    setSearchFocus(true);
+                    setQuery(event.target.value);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') setSearchFocus(false);
+                  }}
+                />
+                <kbd>↵</kbd>
+              </form>
+              {searchFocus && query.trim() && browsable && (
+                <div className="search-suggestions">
+                  {searchError ? (
+                    <p>Suggestions unavailable. Press Enter to search.</p>
+                  ) : suggestions === null ? (
+                    <p role="status">Searching…</p>
+                  ) : suggestions.length ? (
+                    suggestions.map((product) => (
+                      <Link to={`/product/${product.id}`} key={product.id}>
+                        <Photo url={product.images[0]?.url} alt="" />
+                        <span>
+                          <strong>{product.name}</strong>
+                          <small>
+                            {[product.brand, product.scale].filter(Boolean).join(' · ')}
+                          </small>
+                        </span>
+                        <b>{money(product.pricePaise)}</b>
+                      </Link>
+                    ))
+                  ) : (
+                    <p>No matches. Try a shorter name or a different brand.</p>
+                  )}
+                  <Link to={`/shop?q=${encodeURIComponent(query.trim())}`} className="search-all">
+                    See all results <ArrowRight size={15} />
+                  </Link>
+                </div>
+              )}
+            </div>
+          )}
           <div className="header-actions">
             <Link
               to={user ? '/account' : '/account/login'}
@@ -307,7 +329,7 @@ export function Layout({ children }: { children: ReactNode }) {
             >
               <ShoppingBag size={22} />
               <i>{cart.count}</i>
-              <span>Your garage</span>
+              <span>Cart</span>
             </button>
             <button
               className="icon-btn mobile-menu"
@@ -327,87 +349,97 @@ export function Layout({ children }: { children: ReactNode }) {
                   <NavLink to="/shop" end>
                     All collectibles
                   </NavLink>
-                  <div className="mega-trigger">
-                    <button
-                      aria-expanded={mega === 'brands'}
-                      onClick={() => setMega(mega === 'brands' ? '' : 'brands')}
-                    >
-                      Shop by brand <ChevronDown size={13} />
-                    </button>
-                    {mega === 'brands' && (
-                      <div className="mega-menu">
-                        <div className="mega-title">
-                          THE MAKERS OF YOUR OBSESSION
-                          <button
-                            className="icon-btn"
-                            aria-label="Close brand menu"
-                            onClick={() => setMega('')}
-                          >
-                            <X size={16} />
-                          </button>
-                        </div>
-                        <div className="mega-grid">
-                          {brands.map((brand) => (
-                            <div key={brand.name}>
-                              <Link
-                                className="mega-brand"
-                                to={`/shop?brand=${encodeURIComponent(brand.name)}`}
+                  {!emptyShop && (
+                    <>
+                      <div className="mega-trigger">
+                        <button
+                          aria-expanded={mega === 'brands'}
+                          onClick={() => setMega(mega === 'brands' ? '' : 'brands')}
+                        >
+                          Shop by brand <ChevronDown size={13} />
+                        </button>
+                        {mega === 'brands' && (
+                          <div className="mega-menu">
+                            <div className="mega-title">
+                              THE MAKERS OF YOUR OBSESSION
+                              <button
+                                className="icon-btn"
+                                aria-label="Close brand menu"
+                                onClick={() => setMega('')}
                               >
-                                {brand.name}
-                                <ArrowUpRight size={15} />
-                              </Link>
-                              {brand.series.map((series) => (
-                                <Link
-                                  key={series}
-                                  to={`/shop?brand=${encodeURIComponent(brand.name)}&series=${encodeURIComponent(series)}`}
-                                >
-                                  {series}
-                                </Link>
-                              ))}
+                                <X size={16} />
+                              </button>
                             </div>
-                          ))}
-                          {!brands.length && <p>Brands appear once products are published.</p>}
+                            <div className="mega-grid">
+                              {brands.map((brand) => (
+                                <div key={brand.name}>
+                                  <Link
+                                    className="mega-brand"
+                                    to={`/shop?brand=${encodeURIComponent(brand.name)}`}
+                                  >
+                                    {brand.name}
+                                    <ArrowUpRight size={15} />
+                                  </Link>
+                                  {brand.series.map((series) => (
+                                    <Link
+                                      key={series}
+                                      to={`/shop?brand=${encodeURIComponent(brand.name)}&series=${encodeURIComponent(series)}`}
+                                    >
+                                      {series}
+                                    </Link>
+                                  ))}
+                                </div>
+                              ))}
+                              {!brands.length && <p>Brands appear once products are published.</p>}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      {overview?.scales.length !== 0 && (
+                        <div className="mega-trigger">
+                          <button
+                            aria-expanded={mega === 'scale'}
+                            onClick={() => setMega(mega === 'scale' ? '' : 'scale')}
+                          >
+                            Shop by scale <ChevronDown size={13} />
+                          </button>
+                          {mega === 'scale' && (
+                            <div className="mini-menu">
+                              {(overview?.scales.map((scale) => scale.name) ?? scales).map(
+                                (scale) => (
+                                  <Link key={scale} to={`/shop?scale=${encodeURIComponent(scale)}`}>
+                                    {scale} scale <ArrowRight size={15} />
+                                  </Link>
+                                ),
+                              )}
+                            </div>
+                          )}
                         </div>
+                      )}
+                      <div className="mega-trigger">
+                        <button
+                          aria-expanded={mega === 'budget'}
+                          onClick={() => setMega(mega === 'budget' ? '' : 'budget')}
+                        >
+                          Shop by budget <ChevronDown size={13} />
+                        </button>
+                        {mega === 'budget' && (
+                          <div className="mini-menu">
+                            {budgets.map((budget) => (
+                              <Link key={budget} to={`/shop?maxPrice=${budget * 100}`}>
+                                Under {money(budget * 100)} <ArrowRight size={15} />
+                              </Link>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                  <div className="mega-trigger">
-                    <button
-                      aria-expanded={mega === 'scale'}
-                      onClick={() => setMega(mega === 'scale' ? '' : 'scale')}
-                    >
-                      Shop by scale <ChevronDown size={13} />
-                    </button>
-                    {mega === 'scale' && (
-                      <div className="mini-menu">
-                        {(overview?.scales.map((scale) => scale.name) ?? scales).map((scale) => (
-                          <Link key={scale} to={`/shop?scale=${encodeURIComponent(scale)}`}>
-                            {scale} scale <ArrowRight size={15} />
-                          </Link>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <div className="mega-trigger">
-                    <button
-                      aria-expanded={mega === 'budget'}
-                      onClick={() => setMega(mega === 'budget' ? '' : 'budget')}
-                    >
-                      Shop by budget <ChevronDown size={13} />
-                    </button>
-                    {mega === 'budget' && (
-                      <div className="mini-menu">
-                        {budgets.map((budget) => (
-                          <Link key={budget} to={`/shop?maxPrice=${budget * 100}`}>
-                            Under {money(budget * 100)} <ArrowRight size={15} />
-                          </Link>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <NavLink to="/shop?rare=true" className="rare-nav">
-                    ✦ Rare finds
-                  </NavLink>
+                      {overview?.rareCount !== 0 && (
+                        <NavLink to="/shop?rare=true" className="rare-nav">
+                          ✦ Rare finds
+                        </NavLink>
+                      )}
+                    </>
+                  )}
                   {hasOffers && (
                     <NavLink to={offerLink}>
                       Offers <span className="nav-tag">HOT</span>
@@ -455,7 +487,9 @@ export function Layout({ children }: { children: ReactNode }) {
             <h3>YOUR NEXT FIND</h3>
             <Link to={browsable ? '/shop' : loginTo}>All collectibles</Link>
             <Link to={browsable ? '/shop?sort=newest' : loginTo}>New arrivals</Link>
-            <Link to={browsable ? '/shop?rare=true' : loginTo}>Rare finds</Link>
+            {overview?.rareCount !== 0 && (
+              <Link to={browsable ? '/shop?rare=true' : loginTo}>Rare finds</Link>
+            )}
             <Link to="/cart">Your garage</Link>
           </div>
           <div>

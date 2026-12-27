@@ -60,7 +60,7 @@ export function CartPage() {
         <h1>
           YOUR GARAGE<span className="title-count">{cart.count}</span>
         </h1>
-        <p>Great picks. Let's get them home.</p>
+        {cart.count > 0 && <p>Check the quantities before checkout.</p>}
       </div>
       {cart.count ? (
         <div className="cart-layout">
@@ -141,10 +141,7 @@ export function CartPage() {
           </aside>
         </div>
       ) : (
-        <Empty
-          title="Your garage is waiting"
-          detail="Start with one car. Who knows where it'll lead?"
-        >
+        <Empty title="Your cart is empty" detail="Add a car from the collection to see it here.">
           <Link to="/shop" className="btn btn-primary">
             Explore the collection <ArrowRight size={17} />
           </Link>

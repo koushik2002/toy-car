@@ -230,3 +230,185 @@
     font-size: 26px;
   }
 }
+
+/* Keep the full square artwork visible while giving the catalogue the first screen. */
+.site-header .header-main {
+  height: auto;
+  padding-block: 6px;
+}
+.site-header .brand img {
+  width: 96px;
+  height: 96px;
+  mix-blend-mode: screen;
+}
+.site-header .header-search,
+.site-header .header-search input {
+  min-width: 0;
+}
+.site-header .header-search input {
+  font-size: 14px;
+}
+.site-header .header-search form:focus-within {
+  outline: 2px solid var(--yellow);
+}
+.site-header .header-actions span {
+  font-size: 11px;
+}
+.shop-page {
+  padding-top: 22px;
+}
+.shop-page .breadcrumbs {
+  margin-bottom: 14px;
+  font-size: 12px;
+}
+.shop-page .page-heading {
+  margin-bottom: 16px;
+}
+.shop-page .page-heading h1 {
+  font-size: clamp(34px, 4vw, 54px);
+  overflow-wrap: anywhere;
+}
+.shop-page .active-filters button {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.shop-page .shop-toolbar > span,
+.shop-page .filter-sidebar :is(legend, select, .check-row),
+.shop-page .sort-label select {
+  font-size: 13px;
+}
+.collection-soon {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: clamp(28px, 5vw, 72px);
+  background:
+    linear-gradient(90deg, #0b0e14 0%, #0b0e14ee 28%, transparent 78%),
+    url('/assets/hero.webp') center right / cover;
+}
+.collection-soon h1 {
+  margin: 16px 0;
+  font-size: clamp(44px, 5.5vw, 80px);
+  line-height: 0.96;
+}
+.collection-soon p {
+  max-width: 360px;
+  line-height: 1.65;
+  color: #d8dbe3;
+  font-size: 15px;
+  margin-bottom: 24px;
+}
+@media (min-width: 900px) {
+  .site-header .nav-inner nav > a,
+  .site-header .mega-trigger > button {
+    font-size: 13px;
+  }
+}
+@media (max-width: 640px) {
+  .site-header .header-main {
+    padding-block: 4px 12px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px;
+  }
+  .site-header .header-main.no-search {
+    padding-bottom: 4px;
+  }
+  .site-header .brand img {
+    width: 74px;
+    height: 74px;
+  }
+  .site-header .header-actions {
+    gap: 3px;
+  }
+  .site-header .header-actions .icon-btn {
+    min-width: 42px;
+    min-height: 44px;
+  }
+  .site-header .header-actions i {
+    top: 1px;
+    right: 2px;
+  }
+  .site-header .header-search,
+  .site-header .header-search form {
+    height: 42px;
+  }
+  .site-header .header-search kbd {
+    display: none;
+  }
+  .shop-page .shop-toolbar {
+    display: grid;
+    grid-template-columns: 1fr minmax(0, 1.2fr);
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .shop-page .shop-toolbar > span {
+    grid-column: 1 / -1;
+  }
+  .shop-page .page-heading,
+  .shop-page .page-heading h1 {
+    margin-bottom: 8px;
+  }
+  .shop-page .filter-mobile,
+  .shop-page .sort-label select {
+    min-width: 0;
+    min-height: 44px;
+    width: 100%;
+    max-width: none;
+    font-size: 14px;
+  }
+  .shop-page .active-filters button {
+    font-size: 12px;
+    min-height: 36px;
+  }
+  .collection-soon {
+    padding: 28px 22px 190px;
+    background:
+      linear-gradient(180deg, #0b0e14 0%, #0b0e14 53%, transparent 85%),
+      url('/assets/hero-mobile.webp') 76% bottom / auto 54% no-repeat;
+  }
+}
+
+.site-footer .brand img {
+  width: 146px;
+  height: 146px;
+  mix-blend-mode: screen;
+}
+.product-card :is(.stock-note, .product-series, .product-bottom del) {
+  font-size: 11px;
+}
+.product-card :is(.product-meta, .product-meta span:last-child) {
+  font-size: 10px;
+}
+.product-card .card-add {
+  flex: 0 0 44px;
+  height: 44px;
+}
+.product-card :is(.product-name, .product-meta, .stock-note) {
+  overflow-wrap: anywhere;
+}
+@media (min-width: 641px) {
+  .shop-grid .product-name {
+    font-size: 15px;
+  }
+}
+.brand-options .check-row span {
+  overflow-wrap: anywhere;
+}
+.mobile-filters .brand-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
+}
+.mobile-filters .brand-options .check-row {
+  margin: 0;
+  gap: 6px;
+  min-height: 44px;
+}
+.mobile-filters .filter-heading {
+  margin-bottom: 12px;
+}
+.mobile-filters .filter-heading button,
+.mobile-filters .filter-scale button,
+.mobile-filters .quick-budgets button {
+  min-height: 44px;
+  font-size: 12px;
+}

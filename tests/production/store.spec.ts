@@ -94,6 +94,57 @@ test.describe('guest', () => {
 test.describe('shopper', () => {
   test.use({ storageState: authFile('collector') });
 
+  test('finds a series, recovers from no matches and clears the search box', async ({ page }) => {
+    await page.goto('/shop');
+    const search = page.getByRole('textbox', { name: 'Search models, brands, or series' });
+    await search.fill('Collector Series');
+    await expect(page.locator('.search-suggestions').getByText('Blue Sports Car')).toBeVisible();
+    await search.press('Enter');
+    await expect(
+      page.locator('.shop-grid').getByText('Blue Sports Car', { exact: true }),
+    ).toBeVisible();
+    await search.fill('no-such-model-9999');
+    await search.press('Enter');
+    await expect(page.getByRole('heading', { name: 'No matching models' })).toBeVisible();
+    await page.getByRole('button', { name: 'Reset filters' }).click();
+    await expect(search).toHaveValue('');
+    await expect(page.locator('.shop-grid .product-card').first()).toBeVisible();
+    await expectNoHorizontalScroll(page);
+  });
+
+  test('shows a collection update without pointless filters when nothing is published', async ({
+    page,
+  }) => {
+    await page.route('**/api/products**', (route) =>
+      route.fulfill({
+        json: route.request().url().endsWith('/overview')
+          ? {
+              brands: [],
+              scales: [],
+              productCount: 0,
+              rareCount: 0,
+              priceRangePaise: { min: 0, max: 0 },
+              shipping: null,
+            }
+          : {
+              items: [],
+              total: 0,
+              nextCursor: null,
+              facets: { brands: [], series: [], scales: [], conditions: [], years: [], offers: [] },
+            },
+      }),
+    );
+    await page.goto('/shop');
+    await expect(page.getByRole('heading', { name: /COMING SOON/ })).toBeVisible();
+    await expect(page.getByLabel('Sort products')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /^Filters/ })).toHaveCount(0);
+    await expect(page.getByRole('search')).toHaveCount(0);
+    await expectNoHorizontalScroll(page);
+    await page.getByRole('link', { name: 'Back to home' }).click();
+    await expect(page.getByRole('link', { name: 'View collection update' })).toBeVisible();
+    await expect(page.locator('.scale-section')).toHaveCount(0);
+  });
+
   test('filters the collection by brand and scale and clears the filters', async ({ page }) => {
     await page.goto('/shop');
     const count = page.locator('.shop-toolbar [role="status"]');
