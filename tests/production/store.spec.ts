@@ -522,8 +522,8 @@ test.describe('control room (super admin)', () => {
     await expect(page.getByRole('heading', { name: /NOT CONNECTED YET/ })).toBeVisible();
 
     await page.goto('/admin/labels');
-    // Only the super admin designs labels; everyone else prints with the saved designs.
-    await expect(page.getByRole('tab', { name: 'Design labels' })).toHaveCount(0);
+    // This test is signed in as super admin and can design labels.
+    await expect(page.getByRole('tab', { name: 'Design labels' })).toBeVisible();
     // The barcode is drawn in the browser at the label's real size and has visible bars.
     const label = page.getByLabel('Label preview').getByRole('img').first();
     await expect(label).toBeVisible();
