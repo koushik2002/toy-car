@@ -116,7 +116,7 @@ export function readConfig(
     metaWhatsAppTemplateLanguage: env.META_WHATSAPP_TEMPLATE_LANGUAGE || 'en',
     metaGraphApiVersion: env.META_GRAPH_API_VERSION || 'v24.0',
     tallyConnectorSecret: env.TALLY_CONNECTOR_SECRET,
-    publicBrowsing: env.PUBLIC_BROWSING === '1',
+    publicBrowsing: env.PUBLIC_BROWSING !== '0',
     trustProxyHops,
     rateLimitPerMinute: rateLimitPerMinute(env.RATE_LIMIT_PER_MINUTE, production),
   };

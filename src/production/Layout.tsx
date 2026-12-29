@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
@@ -141,6 +141,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const browsable = useBrowsable();
   const overview = useOverview();
   const [query, setQuery] = useState('');
+  const submittedSearch = useRef<string | null>(null);
   const [menu, setMenu] = useState(false);
   const [mega, setMega] = useState('');
   const [searchFocus, setSearchFocus] = useState(false);
@@ -154,11 +155,22 @@ export function Layout({ children }: { children: ReactNode }) {
   const team = teamLink(user?.role);
   const loginTo = `/account/login?next=${encodeURIComponent(location.pathname + location.search)}`;
 
+  // Synchronise the search field before the new route is painted so a quick second search
+  // cannot be overwritten by the previous navigation's effect.
+  useLayoutEffect(() => {
+    const routeQuery = new URLSearchParams(location.search).get('q') ?? '';
+    if (location.pathname === '/shop' && submittedSearch.current === routeQuery) {
+      submittedSearch.current = null;
+      return;
+    }
+    submittedSearch.current = null;
+    setQuery(routeQuery);
+  }, [location.pathname, location.search]);
+
   useEffect(() => {
     setMenu(false);
     setMega('');
     setSearchFocus(false);
-    setQuery(new URLSearchParams(location.search).get('q') ?? '');
     ui.closeCart();
     window.scrollTo({ top: 0, behavior: 'instant' });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -248,9 +260,9 @@ export function Layout({ children }: { children: ReactNode }) {
                 onSubmit={(event) => {
                   event.preventDefault();
                   setSearchFocus(false);
-                  const target = query.trim()
-                    ? `/shop?q=${encodeURIComponent(query.trim())}`
-                    : '/shop';
+                  const term = query.trim();
+                  if (browsable) submittedSearch.current = term;
+                  const target = term ? `/shop?q=${encodeURIComponent(term)}` : '/shop';
                   navigate(
                     browsable ? target : `/account/login?next=${encodeURIComponent(target)}`,
                   );

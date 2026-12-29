@@ -135,6 +135,7 @@ test.describe('shopper', () => {
     await search.fill('Collector Series');
     await expect(page.locator('.search-suggestions').getByText('Blue Sports Car')).toBeVisible();
     await search.press('Enter');
+    await expect(page).toHaveURL(/shop\?q=Collector%20Series/);
     await expect(
       page.locator('.shop-grid').getByText('Blue Sports Car', { exact: true }),
     ).toBeVisible();
