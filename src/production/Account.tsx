@@ -213,6 +213,7 @@ export function AuthPage({ mode }: { mode: Mode }) {
   const signedInAlready = mode === 'login' && session.user && !destination;
   return (
     <div className="container page login-page">
+      <div className="auth-visual" aria-hidden="true" />
       <div className="login-panel auth-panel">
         <span className="eyebrow red">{text.eyebrow}</span>
         <h1>{text.title}</h1>

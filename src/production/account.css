@@ -212,3 +212,27 @@
     display: none !important;
   }
 }
+
+.auth-visual {
+  display: none;
+}
+@media (min-width: 900px) {
+  .login-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(340px, 0.8fr);
+    align-items: center;
+    gap: clamp(28px, 4vw, 80px);
+  }
+  .auth-visual {
+    display: block;
+    align-self: stretch;
+    min-height: 480px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: url('/assets/hero.webp') center right / cover;
+  }
+  .login-page .login-panel {
+    width: 100%;
+    max-width: 520px;
+  }
+}

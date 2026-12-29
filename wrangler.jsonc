@@ -25,6 +25,7 @@
   "vars": {
     "PUBLIC_WEB_URL": "https://staging.tinykars.com",
     "ALLOWED_ORIGINS": "https://staging.tinykars.com",
+    "PUBLIC_BROWSING": "1",
     // Cloudflare's CF-Connecting-IP identifies visitors; no other proxy sits in front.
     "TRUST_PROXY_HOPS": "0",
   },

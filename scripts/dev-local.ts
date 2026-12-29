@@ -28,7 +28,7 @@ const persistTo = keepData
 await mkdir(persistTo, { recursive: true });
 
 const vars: Record<string, string> = {
-  PUBLIC_BROWSING: process.env.PUBLIC_BROWSING ?? '0',
+  PUBLIC_BROWSING: process.env.PUBLIC_BROWSING ?? '1',
   PUBLIC_WEB_URL: `http://127.0.0.1:${webPort}`,
   ALLOWED_ORIGINS: `http://127.0.0.1:${webPort}`,
 };

@@ -43,7 +43,7 @@ admin@tinykars.local       admin
 staff@tinykars.local       delivery staff
 ```
 
-Options: `PUBLIC_BROWSING=1` lets signed-out visitors browse the catalogue (the demo's behaviour);
+Options: public browsing is enabled locally by default. Set `PUBLIC_BROWSING=0` for a login-first catalogue;
 `LOCAL_API_PORT` / `LOCAL_WEB_PORT` change the default ports 3001 / 5173 when another copy is
 running.
 

@@ -306,3 +306,11 @@ Stop after the final QA/security review. The next stage requires accountant conf
 Tally mapping and legally effective credit-note rules plus client-owned provider credentials,
 managed PostgreSQL and acceptance environments. Do not activate live payments, email, WhatsApp,
 Tally, or deployment without them. Use `docs/final-qa-report.md` as the release handoff.
+
+
+## 29 December 2026 — Public storefront and responsive layout
+
+- Staging uses Cloudflare Workers and D1. Enabled public browsing on staging and by default for local development. Guests can browse, filter, open product details and keep a browser cart. Checkout and private account operations still require authentication.
+- Staging had nine unpublished catalogue records and zero published products at inspection. The client chose to publish real items when their photos are ready. No sample products were added to the hosted catalogue.
+- Widened shared customer and staff layouts, expanded the desktop catalogue to four or five columns, and added existing brand artwork to desktop authentication screens. Verified the catalogue uses 1,843 of 1,920 pixels, with 38-pixel side gutters, and checked home, catalogue, cart and authentication at 1,920, 1,440 and 360 pixels without horizontal overflow.
+- Lint, frontend production build/typecheck, server typecheck, 130 unit/API tests and four guest-flow browser regressions passed. The wider browser suite is running separately.

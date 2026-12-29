@@ -40,36 +40,38 @@ async function seriousViolations(page: Page) {
 }
 
 test.describe('guest', () => {
-  test('sees the hero, must sign in to browse, and returns to the shop after signing in', async ({
-    page,
-  }) => {
+  test('guests can browse, add to cart and sign in only at checkout', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: /Welcome to Tiny Kars/i })).toBeVisible();
-    await expect(page.getByRole('link', { name: /Shop Now/i })).toBeVisible();
-    await expect(page.getByText('Sign in to see the full collection.').first()).toBeVisible();
-
     await expect(page.locator('.garage-podium')).toHaveCount(6);
     await page.getByRole('link', { name: /shop now/i }).click();
-    await expect(page).toHaveURL(/\/account\/login\?next=%2Fshop/);
+    await expect(page).toHaveURL(/\/shop$/);
+    await expect(page.getByRole('heading', { name: 'THE COLLECTION.' })).toBeVisible();
+    const product = await findProduct(page, 'Blue Sports Car');
+    await page.goto(`/product/${product.id}`);
+    await page.getByRole('button', { name: /Add to your garage/ }).click();
+    await page.goto('/cart');
+    await expect(page.getByRole('link', { name: 'Blue Sports Car' }).first()).toBeVisible();
+    await page.getByRole('link', { name: 'Sign in to check out' }).click();
+    await expect(page).toHaveURL(/\/account\/login\?next=%2Fcheckout/);
     await page.getByLabel('Email address').fill('collector@tinykars.local');
     await page.getByLabel('Password').fill('TinyKarsLocal!2026');
     await page.getByRole('button', { name: 'Sign in' }).click();
-    await expect(page).toHaveURL(/\/shop$/);
-    await expect(page.getByRole('heading', { name: 'THE COLLECTION.' })).toBeVisible();
+    await expect(page).toHaveURL(/\/checkout$/);
+    await expect(page.getByRole('heading', { name: 'BRING THEM HOME.' })).toBeVisible();
+    await expect(page.locator('.totals')).toContainText('₹1,378');
+    await page.goto('/cart');
+    await expect(page.getByRole('link', { name: 'Blue Sports Car' }).first()).toBeVisible();
   });
 
-  test('remembers a guest’s scale and budget choices through sign-in', async ({ page }) => {
+  test('guests can use scale and budget filters without signing in', async ({ page }) => {
     await page.goto('/');
-    await expect(page.getByText('Sign in to see the full collection.')).toHaveCount(1);
     await page.getByRole('link', { name: 'Up to ₹499' }).click();
-    await expect(page).toHaveURL(/login\?next=%2Fshop%3FmaxPrice%3D49900/);
+    await expect(page).toHaveURL(/shop\?maxPrice=49900/);
     await page.goBack();
     const scale = page.locator('.scale-guide').getByRole('link', { name: /1:64/ });
     await expect(scale).toContainText('≈ 7 cm');
     await scale.click();
-    await page.getByLabel('Email address').fill('collector@tinykars.local');
-    await page.getByLabel('Password').fill('TinyKarsLocal!2026');
-    await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/shop\?scale=1%3A64/);
     await expect(page.locator('.shop-grid .product-card').first()).toContainText('1:64');
     await expectNoHorizontalScroll(page);

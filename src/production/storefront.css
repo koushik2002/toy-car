@@ -387,3 +387,27 @@
   min-height: 44px;
   font-size: 12px;
 }
+
+/* Give the collection room to grow on desktop and ultrawide displays. */
+@media (min-width: 1320px) {
+  .shop-page .shop-layout {
+    grid-template-columns: 240px minmax(0, 1fr);
+    gap: 28px;
+  }
+  .shop-page .filter-sidebar {
+    align-self: start;
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel, #11151d);
+  }
+  .shop-page .shop-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 20px;
+  }
+}
+@media (min-width: 1800px) {
+  .shop-page .shop-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}

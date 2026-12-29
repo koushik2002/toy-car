@@ -157,7 +157,8 @@ hr {
   margin: 22px 0;
 }
 .container {
-  width: min(1280px, calc(100% - 80px));
+  width: min(1920px, calc(100% - clamp(48px, 4vw, 96px)));
+  max-width: none;
   margin-inline: auto;
 }
 .page {
@@ -362,7 +363,7 @@ hr {
 .header-search {
   position: relative;
   flex: 1;
-  max-width: 560px;
+  max-width: 760px;
 }
 .header-search form {
   display: flex;

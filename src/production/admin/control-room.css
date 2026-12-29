@@ -478,6 +478,7 @@
   font-size: 11px;
 }
 .staff-shell .admin-layout {
+  width: 100%;
   max-width: none;
   padding: 20px 24px 48px;
   min-height: calc(100vh - 56px);
