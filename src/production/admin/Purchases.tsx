@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Eye,
@@ -506,6 +508,74 @@ function StockSamples() {
   );
 }
 
+function StockSheet({ children }: { children: ReactNode }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const [scroll, setScroll] = useState({ position: 0, max: 0 });
+
+  useEffect(() => {
+    const box = viewport.current!;
+    const sync = () => {
+      const max = box.scrollWidth - box.clientWidth;
+      const position = Math.min(max, Math.max(0, Math.round(box.scrollLeft)));
+      setScroll((prev) =>
+        prev.position === position && prev.max === max ? prev : { position, max },
+      );
+    };
+    const observer = new ResizeObserver(sync);
+    observer.observe(box);
+    observer.observe(box.querySelector('table')!);
+    box.addEventListener('scroll', sync);
+    return () => {
+      observer.disconnect();
+      box.removeEventListener('scroll', sync);
+    };
+  }, []);
+
+  function move(direction: number) {
+    const box = viewport.current!;
+    box.scrollBy({ left: direction * box.clientWidth * 0.8 });
+  }
+
+  return (
+    <>
+      {scroll.max > 0 && (
+        <div className="stock-column-controls">
+          <button
+            type="button"
+            className="btn btn-small"
+            aria-label="Scroll columns left"
+            disabled={scroll.position === 0}
+            onClick={() => move(-1)}
+          >
+            <ChevronLeft size={18} /> Left
+          </button>
+          <input
+            type="range"
+            aria-label="Scroll stock columns"
+            max={scroll.max}
+            value={scroll.position}
+            onChange={(event) => {
+              viewport.current!.scrollLeft = event.currentTarget.valueAsNumber;
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-small"
+            aria-label="Scroll columns right"
+            disabled={scroll.position === scroll.max}
+            onClick={() => move(1)}
+          >
+            Right <ChevronRight size={18} />
+          </button>
+        </div>
+      )}
+      <div className="table-wrap stock-in-viewport" ref={viewport}>
+        {children}
+      </div>
+    </>
+  );
+}
+
 function StockInPage() {
   const navigate = useNavigate();
   const ui = useUI();
@@ -520,8 +590,17 @@ function StockInPage() {
   const [rows, setRows] = useState<Row[]>([blankRow()]);
   const [brandForAll, setBrandForAll] = useState('');
   const [margin, setMargin] = useState('10');
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string; field?: string } | null>(
+    null,
+  );
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!message?.field) return;
+    const field = document.getElementById(message.field);
+    field?.focus({ preventScroll: true });
+    field?.scrollIntoView({ block: 'center', inline: 'center' });
+  }, [message]);
 
   // Shipping and GST are shared only over the invoice lines that still have a piece.
   const keptItems = useMemo(() => {
@@ -640,24 +719,30 @@ function StockInPage() {
   }
 
   function check() {
-    if (supplierName.trim().length < 2) return 'Type the supplier’s name.';
-    if (!rows.length) return 'Add at least one piece.';
+    if (supplierName.trim().length < 2)
+      return { field: 'stock-supplier', text: 'Type the supplier’s name.' };
+    if (!rows.length) return { field: 'stock-add-row', text: 'Add at least one piece.' };
     for (const [index, row] of rows.entries()) {
-      const at = `Row ${index + 1}`;
-      if (!row.name.trim() || !row.brand.trim()) return `${at}: type the product name and brand.`;
+      const issue = (field: keyof Row, detail: string) => ({
+        field: `${row.key}-${field}`,
+        text: `Row ${index + 1}: ${detail}`,
+      });
+      if (!row.name.trim()) return issue('name', 'type the product name.');
+      if (!row.brand.trim()) return issue('brand', 'type the brand.');
       const pieces = Number(row.pieces);
       if (!Number.isInteger(pieces) || pieces < 1 || pieces > 100)
-        return `${at}: pieces in set must be a whole number from 1 to 100.`;
-      if (purchaseOf(row) === null || Number.isNaN(purchaseOf(row)))
-        return `${at}: type the purchase price.`;
-      if (!row.sticker.trim() || Number.isNaN(rupeesToPaise(row.sticker)))
-        return `${at}: type the sticker price.`;
+        return issue('pieces', 'pieces in set must be a whole number from 1 to 100.');
+      const purchase = purchaseOf(row);
+      if (purchase === null || !Number.isFinite(purchase) || purchase < 0 || purchase > 100000000)
+        return issue('purchase', 'enter a purchase price from ₹0 to ₹10,00,000.');
+      const sticker = rupeesToPaise(row.sticker);
+      if (!row.sticker.trim() || !Number.isFinite(sticker) || sticker < 0 || sticker > 100000000)
+        return issue('sticker', 'enter a sticker price from ₹0 to ₹10,00,000.');
     }
-    return '';
   }
   async function save() {
     const problem = check();
-    if (problem) return setMessage({ ok: false, text: problem });
+    if (problem) return setMessage({ ok: false, ...problem });
     setBusy(true);
     try {
       const { receipt } = await mutate<{ receipt: Receipt }>(
@@ -731,6 +816,7 @@ function StockInPage() {
           <label>
             Supplier
             <input
+              id="stock-supplier"
               value={supplierName}
               onChange={(event) => setSupplierName(event.target.value)}
               maxLength={120}
@@ -795,7 +881,7 @@ function StockInPage() {
             </span>
           </label>
         </div>
-        <div className="table-wrap">
+        <StockSheet>
           <table className="sheet">
             <thead>
               <tr>
@@ -832,6 +918,7 @@ function StockInPage() {
                     </td>
                     <td>
                       <input
+                        id={`${row.key}-name`}
                         aria-label={`Row ${index + 1} product name`}
                         value={row.name}
                         maxLength={200}
@@ -840,7 +927,9 @@ function StockInPage() {
                     </td>
                     <td>
                       <input
+                        id={`${row.key}-brand`}
                         aria-label={`Row ${index + 1} brand`}
+                        required
                         value={row.brand}
                         maxLength={100}
                         onChange={(event) => update(row.key, { brand: event.target.value })}
@@ -858,6 +947,7 @@ function StockInPage() {
                     <td>
                       <input
                         className="sheet-narrow"
+                        id={`${row.key}-pieces`}
                         aria-label={`Row ${index + 1} pieces in set`}
                         inputMode="numeric"
                         value={row.pieces}
@@ -867,6 +957,7 @@ function StockInPage() {
                     <td>
                       <input
                         className="sheet-money"
+                        id={`${row.key}-purchase`}
                         aria-label={`Row ${index + 1} purchase price`}
                         inputMode="decimal"
                         value={row.purchase}
@@ -877,6 +968,7 @@ function StockInPage() {
                     <td>
                       <input
                         className="sheet-money"
+                        id={`${row.key}-sticker`}
                         aria-label={`Row ${index + 1} sticker price`}
                         inputMode="decimal"
                         value={row.sticker}
@@ -924,12 +1016,17 @@ function StockInPage() {
               })}
             </tbody>
           </table>
-        </div>
+        </StockSheet>
         <div className="stock-in-footer">
           <button
+            id="stock-add-row"
             type="button"
             className="btn btn-small"
-            onClick={() => setRows((r) => [...r, blankRow()])}
+            onClick={() => {
+              const row = blankRow();
+              setRows((r) => [...r, row]);
+              requestAnimationFrame(() => document.getElementById(`${row.key}-name`)?.focus());
+            }}
           >
             <Plus size={15} /> Add row
           </button>

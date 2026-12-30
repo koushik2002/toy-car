@@ -893,6 +893,88 @@ test.describe('events', () => {
 test.describe('purchases', () => {
   test.use({ storageState: authFile('admin') });
 
+  test('reveals a missing brand or invalid price on a distant row without saving', async ({
+    page,
+  }) => {
+    await page.goto('/admin/purchases/new');
+    const { default: writeXlsxFile } = await import('write-excel-file/node');
+    const buffer = await writeXlsxFile([
+      ['PRODUCT NAME', 'PRODUCT BRAND', 'COST PRICE', 'STICKER PRICE', 'QTY'],
+      ['Roadster', 'Acme', 120, 200, 23],
+      ['Roadster', '', 120, -10, 1],
+    ]).toBuffer();
+    await page.getByLabel('Supplier invoice file').setInputFiles({
+      name: 'review.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer,
+    });
+    await expect(page.getByLabel('Row 24 SKU')).toBeAttached();
+    await page.getByLabel('Supplier', { exact: true }).fill('Sample supplier');
+    const save = page.getByRole('button', { name: 'Save and give SKUs' });
+    const brand = page.getByLabel('Row 24 brand');
+    const attempts: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().endsWith('/api/admin/stock-in')) attempts.push(req.method());
+    });
+    await save.click();
+    await expect(page.locator('.form-error')).toContainText('Row 24: type the brand.');
+    await expect(brand).toBeFocused();
+    await expect(brand).toBeInViewport();
+    await brand.fill('Acme');
+    await save.click();
+    await expect(page.getByLabel('Row 24 sticker price')).toBeFocused();
+    await expect(page.getByLabel('Row 24 sticker price')).toBeInViewport();
+    await page.getByRole('button', { name: 'Add row' }).click();
+    await expect(page.getByLabel('Row 25 product name')).toBeFocused();
+    await expect(page.getByLabel('Row 25 product name')).toBeInViewport();
+    expect(attempts).toEqual([]);
+  });
+
+  test('can reach both ends of a long stock sheet from the first row', async ({ page }) => {
+    await page.goto('/admin/purchases/new');
+    const { default: writeXlsxFile } = await import('write-excel-file/node');
+    const buffer = await writeXlsxFile([
+      ['PRODUCT NAME', 'QTY'],
+      ['Roadster', 24],
+    ]).toBuffer();
+    await page.getByLabel('Supplier invoice file').setInputFiles({
+      name: 'delivery.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer,
+    });
+    await expect(page.getByLabel('Row 24 SKU')).toBeAttached();
+    const sheet = page.locator('.table-wrap:has(table.sheet)');
+    await sheet.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    const left = page.getByRole('button', { name: 'Scroll columns left' });
+    const right = page.getByRole('button', { name: 'Scroll columns right' });
+    await expect(right).toBeInViewport();
+    await expect(left).toBeDisabled();
+    await expect(page.getByLabel('Row 1 SKU')).toBeInViewport();
+    await expect(
+      page.getByRole('button', { name: 'Delete row 1', exact: true }),
+    ).not.toBeInViewport();
+    await right.click();
+    await expect(left).toBeEnabled();
+    const slider = page.getByRole('slider', { name: 'Scroll stock columns' });
+    await slider.press('End');
+    await expect(right).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Delete row 1', exact: true })).toBeInViewport();
+    await page.getByLabel('Row 1 sticker price').fill('399');
+    await left.click();
+    await expect(right).toBeEnabled();
+    await slider.press('Home');
+    await expect(left).toBeDisabled();
+    await expect(page.getByLabel('Row 1 SKU')).toBeInViewport();
+    await expect(page.getByLabel('Row 1 sticker price')).toHaveValue('399');
+    await sheet.evaluate((el) => el.scrollTo(el.scrollWidth, el.scrollHeight));
+    await expect(right).toBeDisabled();
+    await expect(page.getByRole('columnheader', { name: 'Margin ₹' })).toBeInViewport();
+    await expect(page.getByRole('button', { name: 'Delete row 24' })).toBeInViewport();
+    await expectNoHorizontalScroll(page);
+    await page.setViewportSize({ width: 2200, height: 900 });
+    await expect(slider).toBeHidden();
+  });
+
   test('shows the eight Excel columns first and imports the downloaded template', async ({
     page,
   }) => {

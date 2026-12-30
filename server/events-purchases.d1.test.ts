@@ -358,6 +358,21 @@ describe('Events, stock in and piece SKUs (D1)', () => {
         })
       ).json().error.code,
     ).toBe('STOCK_IN_ROW');
+    // A blank brand late in an upload must not save earlier pieces or reserve their SKUs.
+    const firstSku = 'TEST-' + randomUUID().slice(0, 12);
+    const invalid = await call('POST', '/api/admin/stock-in', {
+      supplierName,
+      rows: [
+        { ...piece('First car', 100, 200), sku: firstSku },
+        { ...piece('Second car', 100, 200), brand: '   ' },
+      ],
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json().error.code).toBe('STOCK_IN_ROW');
+    expect(
+      (await pool.query('SELECT code FROM catalogue_codes WHERE code=$1', [firstSku.toUpperCase()]))
+        .rowCount,
+    ).toBe(0);
 
     // Two F80s at different sticker prices, a set of 6, and two more of the older model.
     const saved = await call('POST', '/api/admin/stock-in', {

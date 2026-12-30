@@ -1464,6 +1464,34 @@
 .stock-in-tools input {
   width: 140px;
 }
+.stock-column-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+}
+.stock-column-controls input[type='range'] {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--red);
+  cursor: ew-resize;
+}
+.stock-in-viewport {
+  max-height: 55dvh;
+  overflow: auto;
+  scrollbar-width: auto;
+  scroll-padding-top: 48px;
+}
+.stock-in-viewport th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-raised);
+  box-shadow: inset 0 -1px var(--line);
+}
 .sheet td {
   padding: 4px 6px;
   vertical-align: middle;
