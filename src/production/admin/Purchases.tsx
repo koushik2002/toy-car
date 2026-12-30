@@ -326,7 +326,11 @@ async function excelRows(file: File): Promise<Row[]> {
     const get = (index: number) => (index >= 0 ? text(cells[index]) : '');
     const name = get(at.name);
     if (!name) continue;
-    const count = Math.min(Math.max(Number(get(at.quantity)) || 1, 1), 500);
+    const count = Number(get(at.quantity) || 1);
+    if (!Number.isInteger(count) || count < 1)
+      throw new Error(`Check Qty for ${name}. Enter a positive whole number.`);
+    if (rows.length + count > 500)
+      throw new Error('This sheet exceeds 500 units. Split it into smaller files.');
     for (let n = 0; n < count; n += 1)
       rows.push({
         key: rowKey(),
@@ -341,46 +345,119 @@ async function excelRows(file: File): Promise<Row[]> {
         sku: count === 1 ? get(at.sku) : '',
       });
   }
-  return rows.slice(0, 500);
+  return rows;
 }
 
-const sampleLines = [
+const excelHeaders = [
+  'PRODUCT NAME',
+  'PRODUCT BRAND',
+  'SCALE',
+  'QTY',
+  'PIECES IN SET',
+  'COST PRICE',
+  'STICKER PRICE',
+  'SKU',
+];
+const excelExamples = [
+  ['Roadster', 'Hot Wheels', '1:64', 2, 1, 165, 199, ''],
+  ['Rally Car', 'Matchbox', '1:64', 1, 1, 330, 399, ''],
+];
+const pdfExamples = [
   ['Hot Wheels Roadster 1:64', '2', '150.00', '5%', '300.00'],
   ['Matchbox Rally Car 1:64', '1', '300.00', '5%', '300.00'],
 ];
 
-function InvoiceSample() {
-  const [open, setOpen] = useState(false);
+async function downloadTemplate() {
+  const { default: writeXlsxFile } = await import('write-excel-file/browser');
+  await writeXlsxFile(
+    [
+      excelHeaders.map((value) => ({
+        value,
+        fontWeight: 'bold' as const,
+        backgroundColor: '#233249',
+        color: '#FFFFFF',
+      })),
+      ...excelExamples.map((line) =>
+        line.map((value) => (typeof value === 'string' && value ? { value, format: '@' } : value)),
+      ),
+    ],
+    {
+      sheet: 'Stock in',
+      stickyRowsCount: 1,
+      columns: [30, 22, 12, 9, 18, 16, 19, 18].map((width) => ({ width })),
+    },
+  ).toFile('tiny-kars-stock-template.xlsx');
+}
+
+function StockSamples() {
+  const [format, setFormat] = useState<'excel' | 'pdf' | null>(null);
   const ui = useUI();
+  const excel = format === 'excel';
   async function download() {
+    if (excel) return downloadTemplate();
     const { sampleInvoice } = await import('./stockPdf');
-    await sampleInvoice(sampleLines);
+    await sampleInvoice(pdfExamples);
   }
   return (
     <div className="stock-sample-tools">
-      <button className="btn btn-small" type="button" onClick={() => setOpen(true)}>
-        <Eye size={16} /> Preview sample PDF
+      <button className="btn btn-small" type="button" onClick={() => setFormat('excel')}>
+        <Eye size={16} /> Preview sample formats
       </button>
-      {open && (
+      {format && (
         <Modal
-          title="Sample supplier invoice"
+          title="Stock upload formats"
           className="stock-sample"
-          onClose={() => setOpen(false)}
+          onClose={() => setFormat(null)}
         >
-          <p>Sample Diecast Supply · SAMPLE-001 · 2026-12-01</p>
-          <div className="table-wrap">
-            <table>
+          <div className="stock-sample-header">
+            <div className="stock-format-options" role="group" aria-label="Sample format">
+              <button type="button" aria-pressed={excel} onClick={() => setFormat('excel')}>
+                Excel (.xlsx)
+              </button>
+              <button type="button" aria-pressed={!excel} onClick={() => setFormat('pdf')}>
+                PDF invoice
+              </button>
+            </div>
+            <button
+              className="btn btn-primary btn-small"
+              type="button"
+              onClick={() => void ui.run(download)}
+            >
+              <Download size={16} /> {excel ? 'Download Excel template' : 'Download sample PDF'}
+            </button>
+          </div>
+          {excel ? (
+            <p>
+              Keep the headers in row 1 of the first sheet. Replace the examples with your products.
+              Enter prices in rupees per unit.
+            </p>
+          ) : (
+            <p>
+              Use selectable text with one line per product. Amount is the line total after
+              discounts, before GST and shipping.
+            </p>
+          )}
+          <div
+            key={format}
+            className="table-wrap"
+            tabIndex={0}
+            role="region"
+            aria-label="Sample columns"
+          >
+            <table className={excel ? 'stock-excel-preview' : undefined}>
               <thead>
                 <tr>
-                  <th>Description</th>
-                  <th>Qty</th>
-                  <th>Rate</th>
-                  <th>GST</th>
-                  <th>Amount</th>
+                  {(excel ? excelHeaders : ['Description', 'Qty', 'Rate', 'GST', 'Amount']).map(
+                    (heading) => (
+                      <th scope="col" key={heading}>
+                        {heading}
+                      </th>
+                    ),
+                  )}
                 </tr>
               </thead>
               <tbody>
-                {sampleLines.map((line) => (
+                {(excel ? excelExamples : pdfExamples).map((line) => (
                   <tr key={line[0]}>
                     {line.map((value, index) => (
                       <td key={index}>{value}</td>
@@ -390,26 +467,39 @@ function InvoiceSample() {
               </tbody>
             </table>
           </div>
+          {excel ? (
+            <>
+              <p className="stock-scroll-hint">Swipe across the table to see all eight columns.</p>
+              <ul>
+                <li>
+                  <b>Product name</b> is required to import. Fill in brand, cost and sticker price
+                  before saving. Scale is optional.
+                </li>
+                <li>
+                  <b>Qty</b> counts units to label, up to 500 per upload. <b>Pieces in set</b>{' '}
+                  counts cars inside one pack. Both default to 1.
+                </li>
+                <li>
+                  <b>SKU</b> can stay blank for automatic barcodes. For existing barcodes, use one
+                  row per code with Qty 1.
+                </li>
+              </ul>
+              <p>Enter the supplier and invoice details on the form after uploading.</p>
+            </>
+          ) : (
+            <p>
+              ₹600 subtotal + ₹30 IGST + ₹30 shipping = <b>₹660 total</b>. Enter sticker prices
+              after uploading.
+            </p>
+          )}
           <p>
-            ₹600 subtotal + ₹30 IGST + ₹30 shipping = <b>₹660 total</b>
+            <b>2 lines → 3 barcodes.</b> Two Roadsters and one Rally Car get separate labels. For a
+            real delivery, choose <b>Save and give SKUs</b>, then <b>Print labels</b>.
           </p>
-          <p>
-            Use a PDF with selectable text and one line per product. Include Description, Qty and
-            Amount after discounts, before tax and shipping. Enter scanned invoices manually.
+          <p className="muted">
+            JPG, PNG and scanned PDFs can be attached for manual entry. Files up to 5 MB. Stock
+            changes only when you save.
           </p>
-          <p>
-            <b>2 lines → 3 barcodes.</b> The two Roadsters and one Rally Car each get a row. Check
-            the prices, enter sticker prices and leave each SKU blank (New). Choose{' '}
-            <b>Save and give SKUs</b>, then <b>Print labels</b>.
-          </p>
-          <p className="muted">Previewing or uploading adds no stock. Only save a real delivery.</p>
-          <button
-            className="btn btn-primary btn-small"
-            type="button"
-            onClick={() => void ui.run(download)}
-          >
-            <Download size={16} /> Download sample PDF
-          </button>
         </Modal>
       )}
     </div>
@@ -456,13 +546,13 @@ function StockInPage() {
 
   async function chooseFile(chosen: File | null) {
     setMessage(null);
-    setFile(chosen);
     if (!chosen) return;
     const name = chosen.name.toLowerCase();
     setReading(true);
     try {
       if (name.endsWith('.pdf')) {
         const read = readInvoice(await pdfLines(await chosen.arrayBuffer()));
+        setFile(chosen);
         if (!read.items.length) {
           setInvoice(null);
           setMessage({
@@ -498,21 +588,28 @@ function StockInPage() {
         });
       } else if (name.endsWith('.xlsx')) {
         const read = await excelRows(chosen);
-        setInvoice(null);
         if (!read.length) throw new Error('No rows with a product name were found.');
+        if (invoice) {
+          setSupplierName('');
+          setInvoiceNo('');
+          setInvoiceDate('');
+          setShipping('');
+        }
+        setFile(chosen);
+        setInvoice(null);
         setRows(read);
         setMessage({
           ok: true,
           text: `${read.length} pieces read from the sheet. Check them below.`,
         });
       } else if (/\.(jpe?g|png)$/.test(name)) {
+        setFile(chosen);
         setInvoice(null);
         setMessage({
           ok: true,
           text: 'Photos cannot be read automatically. The photo will be attached: type the pieces below.',
         });
       } else {
-        setFile(null);
         setMessage({ ok: false, text: 'Choose a PDF, an Excel (.xlsx) file or a JPG/PNG photo.' });
       }
     } catch (reason) {
@@ -617,8 +714,8 @@ function StockInPage() {
         <label className="stock-in-file">
           <FileUp size={22} />
           <span>
-            <b>{file ? file.name : 'Upload the supplier’s invoice'}</b>
-            <small>PDF invoice, your Excel sheet, or a photo · up to 5 MB</small>
+            <b>{file ? file.name : 'Upload a stock sheet or invoice'}</b>
+            <small>Excel (.xlsx), PDF, JPG or PNG · up to 5 MB</small>
           </span>
           <input
             type="file"
@@ -628,7 +725,7 @@ function StockInPage() {
             onChange={(event) => void chooseFile(event.target.files?.[0] ?? null)}
           />
         </label>
-        <InvoiceSample />
+        <StockSamples />
         {reading && <p className="muted">Reading the invoice…</p>}
         <div className="stock-in-details">
           <label>

@@ -1366,11 +1366,54 @@
   margin-top: 12px;
 }
 .modal.stock-sample {
-  width: min(100%, 660px);
+  width: min(100%, 960px);
 }
-.stock-sample p {
+.stock-sample p,
+.stock-sample ul {
   margin: 14px 0;
   line-height: 1.5;
+  font-size: 14px;
+}
+.stock-sample ul {
+  list-style: disc;
+  padding-left: 20px;
+}
+.stock-sample li + li {
+  margin-top: 6px;
+}
+.stock-sample-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.stock-format-options {
+  display: flex;
+  gap: 6px;
+}
+.stock-format-options button {
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.stock-format-options [aria-pressed='true'] {
+  color: var(--red);
+  border-color: currentColor;
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+}
+.stock-sample .stock-scroll-hint {
+  display: none;
+}
+@media (max-width: 920px) {
+  .stock-sample .stock-scroll-hint {
+    display: block;
+    font-size: 12px;
+    margin: 5px 0;
+    color: var(--muted);
+  }
 }
 .staff-shell .stock-sample table {
   min-width: 0;
@@ -1379,6 +1422,18 @@
 .staff-shell .stock-sample :is(th, td) {
   padding: 8px 6px;
   white-space: normal;
+}
+.staff-shell .stock-sample .stock-excel-preview :is(th, td) {
+  border: 1px solid var(--line);
+  padding: 10px;
+  white-space: nowrap;
+  font-size: 13px;
+  letter-spacing: normal;
+}
+.staff-shell .stock-sample .stock-excel-preview th {
+  background: #233249;
+  color: white;
+  font-size: 12px;
 }
 .stock-in-file small {
   color: var(--muted);

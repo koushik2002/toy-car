@@ -324,3 +324,9 @@ Tally, or deployment without them. Use `docs/final-qa-report.md` as the release 
 - Compact staff navigation on phones and tablets, keep the active tab in view and contain the enlarged barcode preview. Checked 29 route/role combinations at widths of 360, 768, 1024 and 1920 pixels for document overflow. Checkout with a populated cart was tested separately in the browser suite.
 - Lint, server typecheck, production build and Worker dry run passed. The initial dry run could not write its log and was repeated with a writable path. All 130 unit/API tests passed. The first PDF browser checks exposed a development dependency reload and a race waiting for the receipt. Fixed both. The full browser run passed 62 with 16 project-specific skips. After adding exact barcode preview assertions, the focused rerun passed 4 with 2 skips.
 - The test database received two Roadsters and one Rally Car from the downloaded sample. Purchase costs of ₹165, ₹165 and ₹330 matched the ₹660 total. Three distinct SKUs appeared in print preview on desktop and mobile. No physical printer was tested.
+
+## Stock upload templates — 30 December 2026
+
+- Stock In → Add stock → Preview sample formats now opens an Excel grid with eight headers and example rows. Download Excel template uses the same headers and rows. PDF invoices remain available in a separate view. JPG, PNG and scanned invoices require manual entry.
+- Excel import reports invalid quantities and sheets exceeding the 500-unit limit. An invalid replacement file leaves the previous file and rows intact.
+- Fixed an initial template download failure caused by formatting blank SKU cells. Production build with typecheck and lint passed. The Stock In browser rerun passed five tests and skipped the mobile duplicate of the desktop Excel save test. Both viewport sizes downloaded and reimported the workbook, rejected invalid quantities and verified the PDF and label flow.

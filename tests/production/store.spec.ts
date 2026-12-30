@@ -893,6 +893,58 @@ test.describe('events', () => {
 test.describe('purchases', () => {
   test.use({ storageState: authFile('admin') });
 
+  test('shows the eight Excel columns first and imports the downloaded template', async ({
+    page,
+  }) => {
+    await page.goto('/admin/purchases/new');
+    await page.getByRole('button', { name: 'Preview sample formats' }).click();
+    const preview = page.getByRole('dialog', { name: 'Stock upload formats' });
+    await expect(preview.getByRole('columnheader')).toHaveText([
+      'PRODUCT NAME',
+      'PRODUCT BRAND',
+      'SCALE',
+      'QTY',
+      'PIECES IN SET',
+      'COST PRICE',
+      'STICKER PRICE',
+      'SKU',
+    ]);
+    await expect(preview).toContainText('manual entry');
+    await expectNoHorizontalScroll(page);
+    const sample = page.waitForEvent('download');
+    await preview.getByRole('button', { name: 'Download Excel template' }).click();
+    const file = await sample;
+    expect(file.suggestedFilename()).toBe('tiny-kars-stock-template.xlsx');
+    await page.keyboard.press('Escape');
+    const upload = page.getByLabel('Supplier invoice file');
+    const mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    await upload.setInputFiles({
+      name: file.suggestedFilename(),
+      mimeType,
+      buffer: await readFile(await file.path()),
+    });
+    await expect(page.getByText('3 pieces read from the sheet')).toBeVisible();
+    await expect(page.getByLabel('Row 1 product name')).toHaveValue('Roadster');
+    await expect(page.getByLabel('Row 2 brand')).toHaveValue('Hot Wheels');
+    await expect(page.getByLabel('Row 2 scale')).toHaveValue('1:64');
+    await expect(page.getByLabel('Row 2 SKU')).toHaveValue('');
+    await expect(page.getByLabel('Row 3 pieces in set')).toHaveValue('1');
+    await expect(page.getByLabel('Row 3 purchase price')).toHaveValue('330');
+    await expect(page.getByLabel('Row 3 sticker price')).toHaveValue('399');
+    const { default: writeXlsxFile } = await import('write-excel-file/node');
+    for (const qty of [1.5, 501]) {
+      const buffer = await writeXlsxFile([
+        ['PRODUCT NAME', 'QTY'],
+        ['Car', qty],
+      ]).toBuffer();
+      await upload.setInputFiles({ name: 'invalid.xlsx', mimeType, buffer });
+      await expect(page.locator('.form-error')).toContainText(
+        qty > 500 ? 'exceeds 500' : 'positive whole number',
+      );
+      await expect(page.locator('.stock-in-file')).toContainText(file.suggestedFilename());
+    }
+  });
+
   test('previews and imports the sample PDF, assigns barcodes and exports stock', async ({
     page,
   }) => {
@@ -906,8 +958,9 @@ test.describe('purchases', () => {
     expect(right.x).toBeGreaterThanOrEqual(left.x + left.width);
     await expectNoHorizontalScroll(page);
     await add.click();
-    await page.getByRole('button', { name: 'Preview sample PDF' }).click();
-    const preview = page.getByRole('dialog', { name: 'Sample supplier invoice' });
+    await page.getByRole('button', { name: 'Preview sample formats' }).click();
+    const preview = page.getByRole('dialog', { name: 'Stock upload formats' });
+    await preview.getByRole('button', { name: 'PDF invoice' }).click();
     await expect(preview).toContainText('2 lines → 3 barcodes');
     const sample = page.waitForEvent('download');
     await preview.getByRole('button', { name: 'Download sample PDF' }).click();
