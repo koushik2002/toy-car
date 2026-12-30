@@ -1,3 +1,4 @@
+import type { BillOptions } from './billOptions';
 export interface StoreConfig {
   auth: { emailPassword: boolean };
   commerce: { checkoutEnabled: boolean; paymentMode: 'disabled' | 'test' | 'razorpay' };
@@ -187,6 +188,7 @@ export interface Invoice {
   total_paise: number;
   created_at: string;
   settings_snapshot: {
+    printOptions?: Partial<BillOptions>;
     legalName: string;
     gstin: string | null;
     invoicePrefix: string;

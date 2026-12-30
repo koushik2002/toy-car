@@ -65,6 +65,7 @@ type InvoiceSummary = {
   replaced: boolean;
 };
 type Settings = {
+  printOptions?: Invoice['settings_snapshot']['printOptions'];
   invoicePrefix: string;
   defaultTaxBps: number;
   legalName?: string;
@@ -92,7 +93,11 @@ function beep(ok: boolean) {
 }
 
 /** The billing desk: scan each label, take the payment, submit. Laid out like the shop's sheet. */
-export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode }) {
+export function BillingDesk({
+  settingsPanel,
+}: {
+  settingsPanel?: (refresh: () => void, preview: Invoice) => React.ReactNode;
+}) {
   const ui = useUI();
   const navigate = useNavigate();
   const { csrfToken, manager } = useRole();
@@ -131,7 +136,8 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
   // One tap pays the whole bill by Cash, UPI or Card; Split shows an amount for each.
   const [payMode, setPayMode] = useState<Method | 'split'>('cash');
   // The desk is for billing; past bills and website-order invoices have their own tab.
-  const [view, setView] = useState<'bill' | 'bills'>('bill');
+  const [view, setView] = useState<'bill' | 'bills' | 'settings'>('bill');
+  const [settingsOpened, setSettingsOpened] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -420,6 +426,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
   }
 
   async function submit(thenPrint: boolean) {
+    if (!active.data?.settings) return setError('Load the active bill settings before submitting.');
     const problem = check();
     if (problem) {
       setError(problem);
@@ -464,7 +471,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
       items,
       ...(payments.length ? { payments } : { paymentMethod: 'cash' }),
       ...(couponPreview ? { couponCode: couponPreview.code } : {}),
-      note: 'Thank you for collecting with Tiny Kars!',
+      note: '',
     };
     try {
       const result = editing
@@ -514,7 +521,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
       customer_address: '',
       payment_method: payMode === 'split' ? 'split' : payMode,
       payments: tenders,
-      note: 'Thank you for collecting with Tiny Kars!',
+      note: '',
       subtotal_paise: totals.gross,
       shipping_paise: 0,
       discount_paise: totals.discount,
@@ -527,6 +534,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
         gstin: settings?.gstin ?? null,
         invoicePrefix: settings?.invoicePrefix ?? 'TK',
         defaultTaxBps: taxBps,
+        printOptions: settings?.printOptions,
       },
       corrections: [],
       items: rows.map((row) => {
@@ -575,6 +583,20 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
           >
             Bills
           </button>
+          {settingsPanel && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'settings'}
+              className={view === 'settings' ? 'active' : ''}
+              onClick={() => {
+                setSettingsOpened(true);
+                setView('settings');
+              }}
+            >
+              Bill settings
+            </button>
+          )}
         </div>
         <label className="desk-sell-from">
           Selling at
@@ -592,10 +614,18 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
           </select>
         </label>
       </PageHeading>
+      {active.error && (
+        <p role="alert" className="form-error">
+          Could not load bill settings.{' '}
+          <button type="button" onClick={active.reload}>
+            Retry
+          </button>
+        </p>
+      )}
       {active.data?.settings === null && (
         <p className="notice">
           Billing is not set up yet. The super admin sets the shop&rsquo;s invoice details in the
-          Bills tab.
+          Bill settings tab.
         </p>
       )}
       {editing && (
@@ -886,7 +916,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
                 <span>Disc</span>
                 <b>{totals.discount ? `−${money(totals.discount)}` : money(0)}</b>
               </p>
-              {taxBps > 0 && (
+              {totals.tax > 0 && (
                 <p>
                   <span>GST ({taxBps / 100}%)</span>
                   <b>{money(totals.tax)}</b>
@@ -989,7 +1019,7 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
                 <button
                   type="button"
                   className="btn"
-                  disabled={!rows.length}
+                  disabled={!rows.length || !active.data?.settings}
                   onClick={() => setPreviewing(true)}
                 >
                   <Eye size={17} /> Preview
@@ -1132,7 +1162,9 @@ export function BillingDesk({ settingsPanel }: { settingsPanel?: React.ReactNode
           <Empty title="No bills yet" />
         )}
       </div>
-      {view === 'bills' && settingsPanel}
+      {settingsOpened && settingsPanel && (
+        <div hidden={view !== 'settings'}>{settingsPanel(active.reload, previewInvoice())}</div>
+      )}
     </>
   );
 }

@@ -596,6 +596,7 @@ test.describe('seller billing desk', () => {
     await expect(page).toHaveURL(/\/admin\/billing$/);
     await expect(page.getByRole('heading', { name: 'BILLING DESK.' })).toBeVisible();
     const nav = page.getByRole('navigation', { name: 'Control room navigation' });
+    await expect(page.getByRole('tab', { name: 'Bill settings' })).toHaveCount(0);
     // Sellers see the billing desk and events (to scan stall stock), nothing else.
     await expect(nav.getByRole('link')).toHaveText(['Billing desk', 'Events']);
     await expect(page.getByRole('button', { name: /Custom item/ })).toHaveCount(0);
@@ -1172,10 +1173,11 @@ test.describe('label designer', () => {
     const copy = 'Logo test ' + unique();
     await page.getByLabel('Design name').fill(copy);
     const canvas = page.locator('.designer-canvas');
-    await canvas.getByText('www.tinykars.com', { exact: true }).dblclick();
-    const text = page.getByLabel('Text', { exact: true });
+    await canvas.getByText('www.tinykars.com', { exact: true }).click();
+    const text = page.getByLabel('Edit sticker text');
     await expect(text).toBeFocused();
     await text.fill('tinykars.com');
+    await text.press('Enter');
     await expect(canvas.getByText('tinykars.com', { exact: true })).toBeVisible();
     await canvas.locator('.label-image').click();
     const replace = page.getByRole('button', { name: 'Replace image or logo' });
@@ -1276,6 +1278,8 @@ test.describe('previews, themes and label files', () => {
     const preview = page.getByRole('dialog', { name: 'Bill preview' });
     await expect(preview).toContainText('Blue Sports Car');
     await expect(preview).toContainText('Number given on submit');
+    await expect(preview).not.toContainText('Not charged');
+    await expect(preview.getByText(/^Tax/)).toHaveCount(0);
     await preview.getByRole('button', { name: 'Back to the bill' }).click();
     await expect(page.locator('table.desk-table tbody tr')).toHaveCount(1);
   });
@@ -1356,5 +1360,233 @@ test.describe('previews, themes and label files', () => {
       printBackground: true,
       pageRanges: '1',
     });
+  });
+});
+
+test.describe('print settings', () => {
+  test.use({ storageState: authFile('superadmin') });
+  test('edits decimal sizes, text, codes, shapes, layers and sheet settings', async ({ page }) => {
+    test.setTimeout(75000);
+    await page.goto('/admin/labels');
+    await page.getByRole('tab', { name: 'Design labels' }).click();
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await button('Copy design').click();
+    const name = 'Settings ' + unique();
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+      .toBeLessThanOrEqual(page.viewportSize()!.width + 1);
+    await expect(page.getByLabel('Design name')).toHaveValue(/ copy$/);
+    await page.getByLabel('Design name').fill(name);
+    const canvas = page.locator('.designer-canvas');
+    const props = page.locator('.designer-props');
+    async function number(field: ReturnType<Page['getByLabel']>, value: string) {
+      await field.fill('');
+      await field.pressSequentially(value);
+      await field.press('Tab');
+      await expect(field).toHaveValue(value);
+    }
+    await number(page.locator('.designer-top').getByLabel('Width mm'), '52.5');
+    await number(page.locator('.designer-top').getByLabel('Height mm'), '29.7');
+    await canvas.getByText('Insta : @tinykars', { exact: true }).click();
+    await page.keyboard.type('Social @tinykars');
+    await page.keyboard.press('Enter');
+    await expect(props.getByLabel('Text', { exact: true })).toHaveValue('Social @tinykars');
+    for (const [field, value] of [
+      ['Left mm', '13.5'],
+      ['Top mm', '5.4'],
+      ['Width mm', '27.1'],
+      ['Height mm', '4.2'],
+      ['Size (pt)', '8.5'],
+    ])
+      await number(props.getByLabel(field), value);
+    await props.getByLabel('Font').selectOption('serif');
+    for (const name of ['B', 'I', 'U', 'White on black', 'Shrink to fit', 'Left', 'Top']) {
+      await props.getByRole('button', { name, exact: true }).click();
+    }
+    await props.getByLabel('Turn').selectOption('180');
+    await button('Rotate 90°').click();
+    await expect(props.getByLabel('Turn')).toHaveValue('270');
+    await button('Undo (Ctrl+Z)').click();
+    await button('Redo (Ctrl+Shift+Z)').click();
+    await props.getByLabel('Turn').selectOption('0');
+    await canvas.getByText('000899', { exact: true }).click();
+    await expect(props.getByLabel('Words before it')).toBeFocused();
+    await expect(props.getByLabel('Shows')).toHaveValue('priceNumber');
+    await button('Add text').click();
+    await page.getByLabel('Edit sticker text').fill('Extra');
+    await page.keyboard.press('Enter');
+    for (const name of [
+      'Duplicate (Ctrl+D)',
+      'Bring to front',
+      'Send to back',
+      'Delete (Del)',
+      'Hide “Extra”',
+      'Show “Extra”',
+      'Lock “Extra”',
+      '“Extra”',
+    ])
+      await button(name).click();
+    await expect(props.getByLabel('Left mm')).toBeDisabled();
+    await expect(button('Delete (Del)')).toBeDisabled();
+    await expect(button('Rotate 90°')).toBeDisabled();
+    await page.keyboard.press('Delete');
+    await button('Unlock “Extra”').click();
+    await expect(button('Delete (Del)')).toBeEnabled();
+    for (const direction of [
+      'Align left',
+      'Align top',
+      'Centre across',
+      'Centre down',
+      'Align right',
+      'Align bottom',
+    ])
+      await button(direction).click();
+    await button('Move “Extra” down').click();
+    await button('Move “Extra” up').click();
+    await button('Add barcode').click();
+    await props.getByLabel('Barcode type').selectOption('code39');
+    await props.getByLabel('Print the number under the bars').check();
+    await props.getByLabel('Holds').selectOption('custom');
+    await props.getByLabel('Text in the code').fill('ABC123');
+    await expect(canvas.getByRole('img', { name: 'Barcode ABC123' })).toBeVisible();
+    await button('Add QR code').click();
+    await props.getByLabel('Holds').selectOption('custom');
+    await props.getByLabel('Text in the code').fill('https://tinykars.com');
+    await button('Add rectangle').click();
+    await number(props.getByLabel('Border mm'), '0.5');
+    await number(props.getByLabel('Rounded corners mm'), '1.2');
+    await props.getByLabel('Fill black').check();
+    for (const name of ['Add circle', 'Add line', 'Zoom in', 'Zoom out', 'Snap to grid'])
+      await button(name).click();
+    await expectNoHorizontalScroll(page);
+    await button('Save design').click();
+    await expect(button('Saved')).toBeVisible();
+    await page.reload();
+    const design = page.getByLabel('Label design');
+    await design.selectOption(
+      (await design.locator('option', { hasText: name }).getAttribute('value'))!,
+    );
+    const preview = page.getByLabel('Label preview');
+    await expect(preview).toContainText('Social @tinykars');
+    await expect(preview.getByRole('img', { name: 'Barcode ABC123' })).toBeVisible();
+    await expect(preview.getByRole('img', { name: 'QR code https://tinykars.com' })).toBeVisible();
+    await page.getByLabel('Paper').selectOption('sheet');
+    await page.getByLabel('Sheet layout').selectOption('a4-40');
+    const firstLabel = page.getByLabel('Start at label no.');
+    await number(firstLabel, '40');
+    await number(page.getByLabel('Across', { exact: true }), '3');
+    await number(page.getByLabel('Down', { exact: true }), '8');
+    await expect(firstLabel).toHaveValue('24');
+    await number(firstLabel, '1');
+    await number(page.getByLabel('Left margin mm'), '3.2');
+    await number(page.getByLabel('Gap across mm'), '1.4');
+    await number(page.getByLabel('Gap down mm'), '1.2');
+    await number(page.getByLabel('Top margin mm'), '2.5');
+    await page.reload();
+    await expect(page.getByLabel('Top margin mm')).toHaveValue('2.5');
+  });
+
+  test('previews, saves and activates bill options and keeps issued bills unchanged', async ({
+    page,
+  }, info) => {
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const tab = (name: string) => page.getByRole('tab', { name, exact: true });
+    const footer = 'Thanks for visiting ' + unique();
+    await page.goto('/admin/billing');
+    await button('Custom item').click();
+    await page.getByLabel('Row 1 item').fill('Display case');
+    await page.getByLabel('Row 1 price').fill('200');
+    await tab('Bill settings').click();
+    await expect(page.getByLabel('Legal business name')).toHaveValue('Tiny Kars');
+    const version = page.getByLabel('Settings version');
+    const original = await version.inputValue();
+    await page.getByLabel('Business address').fill('Shop 10, Main Road');
+    await page.getByLabel('Shop contact or website').fill('tinykars.com');
+    await page.getByLabel('Thank-you message').fill(footer);
+    await page.getByLabel('Returns or exchange terms').fill('Keep your bill for exchanges.');
+    for (const label of [
+      'SKU column',
+      'Row numbers',
+      'Discount column when unused',
+      'Shipping row when free',
+      'Sale channel',
+      'Customer phone and email',
+    ])
+      await page.getByLabel(label).uncheck();
+    await page.getByLabel('Total item count').check();
+    await tab('New bill').click();
+    await tab('Bill settings').click();
+    await expect(page.getByLabel('Thank-you message')).toHaveValue(footer);
+    await page.getByLabel('Tax rate (%)').fill('5');
+    await button('Preview settings').click();
+    const modal = page.getByRole('dialog');
+    await expect(modal).toContainText('Tax (5%)');
+    await expect(modal).toContainText('₹210');
+    await expect(modal).toContainText(footer);
+    await page.keyboard.press('Escape');
+    await page.getByLabel('Tax rate (%)').fill('0');
+    await expectNoHorizontalScroll(page);
+    await page.screenshot({
+      path: 'artifacts/final-qa/bill-settings-' + info.project.name + '.png',
+      fullPage: true,
+    });
+    await button('Save settings draft').click();
+    await expect(button('Activate for new bills')).toBeEnabled();
+    await button('Activate for new bills').click();
+    await expect(version.locator('option:checked')).toHaveText(/^Active/);
+    await tab('New bill').click();
+    await button('Preview').click();
+    await expect(modal).toContainText(footer);
+    await expect(modal).not.toContainText(/Not charged|Shipping|SKU|Counter sale/);
+    await expect(modal.getByText(/^Tax/)).toHaveCount(0);
+    await modal.getByRole('button', { name: 'Submit', exact: true }).click();
+    await expect(page).toHaveURL(/\/billing\/invoices\//);
+    const issuedUrl = page.url();
+    const invoice = page.locator('.bill-document');
+    await expect(invoice).toContainText(footer);
+    await expect(invoice).toContainText('Shop 10, Main Road');
+    await expect(invoice).not.toContainText(/Not charged|Shipping|SKU|Counter sale/);
+    await page.emulateMedia({ media: 'print' });
+    await expect(invoice).toBeVisible();
+    await expect(invoice.getByText(/^Tax/)).toHaveCount(0);
+    await page.emulateMedia({ media: 'screen' });
+    for (const [title, ext] of [
+      ['Download invoice', 'html'],
+      ['Download PDF', 'pdf'],
+    ]) {
+      const download = page.waitForEvent('download');
+      await page.getByRole('link', { name: title, exact: true }).click();
+      const file = await download;
+      const data = await readFile((await file.path())!);
+      if (ext === 'html') {
+        expect(data.toString()).toContain(footer);
+        expect(data.toString()).not.toMatch(/<span>Tax|<span>Shipping|Item \/ SKU/);
+      } else {
+        expect((await PDFDocument.load(data)).getPageCount()).toBe(1);
+        const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+        const task = getDocument({
+          data: new Uint8Array(data),
+          standardFontDataUrl: process.cwd() + '/node_modules/pdfjs-dist/standard_fonts/',
+        });
+        try {
+          const pdf = await task.promise;
+          const content = await (await pdf.getPage(1)).getTextContent();
+          const words = content.items.map((item) => ('str' in item ? item.str : '')).join(' ');
+          expect(words).toContain(footer);
+          expect(words).toMatch(/Items\s+1/);
+          expect(words).not.toMatch(/\b(GST|Tax|Shipping|SKU|Disc)\b|Counter sale/);
+        } finally {
+          await task.destroy();
+        }
+        await file.saveAs('artifacts/final-qa/custom-bill-' + info.project.name + '.pdf');
+      }
+    }
+    await page.goto('/admin/billing');
+    await tab('Bill settings').click();
+    await version.selectOption(original);
+    await button('Activate for new bills').click();
+    await expect(version.locator('option:checked')).toHaveText(/^Active/);
+    await page.goto(issuedUrl);
+    await expect(invoice).toContainText(footer);
   });
 });

@@ -1,3 +1,9 @@
+import {
+  billPresentation,
+  billSwitches,
+  billText,
+  type BillOptions,
+} from '../../src/production/billOptions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from '../http/framework.js';
 import {
@@ -219,6 +225,7 @@ async function readEditRow(db: Db, id: string): Promise<EditRow | null> {
 }
 
 type SettingsRow = {
+  print_options: Partial<BillOptions>;
   id: string;
   legal_name: string;
   gstin: string | null;
@@ -299,6 +306,7 @@ function exposeSettings(row: SettingsRow) {
     gstin: row.gstin,
     invoicePrefix: row.invoice_prefix,
     defaultTaxBps: row.default_tax_bps,
+    printOptions: row.print_options,
     active: row.active,
     createdAt: row.created_at,
     activatedAt: row.activated_at,
@@ -398,13 +406,20 @@ function invoiceDate(value: unknown) {
 
 export function invoiceHtml(invoice: Record<string, unknown>) {
   const settings = invoice.settings_snapshot as Record<string, unknown>;
-  const items = invoice.items as Record<string, unknown>[];
+  const items = invoice.items as (Record<string, unknown> & {
+    quantity: number;
+    discount_paise?: number;
+  })[];
+  const opts = billPresentation(settings, items);
   const rows = items
     .map(
-      (item) => `<tr><td>${escapeHtml(item.name)}<small>${escapeHtml(item.sku)}</small></td>
+      (
+        item,
+        index,
+      ) => `<tr>${opts.showRowNumbers ? '<td>' + (index + 1) + '</td>' : ''}<td>${escapeHtml(item.name)}${opts.showSku ? '<small>' + escapeHtml(item.sku) + '</small>' : ''}</td>
         <td>${escapeHtml(item.hsn || '—')}</td><td>${escapeHtml(item.quantity)}</td>
         <td>₹${(Number(item.unit_price_paise) / 100).toFixed(2)}</td>
-        <td>${Number(item.discount_paise) ? `−₹${(Number(item.discount_paise) / 100).toFixed(2)}` : '—'}</td>
+        ${opts.showDiscount ? `<td>${Number(item.discount_paise) ? `−₹${(Number(item.discount_paise) / 100).toFixed(2)}` : '—'}</td>` : ''}
         <td>₹${((Number(item.line_total_paise) - Number(item.discount_paise || 0)) / 100).toFixed(2)}</td></tr>`,
     )
     .join('');
@@ -429,13 +444,19 @@ export function invoiceHtml(invoice: Record<string, unknown>) {
           .join(' + ')
       : paymentWords[String(invoice.payment_method)] || invoice.payment_method;
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(invoice.invoice_number)}</title>
-<style>@page{size:A4;margin:14mm}body{font:13px Arial,sans-serif;color:#18212d;margin:0}header{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}h1,h2,p{margin:4px 0}.customer{padding:20px 0}table{width:100%;border-collapse:collapse}th,td{padding:9px;border:1px solid #dbe0e6;text-align:left}th{background:#f2f4f7}small{display:block;color:#526072}.totals{width:320px;margin:20px 0 0 auto}.totals p{display:flex;justify-content:space-between}.grand{border-top:2px solid;padding-top:8px;font-size:17px}footer{text-align:center;margin-top:30px}@media print{button{display:none}}</style></head><body>
-<header><div><h1>${escapeHtml(settings.legalName)}</h1>${settings.gstin ? `<p>GSTIN: ${escapeHtml(settings.gstin)}</p>` : ''}</div>
-<div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoiceDate(invoice.created_at))}</p><p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p></div></header>
-<section class="customer"><small>BILL TO</small><h2>${escapeHtml(invoice.customer_name)}</h2><p>${escapeHtml(invoice.customer_address)}</p><p>${escapeHtml([invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · '))}</p></section>
-<table><thead><tr><th>Item / SKU</th><th>HSN</th><th>Qty</th><th>Price</th><th>Disc</th><th>Net price</th></tr></thead><tbody>${rows}</tbody></table>
-<section class="totals"><p><span>Subtotal</span><b>${money(invoice.subtotal_paise)}</b></p><p><span>Discount</span><b>−${money(invoice.discount_paise)}</b></p><p><span>Shipping</span><b>${money(invoice.shipping_paise)}</b></p><p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p><p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
-<p>${escapeHtml(invoice.note)}</p><footer>Thank you for collecting with Tiny Kars.<br><small>Issued invoices are immutable.</small></footer></body></html>`;
+<style>@page{size:A4;margin:14mm}body{font:13px Arial,sans-serif;color:#18212d;margin:0}header{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:16px}h1,h2,p{margin:4px 0;overflow-wrap:anywhere;white-space:pre-line}.customer{padding:20px 0}table{width:100%;border-collapse:collapse}th,td{padding:9px;border:1px solid #dbe0e6;text-align:left}th{background:#f2f4f7}small{display:block;color:#526072}.totals{width:320px;margin:20px 0 0 auto}.totals p{display:flex;justify-content:space-between}.grand{border-top:2px solid;padding-top:8px;font-size:17px}footer{text-align:center;margin-top:30px}@media print{button{display:none}}</style></head><body>
+<header><div><h1>${escapeHtml(settings.legalName)}</h1><p>${escapeHtml(opts.businessAddress)}</p><p>${escapeHtml(opts.contactLine)}</p>${settings.gstin ? `<p>GSTIN: ${escapeHtml(settings.gstin)}</p>` : ''}</div>
+<div><h2>${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h2><b>${escapeHtml(invoice.invoice_number)}</b><p>${escapeHtml(invoiceDate(invoice.created_at))}</p>${opts.showChannel ? `<p>${invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p>` : ''}</div></header>
+<section class="customer"><small>BILL TO</small><h2>${escapeHtml(invoice.customer_name)}</h2><p>${escapeHtml(invoice.customer_address)}</p><p>${opts.showContact ? escapeHtml([invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · ')) : ''}</p></section>
+<table><thead><tr>${opts.showRowNumbers ? '<th>Sl no</th>' : ''}<th>${opts.showSku ? 'Item / SKU' : 'Item'}</th><th>HSN</th><th>Qty</th><th>Price</th>${opts.showDiscount ? '<th>Disc</th>' : ''}<th>Net price</th></tr></thead><tbody>${rows}</tbody></table>
+<section class="totals">
+${opts.showQuantity ? `<p><span>Items</span><b>${opts.quantity}</b></p>` : ''}
+<p><span>Subtotal</span><b>${money(invoice.subtotal_paise)}</b></p>
+${Number(invoice.discount_paise) ? `<p><span>Discount</span><b>−${money(invoice.discount_paise)}</b></p>` : ''}
+${Number(invoice.shipping_paise) || opts.showFreeShipping ? `<p><span>Shipping</span><b>${Number(invoice.shipping_paise) ? money(invoice.shipping_paise) : 'FREE'}</b></p>` : ''}
+${Number(invoice.tax_paise) ? `<p><span>Tax</span><b>${money(invoice.tax_paise)}</b></p>` : ''}
+<p class="grand"><span>Total</span><b>${money(invoice.total_paise)}</b></p><p><span>Payment</span><b>${escapeHtml(payment)}</b></p></section>
+<p>${escapeHtml(invoice.note)}</p><p>${escapeHtml(opts.terms)}</p><footer><p>${escapeHtml(opts.footer)}</p><small>Issued invoices are immutable.</small></footer></body></html>`;
 }
 
 /**
@@ -535,7 +556,11 @@ function couponStatements(
 /** The bill as a PDF to download or send: the same rows and totals as the printed bill. */
 export async function invoicePdf(invoice: Record<string, unknown>) {
   const settings = invoice.settings_snapshot as Record<string, unknown>;
-  const items = invoice.items as Record<string, unknown>[];
+  const items = invoice.items as (Record<string, unknown> & {
+    quantity: number;
+    discount_paise?: number;
+  })[];
+  const opts = billPresentation(settings, items);
   const tenders =
     (invoice.payments as { method: string; amount_paise: number }[] | undefined) ?? [];
   const words: Record<string, string> = {
@@ -550,7 +575,10 @@ export async function invoicePdf(invoice: Record<string, unknown>) {
     String(invoice.invoice_number),
     `${settings.legalName} · ${invoice.invoice_number}`,
   );
-  pdf.heading(String(settings.legalName ?? 'Tiny Kars'), 18);
+  pdf.paragraph(String(settings.legalName ?? 'Tiny Kars'), { size: 18, bold: true });
+  pdf.paragraph(opts.businessAddress);
+  pdf.paragraph(opts.contactLine);
+  if (opts.showChannel) pdf.text(invoice.channel === 'online' ? 'Online order' : 'Counter sale');
   // The GSTIN prints once it is added in the billing settings; nothing is printed until then.
   if (settings.gstin) pdf.text(`GSTIN: ${settings.gstin}`);
   pdf.text(`${settings.gstin ? 'TAX INVOICE' : 'INVOICE'}  ${invoice.invoice_number}`, {
@@ -569,32 +597,35 @@ export async function invoicePdf(invoice: Record<string, unknown>) {
   pdf.text(String(invoice.customer_name), { bold: true, size: 11 });
   const contact = [invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · ');
   if (invoice.customer_address) pdf.text(String(invoice.customer_address));
-  if (contact) pdf.text(contact);
+  if (contact && opts.showContact) pdf.paragraph(contact);
   pdf.space(8);
   pdf.table(
     [
-      { title: 'Sl no', width: 34 },
-      { title: 'SKU', width: 60 },
+      ...(opts.showRowNumbers ? [{ title: 'Sl no', width: 34 }] : []),
+      ...(opts.showSku ? [{ title: 'SKU', width: 60 }] : []),
       { title: 'Product name', width: 190 },
       { title: 'Qty', width: 32, align: 'right' },
       { title: 'Price', width: 70, align: 'right' },
-      { title: 'Disc', width: 60, align: 'right' },
+      ...(opts.showDiscount ? [{ title: 'Disc', width: 60, align: 'right' as const }] : []),
       { title: 'Net price', width: 74, align: 'right' },
     ],
     items.map((item, index) => [
-      String(index + 1),
-      item.sku && item.sku !== 'CUSTOM' ? String(item.sku) : '-',
+      ...(opts.showRowNumbers ? [String(index + 1)] : []),
+      ...(opts.showSku ? [item.sku && item.sku !== 'CUSTOM' ? String(item.sku) : '-'] : []),
       String(item.name),
       String(item.quantity),
       rupees(Number(item.unit_price_paise)),
-      Number(item.discount_paise) ? `-${rupees(Number(item.discount_paise))}` : '-',
+      ...(opts.showDiscount
+        ? [Number(item.discount_paise) ? `-${rupees(Number(item.discount_paise))}` : '-']
+        : []),
       rupees(Number(item.line_total_paise) - Number(item.discount_paise || 0)),
     ]),
   );
   pdf.space(8);
   pdf.pairs(
     [
-      ['Total', rupees(Number(invoice.subtotal_paise))],
+      ...(opts.showQuantity ? [['Items', String(opts.quantity)] as [string, string]] : []),
+      ['Subtotal', rupees(Number(invoice.subtotal_paise))],
       ...(Number(invoice.discount_paise)
         ? ([
             [
@@ -603,8 +634,13 @@ export async function invoicePdf(invoice: Record<string, unknown>) {
             ],
           ] as [string, string][])
         : []),
-      ...(Number(invoice.shipping_paise)
-        ? ([['Shipping', rupees(Number(invoice.shipping_paise))]] as [string, string][])
+      ...(Number(invoice.shipping_paise) || opts.showFreeShipping
+        ? ([
+            [
+              'Shipping',
+              Number(invoice.shipping_paise) ? rupees(Number(invoice.shipping_paise)) : 'FREE',
+            ],
+          ] as [string, string][])
         : []),
       ...(Number(invoice.tax_paise)
         ? ([['GST', rupees(Number(invoice.tax_paise))]] as [string, string][])
@@ -626,7 +662,8 @@ export async function invoicePdf(invoice: Record<string, unknown>) {
     }`,
   );
   if (invoice.note) pdf.text(String(invoice.note), { gap: 8 });
-  pdf.text('Thank you for collecting with Tiny Kars.', { size: 9 });
+  pdf.paragraph(opts.terms);
+  pdf.paragraph(opts.footer, { size: 9 });
   return pdf.save();
 }
 
@@ -709,7 +746,7 @@ export async function registerBillingRoutes(
     async (request, reply) => {
       if (!(await requireIdentityRole(pool, request, reply, auth, ['super_admin']))) return reply;
       const result = await pool.query<SettingsRow>(
-        'SELECT * FROM billing_settings ORDER BY created_at DESC,id DESC LIMIT 100',
+        'SELECT * FROM billing_settings ORDER BY active DESC, created_at DESC,id DESC LIMIT 100',
       );
       return { items: result.rows.map(exposeSettings) };
     },
@@ -721,6 +758,7 @@ export async function registerBillingRoutes(
       gstin?: string | null;
       invoicePrefix: string;
       defaultTaxBps: number;
+      printOptions?: Partial<BillOptions>;
     };
   }>(
     '/api/admin/billing-settings',
@@ -738,6 +776,17 @@ export async function registerBillingRoutes(
             },
             invoicePrefix: { type: 'string', pattern: '^[A-Za-z0-9-]{2,12}$' },
             defaultTaxBps: { type: 'integer', minimum: 0, maximum: 10000 },
+            printOptions: {
+              type: 'object',
+              additionalProperties: false,
+              properties: Object.fromEntries([
+                ...Object.entries(billText).map(([name, [, maxLength]]) => [
+                  name,
+                  { type: 'string', maxLength },
+                ]),
+                ...Object.keys(billSwitches).map((name) => [name, { type: 'boolean' }]),
+              ]),
+            },
           },
         },
       },
@@ -748,8 +797,8 @@ export async function registerBillingRoutes(
       const b = request.body;
       const result = await pool.query<SettingsRow>(
         `INSERT INTO billing_settings
-          (id,legal_name,gstin,invoice_prefix,default_tax_bps,created_by,created_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+          (id,legal_name,gstin,invoice_prefix,default_tax_bps,created_by,created_at,print_options)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
         [
           randomUUID(),
           b.legalName.trim(),
@@ -758,6 +807,7 @@ export async function registerBillingRoutes(
           b.defaultTaxBps,
           session.user.id,
           nowIso(),
+          JSON.stringify(b.printOptions ?? {}),
         ],
       );
       return reply.code(201).send({ settings: exposeSettings(result.rows[0]) });

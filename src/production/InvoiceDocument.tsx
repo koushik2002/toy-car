@@ -1,3 +1,4 @@
+import { billPresentation } from './billOptions';
 import { dateTime, money, type Invoice } from './api';
 
 const paymentWords: Record<string, string> = {
@@ -18,6 +19,7 @@ export function InvoiceDocument({
   className?: string;
 }) {
   const settings = invoice.settings_snapshot;
+  const opts = billPresentation(settings, invoice.items);
   const taxRate = settings.defaultTaxBps / 100;
   const showHsn = invoice.items.some((item) => item.hsn);
   return (
@@ -34,20 +36,24 @@ export function InvoiceDocument({
         />
         <div>
           <h2>{settings.legalName}</h2>
+          {opts.businessAddress && <p>{opts.businessAddress}</p>}
+          {opts.contactLine && <p>{opts.contactLine}</p>}
           {settings.gstin && <p>GSTIN: {settings.gstin}</p>}
         </div>
         <div>
           <h3>{settings.gstin ? 'TAX INVOICE' : 'INVOICE'}</h3>
           <b>{invoice.invoice_number}</b>
           <p>{dateTime(invoice.created_at)} IST</p>
-          <p>{invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p>
+          {opts.showChannel && (
+            <p>{invoice.channel === 'online' ? 'Online order' : 'Counter sale'}</p>
+          )}
         </div>
       </header>
       <section className="bill-customer">
         <small>BILL TO</small>
         <h3>{invoice.customer_name}</h3>
         {invoice.customer_address && <p>{invoice.customer_address}</p>}
-        {(invoice.customer_phone || invoice.customer_email) && (
+        {opts.showContact && (invoice.customer_phone || invoice.customer_email) && (
           <p>{[invoice.customer_phone, invoice.customer_email].filter(Boolean).join(' · ')}</p>
         )}
       </section>
@@ -55,26 +61,28 @@ export function InvoiceDocument({
         <table>
           <thead>
             <tr>
-              <th>Sl no</th>
-              <th>SKU</th>
+              {opts.showRowNumbers && <th>Sl no</th>}
+              {opts.showSku && <th>SKU</th>}
               <th>Product name</th>
               {showHsn && <th>HSN</th>}
               <th>Qty</th>
               <th>Price</th>
-              <th>Disc (₹)</th>
+              {opts.showDiscount && <th>Disc (₹)</th>}
               <th>Net price</th>
             </tr>
           </thead>
           <tbody>
             {invoice.items.map((item, index) => (
               <tr key={index}>
-                <td>{index + 1}</td>
-                <td>{item.sku && item.sku !== 'CUSTOM' ? item.sku : '—'}</td>
+                {opts.showRowNumbers && <td>{index + 1}</td>}
+                {opts.showSku && <td>{item.sku && item.sku !== 'CUSTOM' ? item.sku : '—'}</td>}
                 <td>{item.name}</td>
                 {showHsn && <td>{item.hsn || '—'}</td>}
                 <td>{item.quantity}</td>
                 <td>{money(item.unit_price_paise)}</td>
-                <td>{item.discount_paise ? `−${money(item.discount_paise)}` : '—'}</td>
+                {opts.showDiscount && (
+                  <td>{item.discount_paise ? `−${money(item.discount_paise)}` : '—'}</td>
+                )}
                 <td>{money(item.line_total_paise - (item.discount_paise ?? 0))}</td>
               </tr>
             ))}
@@ -82,6 +90,12 @@ export function InvoiceDocument({
         </table>
       </div>
       <div className="bill-totals">
+        {opts.showQuantity && (
+          <p>
+            <span>Items</span>
+            <b>{opts.quantity}</b>
+          </p>
+        )}
         <p>
           <span>Subtotal</span>
           <b>{money(invoice.subtotal_paise)}</b>
@@ -95,14 +109,18 @@ export function InvoiceDocument({
             <b>−{money(invoice.discount_paise)}</b>
           </p>
         )}
-        <p>
-          <span>Shipping</span>
-          <b>{invoice.shipping_paise ? money(invoice.shipping_paise) : 'FREE'}</b>
-        </p>
-        <p>
-          <span>{invoice.tax_paise ? `Tax (${taxRate}%)` : 'Tax'}</span>
-          <b>{invoice.tax_paise ? money(invoice.tax_paise) : 'Not charged'}</b>
-        </p>
+        {(invoice.shipping_paise > 0 || opts.showFreeShipping) && (
+          <p>
+            <span>Shipping</span>
+            <b>{invoice.shipping_paise ? money(invoice.shipping_paise) : 'FREE'}</b>
+          </p>
+        )}
+        {invoice.tax_paise > 0 && (
+          <p>
+            <span>{taxRate ? `Tax (${taxRate}%)` : 'Tax'}</span>
+            <b>{money(invoice.tax_paise)}</b>
+          </p>
+        )}
         <p className="bill-grand-total">
           <span>Total</span>
           <strong>{money(invoice.total_paise)}</strong>
@@ -125,8 +143,9 @@ export function InvoiceDocument({
             )}
       </div>
       {invoice.note && <p className="bill-note">{invoice.note}</p>}
+      {opts.terms && <p className="bill-note">{opts.terms}</p>}
       <footer>
-        <p>Thank you for collecting with Tiny Kars.</p>
+        {opts.footer && <p>{opts.footer}</p>}
         <small>Issued invoices cannot be changed.</small>
       </footer>
     </article>

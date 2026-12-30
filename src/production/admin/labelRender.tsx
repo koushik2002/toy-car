@@ -210,15 +210,21 @@ function FitText({
   element,
   text,
   editing,
+  onText,
+  onEndEdit,
 }: {
   element: LabelElement;
   text: string;
   editing: boolean;
+  onText?: (text: string) => void;
+  onEndEdit?: () => void;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
   const base = element.fontSize ?? 7;
   const [size, setSize] = useState(base);
+  const typing = Boolean(onText);
   useLayoutEffect(() => {
+    if (typing) return;
     if (!element.autoFit) {
       setSize(base);
       return;
@@ -235,7 +241,17 @@ function FitText({
       box.style.fontSize = `${next}pt`;
     }
     setSize(next);
-  }, [base, element.autoFit, text, element.w, element.h, element.fontFamily, element.bold]);
+  }, [
+    typing,
+    base,
+    element.autoFit,
+    text,
+    element.w,
+    element.h,
+    element.fontFamily,
+    element.bold,
+    element.italic,
+  ]);
   return (
     <span
       ref={ref}
@@ -263,7 +279,25 @@ function FitText({
         color: element.invert ? '#fff' : undefined,
       }}
     >
-      {text || (editing ? `[${fieldNames[element.field ?? 'custom']}]` : '')}
+      {onText ? (
+        <input
+          autoFocus
+          className="inline-label-text"
+          aria-label="Edit sticker text"
+          maxLength={120}
+          value={element.text ?? ''}
+          onChange={(event) => onText(event.currentTarget.value)}
+          onFocus={(event) => event.currentTarget.select()}
+          onBlur={onEndEdit}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === 'Escape') event.currentTarget.blur();
+          }}
+        />
+      ) : (
+        text || (editing ? `[${fieldNames[element.field ?? 'custom']}]` : '')
+      )}
     </span>
   );
 }
@@ -276,12 +310,20 @@ export function LabelView({
   selected = [],
   onPointerDown,
   onEdit,
+  onSelectLayer,
+  inlineId,
+  onText,
+  onEndEdit,
 }: {
   template: Pick<LabelTemplate, 'widthMm' | 'heightMm' | 'elements'>;
   piece: LabelPiece;
   test?: boolean;
   selected?: string[];
   onEdit?: (element: LabelElement) => void;
+  onSelectLayer?: (element: LabelElement) => void;
+  inlineId?: string | null;
+  onText?: (id: string, text: string) => void;
+  onEndEdit?: () => void;
   onPointerDown?: (
     event: ReactPointerEvent,
     element: LabelElement,
@@ -317,7 +359,19 @@ export function LabelView({
           );
         else if (element.type === 'line') body = <span className="label-line" />;
         else if (element.type === 'text')
-          body = <FitText element={element} text={fieldText(element, piece)} editing={editing} />;
+          body = (
+            <FitText
+              element={element}
+              text={fieldText(element, piece)}
+              editing={editing}
+              onText={
+                isSelected && inlineId === element.id && onText
+                  ? (text) => onText(element.id, text)
+                  : undefined
+              }
+              onEndEdit={onEndEdit}
+            />
+          );
         const shape =
           element.type === 'box' || element.type === 'ellipse'
             ? {
@@ -344,6 +398,13 @@ export function LabelView({
               ...shape,
             }}
             onPointerDown={editing ? (event) => onPointerDown!(event, element, 'move') : undefined}
+            onClick={
+              onSelectLayer
+                ? (e) => {
+                    if (!e.shiftKey && !e.metaKey && !e.ctrlKey) onSelectLayer(element);
+                  }
+                : undefined
+            }
             onDoubleClick={onEdit ? () => onEdit(element) : undefined}
           >
             {body}

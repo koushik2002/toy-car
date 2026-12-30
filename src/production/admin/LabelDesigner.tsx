@@ -1,3 +1,4 @@
+import { LabelNumber } from './LabelNumber';
 import {
   useCallback,
   useEffect,
@@ -219,6 +220,8 @@ export function LabelDesigner({
   const clipboard = useRef<LabelElement[]>([]);
   const imageRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const [inlineId, setInlineId] = useState<string | null>(null);
+  const moved = useRef(false);
   const editTextRef = useRef<HTMLInputElement>(null);
   const replacing = useRef<string | null>(null);
   function chooseImage(id: string | null) {
@@ -263,6 +266,23 @@ export function LabelDesigner({
   const snap = (value: number) => Math.round(value / step) * step;
   const chosen = draft?.elements.filter((element) => selected.includes(element.id)) ?? [];
   const one = chosen.length === 1 ? chosen[0] : null;
+  const canEditSelection = chosen.length > 0 && !chosen.some((e) => e.locked);
+
+  function editLayer(element: LabelElement) {
+    setSelected([element.id]);
+    if (element.locked) return;
+    if (element.type === 'text' && (!element.field || element.field === 'custom')) {
+      setInlineId(element.id);
+    } else if (
+      element.type === 'text' ||
+      (element.field === 'custom' && ['barcode', 'qr'].includes(element.type))
+    ) {
+      requestAnimationFrame(() => {
+        editTextRef.current?.focus();
+        editTextRef.current?.select();
+      });
+    }
+  }
 
   /** Every change goes through here, so it can be undone. */
   const commit = useCallback((change: (current: Draft) => Draft) => {
@@ -298,6 +318,7 @@ export function LabelDesigner({
     const id = elementId(element.type);
     commit((current) => ({ ...current, elements: [...current.elements, { ...element, id }] }));
     setSelected([id]);
+    if (element.type === 'text' && element.field === 'custom') setInlineId(id);
   }
   const addText = (field: LabelField) =>
     add({
@@ -315,6 +336,7 @@ export function LabelDesigner({
       ...(field === 'code' ? { fontFamily: 'mono' as const } : {}),
     });
   const remove = () => {
+    if (!canEditSelection) return;
     commit((current) => ({
       ...current,
       elements: current.elements.filter((element) => !selected.includes(element.id)),
@@ -410,6 +432,7 @@ export function LabelDesigner({
     event.stopPropagation();
     // Leave the inspector when selecting a layer, so arrow keys nudge the selection.
     if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
+    moved.current = mode === 'resize';
     const additive = event.shiftKey || event.metaKey || event.ctrlKey;
     let ids = selected;
     if (additive && mode === 'move') {
@@ -436,6 +459,7 @@ export function LabelDesigner({
         // One undo step for the whole drag.
         setPast((list) => [...list.slice(-99), draftRef.current!]);
         setFuture([]);
+        moved.current = true;
         pushed = true;
       }
       setDraft((current) =>
@@ -795,25 +819,18 @@ export function LabelDesigner({
           />
           <div className="designer-size">
             W
-            <input
-              aria-label="Width mm"
-              inputMode="decimal"
+            <LabelNumber
+              label="Width mm"
+              min={10}
               value={draft.widthMm}
-              onChange={(event) =>
-                commit((c) => ({ ...c, widthMm: clamp(Number(event.target.value) || 10, 10, 300) }))
-              }
+              onValue={(widthMm) => commit((c) => ({ ...c, widthMm }))}
             />
             × H
-            <input
-              aria-label="Height mm"
-              inputMode="decimal"
+            <LabelNumber
+              label="Height mm"
+              min={10}
               value={draft.heightMm}
-              onChange={(event) =>
-                commit((c) => ({
-                  ...c,
-                  heightMm: clamp(Number(event.target.value) || 10, 10, 300),
-                }))
-              }
+              onValue={(heightMm) => commit((c) => ({ ...c, heightMm }))}
             />
             mm
           </div>
@@ -905,70 +922,70 @@ export function LabelDesigner({
               'Rotate 90°',
               <RotateCw size={16} />,
               () => patchElements(selected, (e) => ({ rotate: ((e.rotate ?? 0) + 90) % 360 })),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Bring to front',
               <ArrowUpToLine size={16} />,
               () => order('front'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Send to back',
               <ArrowDownToLine size={16} />,
               () => order('back'),
-              !chosen.length,
+              !canEditSelection,
             )}
-            {tool('Delete (Del)', <Trash2 size={16} />, remove, !chosen.length)}
+            {tool('Delete (Del)', <Trash2 size={16} />, remove, !canEditSelection)}
           </div>
           <div className="tool-group" aria-label="Align">
             {tool(
               'Align left',
               <AlignStartVertical size={16} />,
               () => align('left'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Centre across',
               <AlignCenterVertical size={16} />,
               () => align('centerX'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Align right',
               <AlignEndVertical size={16} />,
               () => align('right'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Align top',
               <AlignStartHorizontal size={16} />,
               () => align('top'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Centre down',
               <AlignCenterHorizontal size={16} />,
               () => align('middle'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Align bottom',
               <AlignEndHorizontal size={16} />,
               () => align('bottom'),
-              !chosen.length,
+              !canEditSelection,
             )}
             {tool(
               'Space evenly across',
               <AlignHorizontalSpaceAround size={16} />,
               () => distribute('x'),
-              chosen.length < 3,
+              !canEditSelection || chosen.length < 3,
             )}
             {tool(
               'Space evenly down',
               <AlignVerticalSpaceAround size={16} />,
               () => distribute('y'),
-              chosen.length < 3,
+              !canEditSelection || chosen.length < 3,
             )}
           </div>
           <div className="tool-group" aria-label="View">
@@ -1042,14 +1059,14 @@ export function LabelDesigner({
                   piece={samplePiece}
                   selected={selected}
                   onPointerDown={startDrag}
+                  inlineId={inlineId}
+                  onText={(id, text) => patchElements([id], () => ({ text }))}
+                  onEndEdit={() => setInlineId(null)}
+                  onSelectLayer={(element) => {
+                    if (!moved.current && selected.length <= 1) editLayer(element);
+                  }}
                   onEdit={(element) => {
-                    setSelected([element.id]);
-                    if (element.type === 'image') chooseImage(element.id);
-                    if (element.type === 'text')
-                      requestAnimationFrame(() => {
-                        editTextRef.current?.focus();
-                        editTextRef.current?.select();
-                      });
+                    if (element.type === 'image' && !element.locked) chooseImage(element.id);
                   }}
                 />
               </div>
@@ -1057,14 +1074,15 @@ export function LabelDesigner({
           </div>
         </div>
         <p className="muted small-print">
-          Double-click text to edit or a logo to replace it. Shift-click to select more. Drag to
-          move, drag the red corner to resize. Arrow keys nudge, Ctrl+Z undoes, Ctrl+D duplicates.
-          Shown with a sample car.
+          Click text to type. SKU and price come from stock. Double-click a logo to replace it.
+          Shift-click to select more. Drag to move, drag the red corner to resize. Arrow keys nudge,
+          Ctrl+Z undoes, Ctrl+D duplicates. Shown with a sample car.
         </p>
       </section>
 
       <aside className="panel designer-props">
         <Properties
+          key={selected.join(',')}
           draft={draft}
           chosen={chosen}
           editTextRef={editTextRef}
@@ -1078,15 +1096,15 @@ export function LabelDesigner({
             <li key={element.id} className={selected.includes(element.id) ? 'active' : ''}>
               <button
                 className="layer-name"
-                onClick={(event) =>
-                  setSelected((current) =>
-                    event.shiftKey
-                      ? current.includes(element.id)
+                onClick={(event) => {
+                  if (!event.shiftKey) editLayer(element);
+                  else
+                    setSelected((current) =>
+                      current.includes(element.id)
                         ? current.filter((id) => id !== element.id)
-                        : [...current, element.id]
-                      : [element.id],
-                  )
-                }
+                        : [...current, element.id],
+                    );
+                }}
               >
                 {layerName(element)}
               </button>
@@ -1101,7 +1119,7 @@ export function LabelDesigner({
               <button
                 className="tool"
                 aria-label={`${element.locked ? 'Unlock' : 'Lock'} ${layerName(element)}`}
-                title={element.locked ? 'Locked: cannot move' : 'Lock'}
+                title={element.locked ? 'Unlock to edit' : 'Lock'}
                 onClick={() => patchElements([element.id], (e) => ({ locked: !e.locked }))}
               >
                 {element.locked ? <Lock size={14} /> : <Unlock size={14} />}
@@ -1109,6 +1127,7 @@ export function LabelDesigner({
               <button
                 className="tool"
                 aria-label={`Move ${layerName(element)} up`}
+                disabled={element.locked || element === draft.elements.at(-1)}
                 onClick={() => moveLayer(element.id, 1)}
               >
                 <Plus size={12} />
@@ -1116,6 +1135,7 @@ export function LabelDesigner({
               <button
                 className="tool"
                 aria-label={`Move ${layerName(element)} down`}
+                disabled={element.locked || element === draft.elements[0]}
                 onClick={() => moveLayer(element.id, -1)}
               >
                 <Minus size={12} />
@@ -1167,273 +1187,274 @@ function Properties({
   const number = (key: 'x' | 'y' | 'w' | 'h', label: string) => (
     <label key={key}>
       {label}
-      <input
-        inputMode="decimal"
-        value={one ? one[key] : ''}
-        placeholder={one ? '' : 'mixed'}
-        disabled={!one}
-        onChange={(event) =>
-          patch({
-            [key]: clamp(
-              Number(event.target.value) || 0,
-              key === 'w' || key === 'h' ? 0.3 : 0,
-              300,
-            ),
-          })
-        }
-      />
+      {one ? (
+        <LabelNumber
+          min={key === 'w' || key === 'h' ? 0.3 : 0}
+          value={one[key]}
+          onValue={(n) => patch({ [key]: n })}
+        />
+      ) : (
+        <input disabled placeholder="mixed" />
+      )}
     </label>
   );
   return (
     <>
       <h2>{one ? layerName(one).toUpperCase() : `${chosen.length} CHOSEN`}</h2>
-      {one?.type === 'image' && (
-        <>
-          <button className="btn btn-small" type="button" onClick={replaceImage}>
-            Replace image or logo
-          </button>
-          <p className="muted small-print">
-            PNG, JPG or WebP. Text inside a picture is part of the image. Use Add text for editable
-            wording.
-          </p>
-        </>
+      {chosen.some((e) => e.locked) && (
+        <p className="muted">Selection includes a locked layer. Unlock it in Layers to edit it.</p>
       )}
-      <div className="label-prop-grid">
-        {number('x', 'Left mm')}
-        {number('y', 'Top mm')}
-        {number('w', 'Width mm')}
-        {number('h', 'Height mm')}
-      </div>
-      {allText && (
-        <>
-          {one && (
-            <>
+      <fieldset className="layer-controls" disabled={chosen.some((e) => e.locked)}>
+        {one?.type === 'image' && (
+          <>
+            <button className="btn btn-small" type="button" onClick={replaceImage}>
+              Replace image or logo
+            </button>
+            <p className="muted small-print">
+              PNG, JPG or WebP. Text inside a picture is part of the image. Use Add text for
+              editable wording.
+            </p>
+          </>
+        )}
+        <div className="label-prop-grid">
+          {number('x', 'Left mm')}
+          {number('y', 'Top mm')}
+          {number('w', 'Width mm')}
+          {number('h', 'Height mm')}
+        </div>
+        {allText && (
+          <>
+            {one && (
+              <>
+                <label>
+                  Shows
+                  <select
+                    value={one.field ?? 'custom'}
+                    onChange={(event) => {
+                      const field = event.target.value as LabelField;
+                      patch({
+                        field,
+                        text: field === 'custom' && one.field === 'shop' ? 'TINY KARS' : '',
+                      });
+                    }}
+                  >
+                    {(Object.keys(fieldNames) as LabelField[]).map((field) => (
+                      <option key={field} value={field}>
+                        {fieldNames[field]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  {!one.field || one.field === 'custom' ? 'Text' : 'Words before it'}
+                  <input
+                    ref={editTextRef}
+                    value={one.text ?? ''}
+                    maxLength={120}
+                    onChange={(event) => patch({ text: event.target.value })}
+                  />
+                </label>
+                {one.field && one.field !== 'custom' && (
+                  <>
+                    <p className="muted small-print">
+                      This value comes from{' '}
+                      {one.field === 'shop' ? 'the shop name' : 'the selected field'}. Fixed text
+                      prints the same on every sticker.
+                    </p>
+                    <button
+                      className="btn btn-small"
+                      type="button"
+                      onClick={() => {
+                        patch({
+                          field: 'custom',
+                          text: one.field === 'shop' ? 'TINY KARS' : (one.text ?? ''),
+                        });
+                        requestAnimationFrame(() => editTextRef.current?.focus());
+                      }}
+                    >
+                      Use fixed text
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+            <div className="label-prop-grid">
               <label>
-                Shows
+                Font
                 <select
-                  value={one.field ?? 'custom'}
-                  onChange={(event) => {
-                    const field = event.target.value as LabelField;
+                  value={first.fontFamily ?? (first.mono ? 'mono' : 'sans')}
+                  onChange={(event) =>
                     patch({
-                      field,
-                      text: field === 'custom' && one.field === 'shop' ? 'TINY KARS' : '',
-                    });
-                  }}
+                      fontFamily: event.target.value as LabelElement['fontFamily'],
+                      mono: false,
+                    })
+                  }
                 >
-                  {(Object.keys(fieldNames) as LabelField[]).map((field) => (
-                    <option key={field} value={field}>
-                      {fieldNames[field]}
-                    </option>
-                  ))}
+                  <option value="sans">Arial</option>
+                  <option value="condensed">Narrow</option>
+                  <option value="serif">Serif</option>
+                  <option value="mono">Typewriter</option>
                 </select>
               </label>
               <label>
-                {!one.field || one.field === 'custom' ? 'Text' : 'Words before it'}
-                <input
-                  ref={editTextRef}
-                  value={one.text ?? ''}
-                  maxLength={120}
-                  onChange={(event) => patch({ text: event.target.value })}
+                Size (pt)
+                <LabelNumber
+                  value={first.fontSize ?? 7}
+                  min={4}
+                  max={72}
+                  onValue={(fontSize) => patch({ fontSize })}
                 />
               </label>
-              {one.field && one.field !== 'custom' && (
-                <>
-                  <p className="muted small-print">
-                    This value comes from{' '}
-                    {one.field === 'shop' ? 'the shop name' : 'the selected field'}. Fixed text
-                    prints the same on every sticker.
-                  </p>
-                  <button
-                    className="btn btn-small"
-                    type="button"
-                    onClick={() => {
-                      patch({
-                        field: 'custom',
-                        text: one.field === 'shop' ? 'TINY KARS' : (one.text ?? ''),
-                      });
-                      editTextRef.current?.focus();
-                    }}
-                  >
-                    Use fixed text
-                  </button>
-                </>
-              )}
-            </>
-          )}
-          <div className="label-prop-grid">
+            </div>
+            <div className="segmented" role="group" aria-label="Text style">
+              {(
+                [
+                  ['bold', 'B'],
+                  ['italic', 'I'],
+                  ['underline', 'U'],
+                  ['invert', 'White on black'],
+                  ['autoFit', 'Shrink to fit'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={Boolean(first[key])}
+                  className={first[key] ? 'on' : ''}
+                  onClick={() => patch({ [key]: !first[key] })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="segmented" role="group" aria-label="Align across">
+              {(['left', 'center', 'right'] as const).map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={(first.align ?? 'center') === value}
+                  className={(first.align ?? 'center') === value ? 'on' : ''}
+                  onClick={() => patch({ align: value })}
+                >
+                  {value === 'center' ? 'Centre' : value[0].toUpperCase() + value.slice(1)}
+                </button>
+              ))}
+            </div>
+            <div className="segmented" role="group" aria-label="Align down">
+              {(['top', 'middle', 'bottom'] as const).map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={(first.vAlign ?? 'middle') === value}
+                  className={(first.vAlign ?? 'middle') === value ? 'on' : ''}
+                  onClick={() => patch({ vAlign: value })}
+                >
+                  {value[0].toUpperCase() + value.slice(1)}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        {one?.type === 'barcode' && (
+          <>
             <label>
-              Font
+              Barcode type
               <select
-                value={first.fontFamily ?? (first.mono ? 'mono' : 'sans')}
+                value={one.symbology ?? 'code128'}
                 onChange={(event) =>
-                  patch({
-                    fontFamily: event.target.value as LabelElement['fontFamily'],
-                    mono: false,
-                  })
+                  patch({ symbology: event.target.value as LabelElement['symbology'] })
                 }
               >
-                <option value="sans">Arial</option>
-                <option value="condensed">Narrow</option>
-                <option value="serif">Serif</option>
-                <option value="mono">Typewriter</option>
+                <option value="code128">Code 128 (works with any SKU)</option>
+                <option value="code39">Code 39</option>
+                <option value="ean13">EAN-13 (12–13 digits only)</option>
               </select>
             </label>
-            <label>
-              Size (pt)
+            <label className="check-row">
               <input
-                inputMode="decimal"
-                value={first.fontSize ?? 7}
-                onChange={(event) =>
-                  patch({ fontSize: clamp(Number(event.target.value) || 7, 4, 72) })
-                }
+                type="checkbox"
+                checked={Boolean(one.showText)}
+                onChange={(event) => patch({ showText: event.target.checked })}
               />
+              Print the number under the bars
             </label>
-          </div>
-          <div className="segmented" role="group" aria-label="Text style">
-            {(
-              [
-                ['bold', 'B'],
-                ['italic', 'I'],
-                ['underline', 'U'],
-                ['invert', 'White on black'],
-                ['autoFit', 'Shrink to fit'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={Boolean(first[key])}
-                className={first[key] ? 'on' : ''}
-                onClick={() => patch({ [key]: !first[key] })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="segmented" role="group" aria-label="Align across">
-            {(['left', 'center', 'right'] as const).map((value) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={(first.align ?? 'center') === value}
-                className={(first.align ?? 'center') === value ? 'on' : ''}
-                onClick={() => patch({ align: value })}
-              >
-                {value === 'center' ? 'Centre' : value[0].toUpperCase() + value.slice(1)}
-              </button>
-            ))}
-          </div>
-          <div className="segmented" role="group" aria-label="Align down">
-            {(['top', 'middle', 'bottom'] as const).map((value) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={(first.vAlign ?? 'middle') === value}
-                className={(first.vAlign ?? 'middle') === value ? 'on' : ''}
-                onClick={() => patch({ vAlign: value })}
-              >
-                {value[0].toUpperCase() + value.slice(1)}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-      {one?.type === 'barcode' && (
-        <>
+          </>
+        )}
+        {(one?.type === 'barcode' || one?.type === 'qr') && (
           <label>
-            Barcode type
+            Holds
             <select
-              value={one.symbology ?? 'code128'}
-              onChange={(event) =>
-                patch({ symbology: event.target.value as LabelElement['symbology'] })
-              }
+              value={one.field === 'custom' ? 'custom' : 'code'}
+              onChange={(event) => {
+                patch({ field: event.target.value as LabelField });
+                if (event.target.value === 'custom')
+                  requestAnimationFrame(() => editTextRef.current?.focus());
+              }}
             >
-              <option value="code128">Code 128 (works with any SKU)</option>
-              <option value="code39">Code 39</option>
-              <option value="ean13">EAN-13 (12–13 digits only)</option>
+              <option value="code">The piece&rsquo;s SKU</option>
+              <option value="custom">Fixed text (same on every label)</option>
             </select>
           </label>
-          <label className="check-row">
+        )}
+        {(one?.type === 'barcode' || one?.type === 'qr') && one.field === 'custom' && (
+          <label>
+            Text in the code
             <input
-              type="checkbox"
-              checked={Boolean(one.showText)}
-              onChange={(event) => patch({ showText: event.target.checked })}
+              ref={editTextRef}
+              value={one.text ?? ''}
+              maxLength={120}
+              onChange={(event) => patch({ text: event.target.value })}
+              placeholder="https://tinykars.in"
             />
-            Print the number under the bars
           </label>
-        </>
-      )}
-      {(one?.type === 'barcode' || one?.type === 'qr') && (
+        )}
+        {(first.type === 'box' || first.type === 'ellipse') && (
+          <>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(first.fill)}
+                onChange={(event) => patch({ fill: event.target.checked })}
+              />
+              Fill black
+            </label>
+            {!first.fill && (
+              <label>
+                Border mm
+                <LabelNumber
+                  value={first.border ?? 0.3}
+                  min={0}
+                  max={3}
+                  onValue={(border) => patch({ border })}
+                />
+              </label>
+            )}
+            {first.type === 'box' && (
+              <label>
+                Rounded corners mm
+                <LabelNumber
+                  value={first.radius ?? 0}
+                  min={0}
+                  max={20}
+                  onValue={(radius) => patch({ radius })}
+                />
+              </label>
+            )}
+          </>
+        )}
         <label>
-          Holds
+          Turn
           <select
-            value={one.field === 'custom' ? 'custom' : 'code'}
-            onChange={(event) => patch({ field: event.target.value as LabelField })}
+            value={String(first.rotate ?? 0)}
+            onChange={(event) => patch({ rotate: Number(event.target.value) })}
           >
-            <option value="code">The piece&rsquo;s SKU</option>
-            <option value="custom">Fixed text (same on every label)</option>
+            <option value="0">Upright</option>
+            <option value="90">90° right</option>
+            <option value="180">Upside down</option>
+            <option value="270">90° left</option>
           </select>
         </label>
-      )}
-      {(one?.type === 'barcode' || one?.type === 'qr') && one.field === 'custom' && (
-        <label>
-          Text in the code
-          <input
-            value={one.text ?? ''}
-            maxLength={120}
-            onChange={(event) => patch({ text: event.target.value })}
-            placeholder="https://tinykars.in"
-          />
-        </label>
-      )}
-      {(first.type === 'box' || first.type === 'ellipse') && (
-        <>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={Boolean(first.fill)}
-              onChange={(event) => patch({ fill: event.target.checked })}
-            />
-            Fill black
-          </label>
-          {!first.fill && (
-            <label>
-              Border mm
-              <input
-                inputMode="decimal"
-                value={first.border ?? 0.3}
-                onChange={(event) =>
-                  patch({ border: clamp(Number(event.target.value) || 0, 0, 3) })
-                }
-              />
-            </label>
-          )}
-          {first.type === 'box' && (
-            <label>
-              Rounded corners mm
-              <input
-                inputMode="decimal"
-                value={first.radius ?? 0}
-                onChange={(event) =>
-                  patch({ radius: clamp(Number(event.target.value) || 0, 0, 20) })
-                }
-              />
-            </label>
-          )}
-        </>
-      )}
-      <label>
-        Turn
-        <select
-          value={String(first.rotate ?? 0)}
-          onChange={(event) => patch({ rotate: Number(event.target.value) })}
-        >
-          <option value="0">Upright</option>
-          <option value="90">90° right</option>
-          <option value="180">Upside down</option>
-          <option value="270">90° left</option>
-        </select>
-      </label>
+      </fieldset>
     </>
   );
 }

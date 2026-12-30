@@ -1,3 +1,4 @@
+import { LabelNumber } from './LabelNumber';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
@@ -51,11 +52,19 @@ const sheetPresets: Record<string, Omit<Paper, 'mode' | 'startAt'> & { name: str
 };
 const paperKey = 'tinykars-label-paper';
 const defaultPaper: Paper = { mode: 'roll', ...sheetPresets['a4-24'], startAt: 1 };
+const sheetCount = (value: number | undefined, fallback: number) =>
+  value !== undefined && Number.isInteger(value) && value >= 1 && value <= 50 ? value : fallback;
 function loadPaper(): Paper {
   try {
     const saved = JSON.parse(localStorage.getItem(paperKey) || 'null') as Partial<Paper> | null;
     if (saved && (saved.mode === 'roll' || saved.mode === 'sheet'))
-      return { ...defaultPaper, ...saved, startAt: 1 };
+      return {
+        ...defaultPaper,
+        ...saved,
+        columns: sheetCount(saved.columns, 3),
+        rows: sheetCount(saved.rows, 8),
+        startAt: 1,
+      };
   } catch {
     // Fall back to the defaults.
   }
@@ -225,8 +234,7 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
       />
     );
   const previewScale = Math.min(2, 80 / template.widthMm, 60 / template.heightMm);
-  const setNumber = (key: keyof Paper, value: string) =>
-    setPaper((current) => ({ ...current, [key]: Number(value) || 0 }));
+
   return (
     <div className="label-print-layout">
       <section className="panel">
@@ -371,6 +379,7 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
                   if (preset) {
                     setPaper((current) => ({
                       ...current,
+                      startAt: Math.min(current.startAt, preset.columns * preset.rows),
                       columns: preset.columns,
                       rows: preset.rows,
                       top: preset.top,
@@ -398,14 +407,22 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
                 ['gapX', 'Gap across mm'],
                 ['gapY', 'Gap down mm'],
                 ['startAt', 'Start at label no.'],
-              ] as [keyof Paper, string][]
+              ] as [Exclude<keyof Paper, 'mode'>, string][]
             ).map(([key, label]) => (
               <label key={key}>
                 {label}
-                <input
-                  inputMode="decimal"
-                  value={String(paper[key])}
-                  onChange={(event) => setNumber(key, event.target.value)}
+                <LabelNumber
+                  value={paper[key]}
+                  whole={['columns', 'rows', 'startAt'].includes(key)}
+                  min={['columns', 'rows', 'startAt'].includes(key) ? 1 : 0}
+                  max={key === 'startAt' ? perSheet : ['columns', 'rows'].includes(key) ? 50 : 300}
+                  onValue={(value) =>
+                    setPaper((current) => {
+                      const next = { ...current, [key]: value };
+                      next.startAt = Math.min(next.startAt, next.columns * next.rows);
+                      return next;
+                    })
+                  }
                 />
               </label>
             ))}

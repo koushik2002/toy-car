@@ -93,6 +93,7 @@ export const jsonColumns = new Set([
   'payload',
   'postcode_rates',
   'raw',
+  'print_options',
   'settings_snapshot',
 ]);
 

@@ -1947,6 +1947,9 @@
 }
 .tool-group {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   gap: 2px;
   padding-right: 8px;
   border-right: 1px solid var(--line);
@@ -1988,6 +1991,7 @@
   min-width: 48px;
 }
 .designer .tool-select {
+  max-width: 100%;
   width: auto;
   height: 32px;
   padding: 0 8px;
@@ -2115,7 +2119,8 @@
   border: 0.2mm dashed #b42318;
   text-align: center;
 }
-.designer-props > button,
+.designer-props button,
+.designer-props select,
 .designer-props input {
   scroll-margin-block: 110px 28px;
 }
@@ -2171,6 +2176,8 @@
   height: 26px;
 }
 .layer-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   flex: 1;
   padding: 5px 8px;
   border: 0;
@@ -3017,4 +3024,101 @@ body.staff-light .modal {
 }
 .garage-settings label {
   margin-top: 20px;
+}
+
+.bill-config fieldset {
+  min-width: 0;
+  margin: 18px 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.bill-config .cr-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 0;
+}
+.bill-config legend {
+  padding: 0 6px;
+  font-weight: 700;
+}
+.bill-config .billing-field-grid {
+  row-gap: 12px;
+}
+.bill-config textarea {
+  width: 100%;
+  resize: vertical;
+}
+.bill-config > label {
+  display: block;
+  margin-top: 14px;
+}
+.bill-config select {
+  max-width: 100%;
+}
+.desk-tabs {
+  flex-wrap: wrap;
+}
+.bill-document :is(.bill-heading, .bill-note, footer) {
+  overflow-wrap: anywhere;
+}
+.bill-document :is(.bill-heading, footer) p,
+.bill-document .bill-note {
+  white-space: pre-line;
+}
+@media (max-width: 500px) {
+  .designer-props .segmented button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .designer-props :is(input, select),
+  .bill-config :is(input, select, textarea) {
+    font-size: 16px;
+  }
+  .desk-tabs button {
+    padding-inline: 10px;
+  }
+  .desk-bill-preview {
+    padding: 6px;
+  }
+}
+.designer-props h2 {
+  overflow-wrap: anywhere;
+}
+.designer-props .layer-controls {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.designer-props .layer-controls > label {
+  display: block;
+  margin-bottom: 10px;
+}
+.designer-props .layer-controls > .check-row {
+  display: flex;
+}
+.designer .designer-canvas .label-el-text:not(.label-el-locked) {
+  cursor: text;
+}
+.designer .designer-canvas .label-text input.inline-label-text {
+  all: unset;
+  box-sizing: border-box;
+  display: block;
+  min-width: 0;
+  width: 100%;
+  color: inherit;
+  caret-color: #ef3340;
+  cursor: text;
+  user-select: text;
+}
+.designer input:focus,
+.designer select:focus,
+.label-sheet-settings input:focus {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+.desk[hidden],
+.table-panel[hidden] {
+  display: none;
 }

@@ -87,6 +87,23 @@ export class PdfWriter {
     });
     this.y -= size + (options.gap ?? 4);
   }
+  /** Wrap user-entered bill details instead of truncating terms or addresses. */
+  paragraph(value: string, options: { size?: number; bold?: boolean } = {}) {
+    if (!value.trim()) return;
+    const font = options.bold ? this.bold : this.regular;
+    const width = this.width - this.margin * 2;
+    for (const line of value.split(/\r?\n/)) {
+      let rest = printable(line.trim());
+      while (rest) {
+        let end = rest.length;
+        while (end > 1 && font.widthOfTextAtSize(rest.slice(0, end), options.size ?? 10) > width)
+          end--;
+        if (end < rest.length && rest.lastIndexOf(' ', end) > 0) end = rest.lastIndexOf(' ', end);
+        this.text(rest.slice(0, end), options);
+        rest = rest.slice(end).trimStart();
+      }
+    }
+  }
   /** Label on the left, value on the right, for totals. */
   pairs(rows: [string, string][], options: { boldLast?: boolean } = {}) {
     const x = this.width - this.margin - 240;

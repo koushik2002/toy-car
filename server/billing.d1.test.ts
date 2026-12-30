@@ -112,11 +112,30 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
         })
       ).statusCode,
     ).toBe(403);
+    for (const printOptions of [
+      { showSku: 'yes' },
+      { terms: 'x'.repeat(401) },
+      { hideTax: true },
+    ]) {
+      const invalid = await app.inject({
+        method: 'POST',
+        url: '/api/admin/billing-settings',
+        headers: ownerHeaders,
+        payload: { legalName: 'Tiny Kars', invoicePrefix: 'TK', defaultTaxBps: 0, printOptions },
+      });
+      expect(invalid.statusCode).toBe(400);
+    }
+    const printOptions = {
+      footer: 'Thanks <collector>',
+      terms: 'Keep your receipt.',
+      showFreeShipping: false,
+      showQuantity: true,
+    };
     const settings = await app.inject({
       method: 'POST',
       url: '/api/admin/billing-settings',
       headers: ownerHeaders,
-      payload: { legalName: 'Tiny Kars', invoicePrefix: 'TK', defaultTaxBps: 1800 },
+      payload: { legalName: 'Tiny Kars', invoicePrefix: 'TK', defaultTaxBps: 1800, printOptions },
     });
     expect(settings.statusCode).toBe(201);
     expect(
@@ -203,6 +222,12 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     expect(downloaded.statusCode).toBe(200);
     expect(downloaded.headers['content-disposition']).toContain('.html');
     expect(downloaded.body).toContain(productSku);
+    expect(downloaded.body).toContain('Thanks &lt;collector&gt;');
+    expect(downloaded.body).toContain('Keep your receipt.');
+    expect(downloaded.body).toContain('<span>Tax</span><b>₹36.00</b>');
+    expect(downloaded.body).not.toContain('<span>Shipping</span>');
+    expect(downloaded.body).toContain('<span>Items</span><b>2</b>');
+    expect(issued.json().invoice.settings_snapshot.printOptions).toEqual(printOptions);
     const onlineOrderId = randomUUID();
     await pool.query(
       `INSERT INTO commerce_orders
@@ -245,6 +270,8 @@ describe('Billing desk, counter bills, split payments and bill edits (D1)', () =
     expect(customerDownload.headers['content-disposition']).toContain('.html');
     expect(customerDownload.body).toContain(productSku);
     expect(customerDownload.body).toContain('Local test payment');
+    expect(customerDownload.body).not.toContain('<span>Tax</span>');
+    expect(customerDownload.body).toContain('<span>Shipping</span><b>₹6.00</b>');
     expect(
       (
         await app.inject({

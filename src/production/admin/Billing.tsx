@@ -1,3 +1,4 @@
+import { billSwitches, billText, defaultBillOptions } from '../billOptions';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
@@ -17,140 +18,243 @@ import { Badge, ErrorPanel, Modal, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { newKey, PageHeading, rupeesToPaise, useRole } from './shared';
 
-type BillingSettings = {
+type BillingSettings = Invoice['settings_snapshot'] & {
   id: string;
-  legalName: string;
-  gstin: string | null;
-  invoicePrefix: string;
-  defaultTaxBps: number;
   active: boolean;
+  createdAt: string;
 };
 
-/** The billing desk, with the shop's invoice settings below it for the super admin. */
 export function BillingPage() {
   const { superAdmin } = useRole();
   return (
     <BillingDesk
-      settingsPanel={superAdmin ? <BillingSettingsPanel onActivated={() => {}} /> : null}
+      settingsPanel={
+        superAdmin
+          ? (refresh, preview) => <BillingSettingsPanel onActivated={refresh} preview={preview} />
+          : undefined
+      }
     />
   );
 }
 
-function BillingSettingsPanel({ onActivated }: { onActivated: () => void }) {
+function BillingSettingsPanel({
+  onActivated,
+  preview,
+}: {
+  onActivated: () => void;
+  preview: Invoice;
+}) {
   const ui = useUI();
   const { csrfToken } = useRole();
   const list = useResource<{ items: BillingSettings[] }>('/admin/billing-settings');
   const [busy, setBusy] = useState(false);
-  async function create(event: FormEvent<HTMLFormElement>) {
+  const [source, setSource] = useState('');
+  const [dirty, setDirty] = useState(false);
+  const [sample, setSample] = useState<Invoice | null>(null);
+  if (list.error) return <ErrorPanel error={list.error} retry={list.reload} />;
+  if (!list.data) return <PageLoading label="Loading bill settings…" />;
+  const items = list.data.items;
+  const selected =
+    items.find((item) => item.id === source) ?? items.find((item) => item.active) ?? items[0];
+  const options = { ...defaultBillOptions, ...selected?.printOptions };
+  async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
+    const data = new FormData(event.currentTarget);
+    const value = (name: string) => String(data.get(name) ?? '').trim();
+    const printOptions = { ...options };
+    for (const key of Object.keys(billText) as (keyof typeof billText)[])
+      printOptions[key] = value(key);
+    for (const key of Object.keys(billSwitches) as (keyof typeof billSwitches)[])
+      printOptions[key] = data.has(key);
+    const settings = {
+      legalName: value('legalName'),
+      gstin: value('gstin').toUpperCase() || null,
+      invoicePrefix: value('prefix').toUpperCase(),
+      defaultTaxBps: Math.round(Number(value('taxPercent')) * 100),
+      printOptions,
+    };
+    if (settings.legalName.length < 2) return ui.toast('Enter the legal business name.', true);
+    if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'preview') {
+      const beforeTax = preview.subtotal_paise - preview.discount_paise;
+      const tax = Math.floor((beforeTax * settings.defaultTaxBps) / 10000);
+      setSample({
+        ...preview,
+        invoice_number: settings.invoicePrefix + ' · Preview',
+        tax_paise: tax,
+        total_paise: beforeTax + tax,
+        settings_snapshot: settings,
+      });
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await mutate<{ settings: BillingSettings }>(
+        '/admin/billing-settings',
+        settings,
+        csrfToken,
+      );
+      setSource(result.settings.id);
+      setDirty(false);
+      list.reload();
+      ui.toast('Draft saved. Review it and activate it to use on new bills.');
+    } catch (error) {
+      ui.toast((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function activate() {
+    if (!selected || dirty || selected.active) return;
     setBusy(true);
     if (
       await ui.run(
-        () =>
-          mutate(
-            '/admin/billing-settings',
-            {
-              legalName: String(data.get('legalName') || '').trim(),
-              gstin:
-                String(data.get('gstin') || '')
-                  .trim()
-                  .toUpperCase() || null,
-              invoicePrefix: String(data.get('prefix') || '')
-                .trim()
-                .toUpperCase(),
-              defaultTaxBps: Math.round(Number(data.get('taxPercent') || 0) * 100),
-            },
-            csrfToken,
-          ),
-        'Settings saved as a draft. Activate them to use on new bills.',
-      )
-    ) {
-      form.reset();
-      list.reload();
-    }
-    setBusy(false);
-  }
-  async function activate(settings: BillingSettings) {
-    if (
-      await ui.run(
-        () => mutate(`/admin/billing-settings/${settings.id}/activate`, {}, csrfToken),
+        () => mutate(`/admin/billing-settings/${selected.id}/activate`, {}, csrfToken),
         'New bills now use these settings.',
       )
     ) {
       list.reload();
       onActivated();
     }
+    setBusy(false);
   }
   return (
-    <details className="panel billing-settings">
-      <summary>
-        <Settings2 size={18} />
-        Business & tax settings<span>Legal name · GSTIN · invoice prefix · tax rate</span>
-      </summary>
+    <section className="panel bill-config">
+      <h2>BILL SETTINGS</h2>
       <p className="muted">
-        Enter only accountant-approved values. Each issued bill keeps a copy of the settings it
-        used.
+        Changes apply to new bills after activation. Issued bills keep their original details.
       </p>
-      <form onSubmit={create}>
-        <div className="billing-field-grid">
-          <label>
-            Legal business name
-            <input name="legalName" required minLength={2} maxLength={200} />
-          </label>
-          <label>
-            GSTIN (optional)
-            <input name="gstin" pattern="[0-9A-Za-z]{15}" maxLength={15} />
-          </label>
-          <label>
-            Invoice prefix
-            <input name="prefix" pattern="[A-Za-z0-9-]{2,12}" required placeholder="TK" />
-          </label>
-          <label>
-            Tax rate (%)
-            <input
-              name="taxPercent"
-              type="number"
-              min="0"
-              max="100"
-              step="0.01"
-              defaultValue="0"
-              required
-            />
-          </label>
-        </div>
-        <button className="btn btn-primary" disabled={busy}>
-          <Save size={16} /> Save settings draft
-        </button>
-      </form>
-      <div className="cr-list">
-        {list.data?.items.map((settings) => (
-          <div className="cr-list-row" key={settings.id}>
-            <span>
-              <b>
-                {settings.legalName} · {settings.invoicePrefix}
-              </b>
-              <small>
-                {settings.gstin ? `GSTIN ${settings.gstin}` : 'No GSTIN'} · tax{' '}
-                {settings.defaultTaxBps / 100}%
-              </small>
-            </span>
-            {settings.active ? (
-              <Badge status="live" label="Active" />
-            ) : (
-              <button
-                className="btn btn-small"
-                type="button"
-                onClick={() => void activate(settings)}
-              >
-                Activate
-              </button>
-            )}
+      {selected && (
+        <label>
+          Settings version
+          <select
+            disabled={busy}
+            value={selected.id}
+            onChange={(e) => {
+              if (dirty && !window.confirm('Discard unsaved changes to these settings?')) return;
+              setSource(e.target.value);
+              setDirty(false);
+            }}
+          >
+            {items.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.active ? 'Active' : 'Saved'} · {item.legalName} · {item.invoicePrefix} ·{' '}
+                {item.defaultTaxBps / 100}% · {dateTime(item.createdAt)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <form key={selected?.id} onSubmit={save} onChange={() => setDirty(true)}>
+        <fieldset disabled={busy}>
+          <legend>Business and tax</legend>
+          <div className="billing-field-grid">
+            <label>
+              Legal business name
+              <input
+                name="legalName"
+                required
+                minLength={2}
+                maxLength={200}
+                defaultValue={selected?.legalName}
+              />
+            </label>
+            <label>
+              GSTIN (optional)
+              <input
+                name="gstin"
+                pattern="[0-9A-Za-z]{15}"
+                maxLength={15}
+                defaultValue={selected?.gstin ?? ''}
+              />
+            </label>
+            <label>
+              Invoice prefix
+              <input
+                name="prefix"
+                pattern="[A-Za-z0-9\-]{2,12}"
+                required
+                defaultValue={selected?.invoicePrefix ?? 'TK'}
+              />
+            </label>
+            <label>
+              Tax rate (%)
+              <input
+                name="taxPercent"
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                defaultValue={(selected?.defaultTaxBps ?? 0) / 100}
+                required
+              />
+            </label>
           </div>
-        ))}
-      </div>
-    </details>
+          <p className="muted">Use accountant-approved rates. Tax appears only when charged.</p>
+        </fieldset>
+        <fieldset disabled={busy}>
+          <legend>Header and footer</legend>
+          <div className="billing-field-grid">
+            {(Object.keys(billText) as (keyof typeof billText)[]).map((key) => (
+              <label key={key}>
+                {billText[key][0]}
+                <textarea
+                  rows={key === 'terms' ? 4 : 2}
+                  name={key}
+                  maxLength={billText[key][1]}
+                  defaultValue={options[key]}
+                />
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <fieldset disabled={busy}>
+          <legend>Show on bills</legend>
+          <div className="billing-field-grid">
+            {(Object.keys(billSwitches) as (keyof typeof billSwitches)[]).map((key) => (
+              <label key={key} className="check-row">
+                <input name={key} type="checkbox" defaultChecked={options[key]} />
+                {billSwitches[key]}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <div className="cr-actions">
+          <button type="submit" className="btn" value="preview" disabled={busy}>
+            Preview settings
+          </button>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={busy || (!dirty && !!selected)}
+          >
+            <Save size={16} /> Save settings draft
+          </button>
+          {selected && !selected.active && (
+            <button
+              className="btn"
+              type="button"
+              disabled={busy || dirty}
+              onClick={() => void activate()}
+            >
+              Activate for new bills
+            </button>
+          )}
+        </div>
+      </form>
+      {sample && (
+        <Modal title="Bill settings preview" onClose={() => setSample(null)} className="wide-modal">
+          <p className="muted">
+            {sample.items.length
+              ? 'Using the items on your current bill.'
+              : 'Add items in New bill first to preview actual prices and tax.'}{' '}
+            This preview creates no invoice.
+          </p>
+          <div className="desk-bill-preview">
+            <InvoiceDocument invoice={sample} />
+          </div>
+        </Modal>
+      )}
+    </section>
   );
 }
 
