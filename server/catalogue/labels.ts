@@ -28,6 +28,7 @@ const elementSchema = {
         'brand',
         'scale',
         'sticker',
+        'priceNumber',
         'mrp',
         'shop',
         'set',
@@ -313,7 +314,7 @@ export async function registerLabelRoutes(app: FastifyInstance, pool: Db, auth: 
             WHERE (w.product_id IS NOT NULL OR u.product_id IN (SELECT value FROM json_each($2)))
               AND u.state='available'
          )
-         SELECT pc.code,p.name,p.brand,p.scale,p.mrp_paise,u.sticker_price_paise,u.pieces_total
+         SELECT pc.code,p.name,p.brand,p.scale,p.mrp_paise,p.price_paise,u.sticker_price_paise,u.pieces_total
            FROM pieces pc JOIN inventory_units u ON u.id=pc.id
            JOIN catalogue_products p ON p.id=pc.product_id
           ORDER BY pc.pos,pc.code LIMIT 1000`,
@@ -332,6 +333,7 @@ export async function registerLabelRoutes(app: FastifyInstance, pool: Db, auth: 
           brand: row.brand,
           scale: row.scale,
           stickerPricePaise: row.sticker_price_paise,
+          pricePaise: row.price_paise,
           mrpPaise: row.mrp_paise,
           piecesTotal: row.pieces_total,
         })),

@@ -1135,8 +1135,15 @@
   outline: 0.3mm solid #000;
   outline-offset: -0.6mm;
 }
-.label-print {
-  display: none;
+@media screen {
+  /* Measure text at print size before opening the print dialog. */
+  .label-print {
+    position: fixed;
+    top: 0;
+    left: -10000px;
+    visibility: hidden;
+    pointer-events: none;
+  }
 }
 @media print {
   body:has(> .label-print) > *:not(.label-print) {
@@ -2074,7 +2081,19 @@
 }
 .designer-canvas .label-el {
   cursor: move;
+  user-select: none;
+  touch-action: none;
   outline: 0.05mm dashed rgba(0, 0, 0, 0.25);
+}
+.designer-canvas .label-resize {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 1.8mm;
+  height: 1.8mm;
+  background: #ef3340;
+  border: 0.2mm solid white;
+  cursor: nwse-resize;
 }
 .designer-canvas .label-el-selected {
   outline: 0.15mm solid #ef3340;
@@ -2095,6 +2114,10 @@
   color: #b42318;
   border: 0.2mm dashed #b42318;
   text-align: center;
+}
+.designer-props > button,
+.designer-props input {
+  scroll-margin-block: 110px 28px;
 }
 .designer-props > label,
 .designer-props .label-prop-grid {

@@ -1156,6 +1156,59 @@ test.describe('purchases', () => {
 test.describe('label designer', () => {
   test.use({ storageState: authFile('superadmin') });
 
+  test('edits existing sticker text and replaces a detailed logo without changing the SKU', async ({
+    page,
+  }) => {
+    await page.goto('/admin/labels');
+    const preview = page.getByLabel('Label preview');
+    await expect(preview).toContainText('www.tinykars.com');
+    await expect(preview).toContainText('Insta : @tinykars');
+    await expect(preview).toContainText('000899');
+    await expect(preview).not.toContainText('₹');
+    await expect(preview.locator('img')).toHaveJSProperty('naturalWidth', 400);
+    await page.getByRole('tab', { name: 'Design labels' }).click();
+    await page.getByRole('button', { name: 'Copy design' }).click();
+    await expect(page.getByLabel('Design name')).toHaveValue(/ copy$/);
+    const copy = 'Logo test ' + unique();
+    await page.getByLabel('Design name').fill(copy);
+    const canvas = page.locator('.designer-canvas');
+    await canvas.getByText('www.tinykars.com', { exact: true }).dblclick();
+    const text = page.getByLabel('Text', { exact: true });
+    await expect(text).toBeFocused();
+    await text.fill('tinykars.com');
+    await expect(canvas.getByText('tinykars.com', { exact: true })).toBeVisible();
+    await canvas.locator('.label-image').click();
+    const replace = page.getByRole('button', { name: 'Replace image or logo' });
+    await expect(replace).toBeVisible();
+    await expectNoHorizontalScroll(page);
+    const [picker] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      replace.click({ timeout: 5000 }),
+    ]);
+    // A detailed transparent PNG would overflow the former one-shot PNG limit.
+    const { randomBytes } = await import('node:crypto');
+    const { default: sharp } = await import('sharp');
+    const buffer = await sharp(randomBytes(600 * 600 * 4), {
+      raw: { width: 600, height: 600, channels: 4 },
+    })
+      .png()
+      .toBuffer();
+    await picker.setFiles({ name: 'detailed.png', mimeType: 'image/png', buffer });
+    await expect(canvas.locator('.label-image')).toHaveAttribute('src', /^data:image\/png;base64,/);
+    const url = await canvas.locator('.label-image').getAttribute('src');
+    expect(url!.length).toBeLessThanOrEqual(190000);
+    await page.getByRole('button', { name: 'Save design' }).click();
+    await expect(page.getByRole('button', { name: 'Saved' })).toBeVisible();
+    await page.reload();
+    const design = page.getByLabel('Label design');
+    const option = design.locator('option', { hasText: copy });
+    await design.selectOption((await option.getAttribute('value'))!);
+    await expect(preview.getByText('tinykars.com', { exact: true })).toBeVisible();
+    await expect(preview.locator('.label-image')).toHaveAttribute('src', url!);
+    await expect(preview.getByRole('img', { name: 'Barcode 1000123' })).toBeVisible();
+    await expectNoHorizontalScroll(page);
+  });
+
   test('designs a label by adding, dragging and saving, then prints with it', async ({
     page,
   }, testInfo) => {
@@ -1255,11 +1308,12 @@ test.describe('previews, themes and label files', () => {
       headers: { 'X-CSRF-Token': csrf, Origin: new URL(page.url()).origin },
       data: {
         supplierName: `E2E Supplier ${unique()}`,
-        rows: [1, 2].map(() => ({
+        rows: ['101692', '101693'].map((sku, index) => ({
+          sku,
           name: `E2E Label Car ${unique()}`,
           brand: 'Acme',
           purchasePricePaise: 10000,
-          stickerPricePaise: 19900,
+          stickerPricePaise: index ? 19900 : 17900,
         })),
       },
     });
@@ -1270,6 +1324,37 @@ test.describe('previews, themes and label files', () => {
     await expect(page.locator('table.sheet tbody tr')).toHaveCount(2);
     await page.getByLabel('Paper').selectOption('roll');
     await page.getByRole('button', { name: 'Print preview' }).click();
-    await expect(page.locator('.label-preview-pages .label-roll-page')).toHaveCount(2);
+    const pages = page.locator('.label-preview-pages .label-roll-page');
+    await expect(pages).toHaveCount(2);
+    for (const [sku, price] of [
+      ['101692', '000179'],
+      ['101693', '000199'],
+    ]) {
+      const sticker = pages.filter({ hasText: sku });
+      await expect(sticker.getByRole('img', { name: 'Barcode ' + sku })).toBeVisible();
+      await expect(sticker.locator('.label-el-text').filter({ hasText: price })).toHaveCSS(
+        'transform',
+        'matrix(0, 1, -1, 0, 0, 0)',
+      );
+      await expect(sticker).not.toContainText(/₹|Rs\.?/);
+    }
+    await page.evaluate(() => {
+      window.print = () => {
+        document.body.dataset.printReady = 'yes';
+      };
+    });
+    await page.getByRole('dialog').getByRole('button', { name: 'Print 2 labels' }).click();
+    await expect(page.locator('body')).toHaveAttribute('data-print-ready', 'yes');
+    await page.emulateMedia({ media: 'print' });
+    await expect(page.locator('.label-print .label-image').first()).toHaveJSProperty(
+      'naturalWidth',
+      400,
+    );
+    await page.pdf({
+      path: 'artifacts/tiny-kars-sticker.pdf',
+      preferCSSPageSize: true,
+      printBackground: true,
+      pageRanges: '1',
+    });
   });
 });

@@ -330,3 +330,11 @@ Tally, or deployment without them. Use `docs/final-qa-report.md` as the release 
 - Stock In → Add stock → Preview sample formats now opens an Excel grid with eight headers and example rows. Download Excel template uses the same headers and rows. PDF invoices remain available in a separate view. JPG, PNG and scanned invoices require manual entry.
 - Excel import reports invalid quantities and sheets exceeding the 500-unit limit. An invalid replacement file leaves the previous file and rows intact.
 - Fixed an initial template download failure caused by formatting blank SKU cells. Production build with typecheck and lint passed. The Stock In browser rerun passed five tests and skipped the mobile duplicate of the desktop Excel save test. Both viewport sizes downloaded and reimported the workbook, rejected invalid quantities and verified the PDF and label flow.
+
+## Stock In scrolling and Tiny Kars stickers — 30 December 2026
+
+- Brand remains required. The Stock In grid has left and right controls and a slider above the rows. Validation brings a missing brand or invalid price into view.
+- Migration 0005 adds the 50 × 25 mm Tiny Kars design. It preserves saved designs and replaces the original default only when still unedited. The website and Instagram lines are editable. The barcode and number below it use the piece SKU. The right edge shows the sticker price, falling back to the selling price, padded to six digits without a currency sign. Fractional prices keep both decimal places.
+- Double-click text to edit or select a logo and choose Replace image or logo. PNG, JPEG and WebP uploads resize to fit the design. Words embedded in a photo remain part of that photo. Printing waits for the images to load.
+- Passed lint, both typechecks, production build, Worker dry run, 132 unit/API tests and 70 browser tests with 16 viewport-specific skips. The first mobile run exposed an obstructed replacement control. Moved it above the position settings and verified desktop and mobile editing, saving and reopening. The build warned about large JS bundles.
+- A local roll PDF for SKU 101692 showed 000179. macOS Vision decoded the rendered Code 128 as 101692. A physical test print and scan remain outstanding.

@@ -73,9 +73,31 @@ const sizePresets: [string, number, number][] = [
   ['52.5 × 29.7 mm (A4, 40)', 52.5, 29.7],
   ['38.1 × 21.2 mm (A4, 65)', 38.1, 21.2],
 ];
+const imageBudget = 285000; // Reserve room for text and layout metadata within the API limit.
 const pxPerMm = 96 / 25.4;
 const round = (value: number) => Math.round(value * 10) / 10;
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
+function rotateDelta(x: number, y: number, degrees: number) {
+  switch ((degrees + 360) % 360) {
+    case 90:
+      return [-y, x];
+    case 180:
+      return [-x, -y];
+    case 270:
+      return [y, -x];
+    default:
+      return [x, y];
+  }
+}
+// Coordinates are stored before rotating about the centre. A vertical price can
+// therefore have an unrotated right edge beyond the sticker.
+function position(e: LabelElement, paper: Draft, x: number, y: number) {
+  const inset = e.rotate === 90 || e.rotate === 270 ? (e.w - e.h) / 2 : 0;
+  return {
+    x: round(clamp(x, Math.max(0, -inset), paper.widthMm - e.w + inset)),
+    y: round(clamp(y, Math.max(0, inset), paper.heightMm - e.h - inset)),
+  };
+}
 const layerName = (element: LabelElement) =>
   element.type === 'text'
     ? element.field === 'custom'
@@ -90,41 +112,36 @@ const layerName = (element: LabelElement) =>
         image: 'Image',
       }[element.type];
 
-/**
- * Shrinks a picture so a design stays small enough to save: logos at most 400 px as PNG, a
- * whole-label background at most 700 px as JPEG.
- */
-function logoDataUrl(
-  file: File,
-  maxPx = 400,
-  format: 'image/png' | 'image/jpeg' = 'image/png',
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!/^image\/(png|jpeg)$/.test(file.type)) return reject(new Error('Use a PNG or JPG image.'));
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      const scale = Math.min(1, maxPx / Math.max(img.width, img.height));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(img.width * scale));
-      canvas.height = Math.max(1, Math.round(img.height * scale));
-      const context = canvas.getContext('2d')!;
-      if (format === 'image/jpeg') {
-        context.fillStyle = '#fff';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-      }
-      context.drawImage(img, 0, 0, canvas.width, canvas.height);
-      URL.revokeObjectURL(url);
-      const data = canvas.toDataURL(format, 0.75);
-      if (data.length > 190000) reject(new Error('This image is too detailed. Use a simpler one.'));
-      else resolve(data);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('This image could not be opened.'));
-    };
+// Keep transparent logos as PNG. Reduce resolution progressively to stay inside
+// the per-image and total request limits, even for detailed phone screenshots.
+async function logoDataUrl(file: File, maxPx = 400, budget = 190000): Promise<string> {
+  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) throw new Error('Use a PNG, JPG or WebP image.');
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  try {
     img.src = url;
-  });
+    await img.decode();
+  } catch {
+    throw new Error('This image could not be opened. Try another PNG, JPG or WebP.');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('This browser could not prepare the logo.');
+  for (let limit = maxPx; limit >= 64; limit = Math.floor(limit * 0.8)) {
+    const scale = Math.min(1, limit / Math.max(img.width, img.height));
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const data =
+      file.type === 'image/jpeg'
+        ? canvas.toDataURL('image/jpeg', 0.9)
+        : canvas.toDataURL('image/png');
+    if (data.length <= budget && data.startsWith('data:image/')) return data;
+  }
+  throw new Error('The design has no space for this image. Remove an image and try again.');
 }
 
 /** Millimetre ruler along the top or the left of the label. */
@@ -202,6 +219,31 @@ export function LabelDesigner({
   const clipboard = useRef<LabelElement[]>([]);
   const imageRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const editTextRef = useRef<HTMLInputElement>(null);
+  const replacing = useRef<string | null>(null);
+  function chooseImage(id: string | null) {
+    replacing.current = id;
+    imageRef.current?.click();
+  }
+  async function loadImage(file: File) {
+    if (!draft) return;
+    const id = replacing.current;
+    const used = draft.elements.reduce(
+      (sum, e) => sum + (e.id !== id ? (e.image?.length ?? 0) : 0),
+      0,
+    );
+    setBusy(true);
+    try {
+      const image = await logoDataUrl(file, 400, Math.min(190000, imageBudget - used));
+      if (draftRef.current?.id !== draft.id) return;
+      if (id) patchElements([id], () => ({ image }));
+      else add({ type: 'image', x: 1, y: 1, w: 10, h: 10, image });
+    } catch (reason) {
+      ui.toast((reason as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -281,14 +323,17 @@ export function LabelDesigner({
   };
   const duplicate = (from = chosen) => {
     if (!from.length || !draft) return;
+    if (draft.elements.length + from.length > 40)
+      return ui.toast('A label can hold up to 40 things.', true);
+    if ([...draft.elements, ...from].reduce((n, e) => n + (e.image?.length ?? 0), 0) > imageBudget)
+      return ui.toast('The design has no space for another copy of this image.', true);
     const copies = from.map((element) => ({
       ...element,
       id: elementId(element.type),
-      x: round(clamp(element.x + 1, 0, draft.widthMm - element.w)),
-      y: round(clamp(element.y + 1, 0, draft.heightMm - element.h)),
+      ...position(element, draft, element.x + 1, element.y + 1),
       locked: false,
     }));
-    commit((current) => ({ ...current, elements: [...current.elements, ...copies].slice(0, 40) }));
+    commit((current) => ({ ...current, elements: [...current.elements, ...copies] }));
     setSelected(copies.map((copy) => copy.id));
   };
   /** Lines up the chosen things: with each other, or with the label when only one is chosen. */
@@ -363,6 +408,8 @@ export function LabelDesigner({
     if (!draft) return;
     event.preventDefault();
     event.stopPropagation();
+    // Leave the inspector when selecting a layer, so arrow keys nudge the selection.
+    if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
     const additive = event.shiftKey || event.metaKey || event.ctrlKey;
     let ids = selected;
     if (additive && mode === 'move') {
@@ -380,12 +427,12 @@ export function LabelDesigner({
     if (!movable.length) return;
     const start = { x: event.clientX, y: event.clientY };
     const origins = new Map(movable.map((e) => [e.id, { ...e }]));
-    const limits = { w: draft.widthMm, h: draft.heightMm };
     let pushed = false;
     const move = (moveEvent: PointerEvent) => {
       const dx = (moveEvent.clientX - start.x) / (pxPerMm * zoom);
       const dy = (moveEvent.clientY - start.y) / (pxPerMm * zoom);
       if (!pushed) {
+        if (Math.hypot(moveEvent.clientX - start.x, moveEvent.clientY - start.y) < 3) return;
         // One undo step for the whole drag.
         setPast((list) => [...list.slice(-99), draftRef.current!]);
         setFuture([]);
@@ -398,17 +445,22 @@ export function LabelDesigner({
               elements: current.elements.map((e) => {
                 const o = origins.get(e.id);
                 if (!o) return e;
-                return mode === 'move'
-                  ? {
-                      ...e,
-                      x: round(clamp(snap(o.x + dx), 0, limits.w - o.w)),
-                      y: round(clamp(snap(o.y + dy), 0, limits.h - o.h)),
-                    }
-                  : {
-                      ...e,
-                      w: round(clamp(snap(o.w + dx), 0.3, limits.w - o.x)),
-                      h: round(clamp(snap(o.h + dy), 0.3, limits.h - o.y)),
-                    };
+                if (mode === 'move')
+                  return { ...e, ...position(o, current, snap(o.x + dx), snap(o.y + dy)) };
+                const rotation = o.rotate ?? 0;
+                const [dw, dh] = rotateDelta(dx, dy, -rotation);
+                const sideways = o.rotate === 90 || o.rotate === 270;
+                const w = round(
+                  clamp(snap(o.w + dw), 0.3, sideways ? current.heightMm : current.widthMm),
+                );
+                const h = round(
+                  clamp(snap(o.h + dh), 0.3, sideways ? current.widthMm : current.heightMm),
+                );
+                // Keep the opposite corner fixed as the centre of rotation moves.
+                const [mx, my] = rotateDelta(w - o.w, h - o.h, rotation);
+                const x = o.x + (mx - (w - o.w)) / 2;
+                const y = o.y + (my - (h - o.h)) / 2;
+                return { ...e, w, h, ...position({ ...o, w, h }, current, x, y) };
               }),
             }
           : current,
@@ -417,9 +469,11 @@ export function LabelDesigner({
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
   }
 
   // Keyboard: arrows nudge, Delete removes, Ctrl+Z/Y undo/redo, Ctrl+C/V/D copy, paste, duplicate.
@@ -460,12 +514,7 @@ export function LabelDesigner({
           ArrowDown: [0, by],
         }[event.key] as [number, number];
         patchElements(selected, (e) =>
-          e.locked || !draft
-            ? {}
-            : {
-                x: round(clamp(e.x + dx, 0, draft.widthMm - e.w)),
-                y: round(clamp(e.y + dy, 0, draft.heightMm - e.h)),
-              },
+          e.locked || !draft ? {} : position(e, draft, e.x + dx, e.y + dy),
         );
       } else if (event.key === 'Escape') setSelected([]);
     }
@@ -515,8 +564,8 @@ export function LabelDesigner({
    */
   async function importDesign(file: File) {
     try {
-      if (/^image\/(png|jpeg)$/.test(file.type)) {
-        const image = await logoDataUrl(file, 700, 'image/jpeg');
+      if (/^image\/(png|jpeg|webp)$/.test(file.type)) {
+        const image = await logoDataUrl(file, 700);
         const size = await new Promise<[number, number]>((resolve) => {
           const img = new Image();
           img.onload = () => resolve([img.width, img.height]);
@@ -526,7 +575,7 @@ export function LabelDesigner({
         // A 50 mm wide label shaped like the picture; the size can be changed after.
         const widthMm = 50;
         const heightMm = clamp(round((widthMm * size[1]) / size[0]), 10, 300);
-        await create({
+        const created = await create({
           name: `Imported ${file.name.replace(/\.[^.]+$/, '')}`.slice(0, 60),
           widthMm,
           heightMm,
@@ -543,7 +592,8 @@ export function LabelDesigner({
             },
           ],
         });
-        ui.toast('Picture imported as a locked background. Add the barcode and text over it.');
+        if (created)
+          ui.toast('Picture imported as a locked background. Add the barcode and text over it.');
         return;
       }
       const data = JSON.parse(await file.text()) as Partial<{
@@ -560,7 +610,7 @@ export function LabelDesigner({
         !Array.isArray(data.elements)
       )
         throw new Error('This is not a label design exported from here.');
-      await create({
+      const created = await create({
         name: String(data.name || 'Imported label').slice(0, 60),
         widthMm: clamp(data.widthMm, 10, 300),
         heightMm: clamp(data.heightMm, 10, 300),
@@ -569,7 +619,7 @@ export function LabelDesigner({
           .slice(0, 40)
           .map((element) => ({ ...element, id: elementId(element.type) })),
       });
-      ui.toast('Design imported. Make it the default to print with it every time.');
+      if (created) ui.toast('Design imported. Make it the default to print with it every time.');
     } catch (reason) {
       ui.toast(`Could not import: ${(reason as Error).message}`, true);
     }
@@ -584,14 +634,21 @@ export function LabelDesigner({
     try {
       const { template } = await mutate<{ template: LabelTemplate }>(
         '/admin/label-templates',
-        { ...body, elements: tidy(body.elements) },
+        {
+          name: body.name,
+          widthMm: body.widthMm,
+          heightMm: body.heightMm,
+          elements: tidy(body.elements),
+        },
         csrfToken,
       );
       setCurrentId(template.id);
       setGallery(false);
       reload();
+      return true;
     } catch (reason) {
       ui.toast((reason as Error).message, true);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -665,7 +722,7 @@ export function LabelDesigner({
           <input
             ref={importRef}
             type="file"
-            accept=".json,application/json,image/png,image/jpeg"
+            accept=".json,application/json,image/png,image/jpeg,image/webp"
             hidden
             aria-label="Import a label design or picture"
             onChange={(event) => {
@@ -818,7 +875,7 @@ export function LabelDesigner({
             })}
             {tool('Add text', <Type size={16} />, () => addText('custom'))}
             {tool("Add today's date", <CalendarDays size={16} />, () => addText('date'))}
-            {tool('Add image or logo', <ImageIcon size={16} />, () => imageRef.current?.click())}
+            {tool('Add image or logo', <ImageIcon size={16} />, () => chooseImage(null), busy)}
             {tool('Add line', <Minus size={16} />, () =>
               add({
                 type: 'line',
@@ -940,17 +997,15 @@ export function LabelDesigner({
           </div>
           <input
             ref={imageRef}
+            aria-label="Label image file"
             type="file"
-            accept="image/png,image/jpeg"
+            accept="image/png,image/jpeg,image/webp"
             hidden
             onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = '';
               if (!file) return;
-              void logoDataUrl(file).then(
-                (image) => add({ type: 'image', x: 1, y: 1, w: 10, h: 10, image }),
-                (reason: Error) => ui.toast(reason.message, true),
-              );
+              void loadImage(file);
             }}
           />
         </div>
@@ -987,14 +1042,24 @@ export function LabelDesigner({
                   piece={samplePiece}
                   selected={selected}
                   onPointerDown={startDrag}
+                  onEdit={(element) => {
+                    setSelected([element.id]);
+                    if (element.type === 'image') chooseImage(element.id);
+                    if (element.type === 'text')
+                      requestAnimationFrame(() => {
+                        editTextRef.current?.focus();
+                        editTextRef.current?.select();
+                      });
+                  }}
                 />
               </div>
             </div>
           </div>
         </div>
         <p className="muted small-print">
-          Click to choose, Shift-click to choose more. Drag to move, drag the red corner to resize.
-          Arrow keys nudge, Ctrl+Z undoes, Ctrl+D duplicates. Shown with a sample car.
+          Double-click text to edit or a logo to replace it. Shift-click to select more. Drag to
+          move, drag the red corner to resize. Arrow keys nudge, Ctrl+Z undoes, Ctrl+D duplicates.
+          Shown with a sample car.
         </p>
       </section>
 
@@ -1002,6 +1067,8 @@ export function LabelDesigner({
         <Properties
           draft={draft}
           chosen={chosen}
+          editTextRef={editTextRef}
+          replaceImage={() => one && chooseImage(one.id)}
           one={one}
           patch={(patch) => patchElements(selected, () => patch)}
         />
@@ -1072,11 +1139,15 @@ export function LabelDesigner({
 function Properties({
   draft,
   chosen,
+  editTextRef,
+  replaceImage,
   one,
   patch,
 }: {
   draft: Draft;
   chosen: LabelElement[];
+  editTextRef: React.RefObject<HTMLInputElement | null>;
+  replaceImage: () => void;
   one: LabelElement | null;
   patch: (patch: Partial<LabelElement>) => void;
 }) {
@@ -1116,6 +1187,17 @@ function Properties({
   return (
     <>
       <h2>{one ? layerName(one).toUpperCase() : `${chosen.length} CHOSEN`}</h2>
+      {one?.type === 'image' && (
+        <>
+          <button className="btn btn-small" type="button" onClick={replaceImage}>
+            Replace image or logo
+          </button>
+          <p className="muted small-print">
+            PNG, JPG or WebP. Text inside a picture is part of the image. Use Add text for editable
+            wording.
+          </p>
+        </>
+      )}
       <div className="label-prop-grid">
         {number('x', 'Left mm')}
         {number('y', 'Top mm')}
@@ -1130,7 +1212,13 @@ function Properties({
                 Shows
                 <select
                   value={one.field ?? 'custom'}
-                  onChange={(event) => patch({ field: event.target.value as LabelField })}
+                  onChange={(event) => {
+                    const field = event.target.value as LabelField;
+                    patch({
+                      field,
+                      text: field === 'custom' && one.field === 'shop' ? 'TINY KARS' : '',
+                    });
+                  }}
                 >
                   {(Object.keys(fieldNames) as LabelField[]).map((field) => (
                     <option key={field} value={field}>
@@ -1140,13 +1228,36 @@ function Properties({
                 </select>
               </label>
               <label>
-                {one.field === 'custom' ? 'Text' : 'Words before it'}
+                {!one.field || one.field === 'custom' ? 'Text' : 'Words before it'}
                 <input
+                  ref={editTextRef}
                   value={one.text ?? ''}
                   maxLength={120}
                   onChange={(event) => patch({ text: event.target.value })}
                 />
               </label>
+              {one.field && one.field !== 'custom' && (
+                <>
+                  <p className="muted small-print">
+                    This value comes from{' '}
+                    {one.field === 'shop' ? 'the shop name' : 'the selected field'}. Fixed text
+                    prints the same on every sticker.
+                  </p>
+                  <button
+                    className="btn btn-small"
+                    type="button"
+                    onClick={() => {
+                      patch({
+                        field: 'custom',
+                        text: one.field === 'shop' ? 'TINY KARS' : (one.text ?? ''),
+                      });
+                      editTextRef.current?.focus();
+                    }}
+                  >
+                    Use fixed text
+                  </button>
+                </>
+              )}
             </>
           )}
           <div className="label-prop-grid">

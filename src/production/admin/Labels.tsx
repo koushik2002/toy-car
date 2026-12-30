@@ -195,9 +195,23 @@ function PrintLabels({ templates }: { templates: LabelTemplate[] }) {
     document.head.appendChild(style);
     const done = () => setPrinting(null);
     window.addEventListener('afterprint', done, { once: true });
-    const timer = window.setTimeout(() => window.print(), 50);
+    let cancelled = false;
+    const images = document.querySelectorAll<HTMLImageElement>('.label-print img');
+    void Promise.all(Array.from(images, (img) => img.decode())).then(
+      () => {
+        if (!cancelled) window.print();
+      },
+      () => {
+        if (cancelled) return;
+        done();
+        setFeedback({
+          ok: false,
+          text: 'A label image failed to load. Check the logo before printing again.',
+        });
+      },
+    );
     return () => {
-      window.clearTimeout(timer);
+      cancelled = true;
       window.removeEventListener('afterprint', done);
       style.remove();
     };

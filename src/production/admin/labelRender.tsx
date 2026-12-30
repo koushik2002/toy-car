@@ -17,6 +17,7 @@ export type LabelField =
   | 'brand'
   | 'scale'
   | 'sticker'
+  | 'priceNumber'
   | 'mrp'
   | 'shop'
   | 'set'
@@ -73,6 +74,7 @@ export type LabelPiece = {
   brand: string;
   scale: string;
   stickerPricePaise: number | null;
+  pricePaise?: number;
   mrpPaise: number;
   piecesTotal: number;
 };
@@ -84,6 +86,7 @@ export const fieldNames: Record<LabelField, string> = {
   brand: 'Brand',
   scale: 'Scale',
   sticker: 'Sticker price',
+  priceNumber: 'Price without currency (000179)',
   mrp: 'MRP',
   shop: 'Shop name',
   set: 'Set of N',
@@ -109,7 +112,7 @@ const families = {
 
 /** What a text element prints for one piece. */
 export function fieldText(element: LabelElement, piece: LabelPiece): string {
-  const prefix = element.field === 'custom' ? '' : (element.text ?? '');
+  const prefix = !element.field || element.field === 'custom' ? '' : (element.text ?? '');
   const value = (() => {
     switch (element.field) {
       case 'code':
@@ -124,6 +127,13 @@ export function fieldText(element: LabelElement, piece: LabelPiece): string {
         return piece.scale;
       case 'sticker':
         return piece.stickerPricePaise === null ? '' : money(piece.stickerPricePaise);
+      case 'priceNumber': {
+        // Use the same fallback as billing. Preserve paise and never truncate larger amounts.
+        const paise = piece.stickerPricePaise ?? piece.pricePaise;
+        if (paise == null) return '';
+        const whole = String(Math.floor(paise / 100)).padStart(6, '0');
+        return whole + (paise % 100 ? '.' + String(paise % 100).padStart(2, '0') : '');
+      }
       case 'mrp':
         return money(piece.mrpPaise);
       case 'shop':
@@ -265,11 +275,13 @@ export function LabelView({
   test = false,
   selected = [],
   onPointerDown,
+  onEdit,
 }: {
   template: Pick<LabelTemplate, 'widthMm' | 'heightMm' | 'elements'>;
   piece: LabelPiece;
   test?: boolean;
   selected?: string[];
+  onEdit?: (element: LabelElement) => void;
   onPointerDown?: (
     event: ReactPointerEvent,
     element: LabelElement,
@@ -294,8 +306,15 @@ export function LabelView({
               showText={Boolean(element.showText)}
             />
           );
-        else if (element.type === 'image' && element.image)
-          body = <img src={element.image} alt="" className="label-image" />;
+        else if (element.type === 'image' && (element.image || element.field === 'shop'))
+          body = (
+            <img
+              src={element.image ?? '/assets/brand/label-logo.png'}
+              alt=""
+              draggable={false}
+              className="label-image"
+            />
+          );
         else if (element.type === 'line') body = <span className="label-line" />;
         else if (element.type === 'text')
           body = <FitText element={element} text={fieldText(element, piece)} editing={editing} />;
@@ -325,6 +344,7 @@ export function LabelView({
               ...shape,
             }}
             onPointerDown={editing ? (event) => onPointerDown!(event, element, 'move') : undefined}
+            onDoubleClick={onEdit ? () => onEdit(element) : undefined}
           >
             {body}
             {editing && isSelected && selected.length === 1 && !element.locked && (
