@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Link, Navigate, NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   ArrowUpRight,
@@ -82,6 +82,16 @@ const roleNames: Record<Role, string> = {
 export function AdminLayout() {
   const { user, role, manager } = useRole();
   const location = useLocation();
+  const navigation = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const nav = navigation.current;
+    const active = nav?.querySelector('[aria-current="page"]');
+    if (nav && active && nav.scrollWidth > nav.clientWidth) {
+      const link = active.getBoundingClientRect();
+      nav.scrollLeft +=
+        link.left - nav.getBoundingClientRect().left - (nav.clientWidth - link.width) / 2;
+    }
+  }, [location.pathname, role]);
   const [counts, setCounts] = useState<{ failedTallyJobs: number; openRequests: number }>();
   useEffect(() => {
     if (!manager) return;
@@ -121,7 +131,7 @@ export function AdminLayout() {
             </small>
           </div>
         </div>
-        <nav aria-label="Control room navigation">
+        <nav ref={navigation} aria-label="Control room navigation">
           {groups.map(([group, items]) => {
             const mine = items.filter(([, , , roles]) => roles.includes(teamRole));
             if (!mine.length) return null;

@@ -3,6 +3,8 @@
 // tests create uniquely named data and one-way order changes run on desktop only.
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { PDFDocument } from 'pdf-lib';
 import {
   authFile,
   expectNoHorizontalScroll,
@@ -890,6 +892,85 @@ test.describe('events', () => {
 
 test.describe('purchases', () => {
   test.use({ storageState: authFile('admin') });
+
+  test('previews and imports the sample PDF, assigns barcodes and exports stock', async ({
+    page,
+  }) => {
+    await page.goto('/admin/purchases');
+    const add = page.getByRole('link', { name: 'Add stock' });
+    const pdf = page.getByRole('button', { name: 'Export PDF' });
+    await expect(add).toBeVisible();
+    const left = (await pdf.boundingBox())!;
+    const right = (await add.boundingBox())!;
+    expect(Math.abs(left.y - right.y)).toBeLessThan(3);
+    expect(right.x).toBeGreaterThanOrEqual(left.x + left.width);
+    await expectNoHorizontalScroll(page);
+    await add.click();
+    await page.getByRole('button', { name: 'Preview sample PDF' }).click();
+    const preview = page.getByRole('dialog', { name: 'Sample supplier invoice' });
+    await expect(preview).toContainText('2 lines → 3 barcodes');
+    const sample = page.waitForEvent('download');
+    await preview.getByRole('button', { name: 'Download sample PDF' }).click();
+    const file = await sample;
+    await preview.getByRole('button', { name: 'Close dialog' }).click();
+    const supplier = page.getByLabel('Supplier', { exact: true });
+    await expect(supplier).toHaveValue('');
+    await page.getByLabel('Supplier invoice file').setInputFiles({
+      name: file.suggestedFilename(),
+      mimeType: 'application/pdf',
+      buffer: await readFile(await file.path()),
+    });
+    await expect(page.getByText('Read 2 lines (3 pieces)', { exact: false })).toBeVisible();
+    await expect(supplier).toHaveValue('Sample Diecast Supply');
+    await expect(page.getByLabel('Supplier invoice no.')).toHaveValue('SAMPLE-001');
+    await expect(page.getByLabel('Invoice date')).toHaveValue('2026-12-01');
+    await expect(page.getByLabel('Shipping ₹')).toHaveValue('30.00');
+    for (const [index, price] of ['165.00', '165.00', '330.00'].entries()) {
+      await expect(page.getByLabel(`Row ${index + 1} purchase price`)).toHaveAttribute(
+        'placeholder',
+        price,
+      );
+      await expect(page.getByLabel(`Row ${index + 1} SKU`)).toHaveValue('');
+    }
+    await expectNoHorizontalScroll(page);
+    const reference = 'TEST-' + unique();
+    await page.getByLabel('Supplier invoice no.').fill(reference);
+    await page.getByRole('button', { name: 'Fill blank sticker prices' }).click();
+    await page.getByRole('button', { name: 'Save and give SKUs' }).click();
+    await expect(page.getByRole('heading', { name: /^PR-/ })).toBeVisible();
+    const skus = page.locator('table.sheet tbody tr td:first-child');
+    await expect(skus).toHaveCount(3);
+    const codes = (await skus.allInnerTexts()).map((code) => code.trim());
+    expect(new Set(codes).size).toBe(3);
+    for (const code of codes) expect(code).toMatch(/^[1-9]\d{6}$/);
+    await expect(page.getByRole('link', { name: 'Print labels' })).toHaveAttribute(
+      'href',
+      '/admin/labels?codes=' + codes.join(','),
+    );
+    await page.getByRole('link', { name: 'Print labels' }).click();
+    await page.getByRole('button', { name: 'Print preview' }).click();
+    const labels = page.getByRole('dialog', { name: /Print preview · 3 labels/ });
+    for (const code of codes) {
+      await expect(labels.getByRole('img', { name: 'Barcode ' + code })).toBeVisible();
+    }
+    await expectNoHorizontalScroll(page);
+    await page.keyboard.press('Escape');
+    for (const [path, label, search, title] of [
+      ['purchases', 'Search stock in', reference, 'Stock in'],
+      ['inventory', 'Search stock sheet', codes[0], 'Stock sheet'],
+    ]) {
+      await page.goto('/admin/' + path);
+      await page.getByLabel(label).fill(search);
+      await expect(page.locator('table tbody tr')).toHaveCount(1);
+      await expect(page.locator('table tbody')).toContainText(search);
+      const report = page.waitForEvent('download');
+      await pdf.click();
+      const document = await PDFDocument.load(await readFile(await (await report).path()));
+      expect(document.getTitle()).toBe(title);
+      expect(document.getPageCount()).toBe(1);
+      await expectNoHorizontalScroll(page);
+    }
+  });
 
   test('stocks in a delivery from an Excel sheet and gives every piece its own SKU', async ({
     page,

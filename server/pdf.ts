@@ -159,7 +159,7 @@ export class PdfWriter {
     }
   }
 
-  async save() {
+  async saveBytes() {
     const pages = this.doc.getPages();
     pages.forEach((page, index) => {
       const text = `${this.footer} · Page ${index + 1} of ${pages.length}`;
@@ -171,6 +171,10 @@ export class PdfWriter {
         color: rgb(0.45, 0.5, 0.56),
       });
     });
-    return Buffer.from(await this.doc.save());
+    return this.doc.save();
+  }
+
+  async save() {
+    return Buffer.from(await this.saveBytes());
   }
 }

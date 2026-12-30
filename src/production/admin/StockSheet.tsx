@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, Download, Pencil, Printer, Search } from 'lucide
 import { dateTime, money, mutate, request, send } from '../api';
 import { Empty, Modal, useUI } from '../ui';
 import { useResource } from '../useResource';
+import { StockActions } from './StockActions';
 import { rupeesToPaise, useRole } from './shared';
 
 export type SheetRow = {
@@ -110,14 +111,49 @@ export function StockSheet() {
     setOffset(0);
   };
 
-  async function exportSheet() {
+  const ui = useUI();
+  const total = sheet.data?.total ?? 0;
+  const exportDisabled = !total || exporting || search !== q.trim();
+  async function exportSheet(format: 'pdf' | 'excel') {
     setExporting(true);
     try {
       const all: SheetRow[] = [];
-      for (let at = 0; at < 20000; at += 1000) {
+      for (let at = 0; at < total; at += 1000) {
         const page = await request<Page>(`/admin/stock-sheet?${filter}&limit=1000&offset=${at}`);
+        if (
+          page.total !== total ||
+          page.items.length !== Math.min(1000, total - at) ||
+          page.totals.purchasePaise !== totals?.purchasePaise ||
+          page.totals.soldPaise !== totals.soldPaise ||
+          page.totals.profitPaise !== totals.profitPaise
+        )
+          throw new Error('Stock changed during export. Refresh the sheet and try again.');
         all.push(...page.items);
-        if (all.length >= page.total || !page.items.length) break;
+      }
+      if (format === 'pdf' && totals) {
+        const { stockReport } = await import('./stockPdf');
+        return await stockReport(
+          'Stock sheet',
+          [
+            ['SKU', 60],
+            ['Product', 143],
+            ['Status', 80],
+            ['Purchase', 62],
+            ['Sticker', 62],
+            ['Sold', 62],
+            ['Profit', 60],
+          ],
+          all.map((row) => [
+            row.code,
+            row.name,
+            statusWords[row.status],
+            maybe(row.purchasePricePaise),
+            maybe(row.stickerPricePaise),
+            maybe(row.soldPricePaise),
+            maybe(row.profitPaise),
+          ]),
+          `${totals.pieces} pieces · Purchase ${money(totals.purchasePaise)} · Sales ${money(totals.soldPaise)} · Profit ${money(totals.profitPaise)}`,
+        );
       }
       const { default: writeXlsxFile } = await import('write-excel-file/browser');
       const header = [
@@ -174,7 +210,6 @@ export function StockSheet() {
     }
   }
 
-  const total = sheet.data?.total ?? 0;
   return (
     <>
       <div className="admin-toolbar stock-sheet-filters">
@@ -252,7 +287,7 @@ export function StockSheet() {
             <b className={totals.profitPaise < 0 ? 'red' : 'saving'}>{money(totals.profitPaise)}</b>
           </p>
         )}
-        <div className="cr-actions">
+        <div className="stock-sheet-actions">
           {ticked.size > 0 && (
             <Link
               className="btn btn-primary btn-small"
@@ -263,11 +298,12 @@ export function StockSheet() {
           )}
           <button
             className="btn btn-small"
-            disabled={!total || exporting}
-            onClick={() => void exportSheet()}
+            disabled={exportDisabled}
+            onClick={() => void ui.run(() => exportSheet('excel'))}
           >
             <Download size={15} /> {exporting ? 'Preparing…' : 'Download Excel'}
           </button>
+          <StockActions disabled={exportDisabled} exportPdf={() => exportSheet('pdf')} />
         </div>
       </div>
       <div className="panel table-panel">
@@ -368,7 +404,7 @@ export function StockSheet() {
         {sheet.data && !rows.length && (
           <Empty
             title="No pieces match"
-            detail="Pieces appear here when a supplier delivery is saved under Stock in."
+            detail="Choose Add stock to record a delivery and assign barcodes."
           />
         )}
       </div>

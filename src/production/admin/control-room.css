@@ -1081,11 +1081,18 @@
 }
 .label-preview {
   display: flex;
-  justify-content: center;
-  padding: 24px;
+  justify-content: safe center;
+  overflow: auto;
+  padding: clamp(8px, 2vw, 24px);
   margin: 16px 0 8px;
   background: #e9ebee;
   border-radius: 4px;
+}
+.label-preview > div {
+  flex: none;
+}
+.label-preview > div > div {
+  width: fit-content;
 }
 .label-preview .label {
   box-shadow: 0 0 0 1px #c8ccd2;
@@ -1344,6 +1351,34 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
+}
+.stock-actions,
+.stock-sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.stock-sheet-actions {
+  flex-wrap: wrap;
+}
+.stock-sample-tools {
+  margin-top: 12px;
+}
+.modal.stock-sample {
+  width: min(100%, 660px);
+}
+.stock-sample p {
+  margin: 14px 0;
+  line-height: 1.5;
+}
+.staff-shell .stock-sample table {
+  min-width: 0;
+  width: 100%;
+}
+.staff-shell .stock-sample :is(th, td) {
+  padding: 8px 6px;
+  white-space: normal;
 }
 .stock-in-file small {
   color: var(--muted);
@@ -1368,6 +1403,7 @@
 }
 .stock-in-tools label span {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .stock-in-tools input {
@@ -2711,6 +2747,50 @@ body:not(.staff-light) .staff-shell {
 .staff-shell .admin-sidebar-note {
   font-size: 12px;
 }
+@media (max-width: 850px) {
+  .staff-shell .admin-layout {
+    display: block;
+  }
+  .staff-shell .admin-sidebar {
+    position: static;
+    max-height: none;
+    padding: 4px;
+    margin-bottom: 14px;
+  }
+  .staff-shell .admin-sidebar nav {
+    display: flex;
+    flex-direction: row;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    overflow-x: auto;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .staff-shell .admin-nav-group {
+    flex: none;
+    flex-direction: row;
+    margin: 0;
+  }
+  .staff-shell .admin-nav-heading,
+  .staff-shell .admin-sidebar-note,
+  .staff-shell .admin-sidebar > .text-link {
+    display: none;
+  }
+}
+@media (max-width: 400px) {
+  .staff-shell .staff-theme span {
+    display: none;
+  }
+  .staff-shell .stock-actions .btn {
+    padding-inline: 10px;
+  }
+  .staff-shell .stock-sample :is(th, td) {
+    padding: 6px 3px;
+    font-size: 11px;
+    letter-spacing: normal;
+  }
+}
 
 /* Dashboard tiles */
 .staff-shell .kpi {
@@ -2821,7 +2901,7 @@ body.staff-light .modal {
   object-fit: contain;
   border-radius: 5px;
 }
-.garage-settings-row > :is(strong,span) {
+.garage-settings-row > :is(strong, span) {
   flex: 1;
   overflow-wrap: anywhere;
 }

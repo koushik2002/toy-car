@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Copy,
   Download,
+  Eye,
   FileUp,
   Paperclip,
   Plus,
@@ -16,6 +17,7 @@ import { apiBase, dateTime, money, mutate, request } from '../api';
 import { Badge, Empty, ErrorPanel, Modal, PageLoading, useUI } from '../ui';
 import { useResource } from '../useResource';
 import { PageHeading, rupeesToPaise, useRole } from './shared';
+import { StockActions } from './StockActions';
 import {
   pdfLines,
   purchasePricePerPiece,
@@ -63,6 +65,7 @@ const pieceWords: Record<Piece['state'], string> = {
 const rupees = (paise: number | null) => (paise === null ? '' : (paise / 100).toFixed(2));
 
 export function PurchasesPage() {
+  const ui = useUI();
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   useEffect(() => {
@@ -72,6 +75,34 @@ export function PurchasesPage() {
   const query = new URLSearchParams();
   if (search) query.set('q', search);
   const list = useResource<{ items: ReceiptSummary[] }>(`/admin/purchases?${query}`);
+  const exportDisabled = !list.data?.items.length || search !== q.trim();
+
+  async function exportPdf() {
+    const { stockReport } = await import('./stockPdf');
+    const receipts = list.data?.items ?? [];
+    await stockReport(
+      'Stock in',
+      [
+        ['Receipt', 98],
+        ['Supplier', 112],
+        ['Invoice', 80],
+        ['Date', 65],
+        ['Status', 52],
+        ['Pieces', 38],
+        ['Total (INR)', 72],
+      ],
+      receipts.map((row) => [
+        row.receiptNumber,
+        row.supplierName,
+        row.supplierInvoiceNo,
+        row.supplierInvoiceDate ?? '',
+        statusWords[row.status],
+        String(row.units),
+        rupees(row.totalCostPaise),
+      ]),
+      `${receipts.length} receipts shown${search ? ' · Search ' + search : ''}`,
+    );
+  }
 
   async function exportList() {
     const { default: writeXlsxFile } = await import('write-excel-file/browser');
@@ -110,9 +141,7 @@ export function PurchasesPage() {
   return (
     <>
       <PageHeading title="STOCK IN.">
-        <Link className="btn btn-primary btn-small" to="/admin/purchases/new">
-          <Plus size={15} /> Stock in
-        </Link>
+        <StockActions disabled={exportDisabled} exportPdf={exportPdf} />
       </PageHeading>
       <p className="muted">
         Every delivery from a supplier. Upload the supplier&rsquo;s invoice, check the prices, and
@@ -130,8 +159,8 @@ export function PurchasesPage() {
         </div>
         <button
           className="btn btn-small"
-          onClick={() => void exportList()}
-          disabled={!list.data?.items.length}
+          onClick={() => void ui.run(exportList)}
+          disabled={exportDisabled}
         >
           <Download size={15} /> Export Excel
         </button>
@@ -313,6 +342,78 @@ async function excelRows(file: File): Promise<Row[]> {
       });
   }
   return rows.slice(0, 500);
+}
+
+const sampleLines = [
+  ['Hot Wheels Roadster 1:64', '2', '150.00', '5%', '300.00'],
+  ['Matchbox Rally Car 1:64', '1', '300.00', '5%', '300.00'],
+];
+
+function InvoiceSample() {
+  const [open, setOpen] = useState(false);
+  const ui = useUI();
+  async function download() {
+    const { sampleInvoice } = await import('./stockPdf');
+    await sampleInvoice(sampleLines);
+  }
+  return (
+    <div className="stock-sample-tools">
+      <button className="btn btn-small" type="button" onClick={() => setOpen(true)}>
+        <Eye size={16} /> Preview sample PDF
+      </button>
+      {open && (
+        <Modal
+          title="Sample supplier invoice"
+          className="stock-sample"
+          onClose={() => setOpen(false)}
+        >
+          <p>Sample Diecast Supply · SAMPLE-001 · 2026-12-01</p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Description</th>
+                  <th>Qty</th>
+                  <th>Rate</th>
+                  <th>GST</th>
+                  <th>Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sampleLines.map((line) => (
+                  <tr key={line[0]}>
+                    {line.map((value, index) => (
+                      <td key={index}>{value}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p>
+            ₹600 subtotal + ₹30 IGST + ₹30 shipping = <b>₹660 total</b>
+          </p>
+          <p>
+            Use a PDF with selectable text and one line per product. Include Description, Qty and
+            Amount after discounts, before tax and shipping. Enter scanned invoices manually.
+          </p>
+          <p>
+            <b>2 lines → 3 barcodes.</b> The two Roadsters and one Rally Car each get a row. Check
+            the prices, enter sticker prices and leave each SKU blank (New). Choose{' '}
+            <b>Save and give SKUs</b>, then <b>Print labels</b>.
+          </p>
+          <p className="muted">Previewing or uploading adds no stock. Only save a real delivery.</p>
+          <button
+            className="btn btn-primary btn-small"
+            type="button"
+            onClick={() => void ui.run(download)}
+          >
+            <Download size={16} /> Download sample PDF
+          </button>
+        </Modal>
+      )}
+    </div>
+  );
 }
 
 function StockInPage() {
@@ -511,7 +612,7 @@ function StockInPage() {
       <Link className="back-link" to="/admin/purchases">
         <ArrowLeft size={15} /> All stock in
       </Link>
-      <PageHeading title="STOCK IN." />
+      <PageHeading title="ADD STOCK." />
       <div className="panel stock-in-upload">
         <label className="stock-in-file">
           <FileUp size={22} />
@@ -523,9 +624,11 @@ function StockInPage() {
             type="file"
             accept=".pdf,.xlsx,.jpg,.jpeg,.png"
             aria-label="Supplier invoice file"
+            disabled={reading || busy}
             onChange={(event) => void chooseFile(event.target.files?.[0] ?? null)}
           />
         </label>
+        <InvoiceSample />
         {reading && <p className="muted">Reading the invoice…</p>}
         <div className="stock-in-details">
           <label>
