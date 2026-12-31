@@ -47,9 +47,15 @@ export function ProductCard({ product }: { product: CatalogueProduct }) {
     <article className={`product-card ${!product.available ? 'sold-out' : ''}`}>
       <div className="product-image">
         <Link to={`/product/${product.id}`} aria-label={`View ${product.name}`}>
-          <Photo url={photo?.url} alt={`${product.brand} ${product.name} miniature model`} />
+          <Photo
+            url={photo?.url}
+            alt={photo?.alt || `${product.brand} ${product.name} miniature model`}
+          />
         </Link>
         <div className="card-badges">
+          {photo?.url.includes('/samples/') && (
+            <span className="condition-badge">SAMPLE PHOTO</span>
+          )}
           {product.rare ? (
             <span className="rare-badge">✦ RARE FIND</span>
           ) : isNewDrop(product) ? (

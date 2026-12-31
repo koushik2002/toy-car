@@ -358,3 +358,6 @@ Tally, or deployment without them. Use `docs/final-qa-report.md` as the release 
 
 - Published all 56 named models on staging for client review at the owner's request, via an audited D1 maintenance operation. 54 had positive stock and none had five photographs at the time. The existing missing-photo placeholders appear until genuine product images are uploaded. The API still enforces its normal publish requirements.
 - Deployed the tested fixes to staging Worker version 982df2fd-f6e6-4e28-a5ff-020564b59afa. Playwright validated the homepage, 56-product catalogue, search and product details at 1440 px and 360 px with no console errors.
+
+- Added 280 illustrative sample photo slots to the 56 staging models using existing static sample assets. Preserved any occupied slots. The storefront identifies samples on cards and in the photo gallery. Replace illustrative images with actual model photos before the public launch.
+- Staging Worker version 9eba9e1c-dacb-4026-842f-c5fc69b404a1 deployed successfully. Visible Chrome Playwright verified customer sign-in, five image views, adding two different products, quantity increase/decrease, cart persistence after reload, removal, checkout preview and empty cart at 1440 px and 360 px. No live order or payment was submitted. Lint and production build passed.

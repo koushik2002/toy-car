@@ -178,9 +178,11 @@ export function ProductPage() {
               );
             })}
             <p>
-              {images.length >= 5
-                ? 'Five views of this model.'
-                : `${images.length} of 5 views available.`}
+              {images.some((image) => image.url.includes('/samples/'))
+                ? `${images.length} illustrative sample views.`
+                : images.length >= 5
+                  ? 'Five views of this model.'
+                  : `${images.length} of 5 views available.`}
               <br />
               {images.some((image) => image.url.includes('/samples/'))
                 ? 'Sample photos until the final shoot.'
