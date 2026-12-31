@@ -119,6 +119,16 @@
 .table-product .photo-missing span {
   display: none;
 }
+.product-editor .form-grid > *,
+.product-editor .cr-checks,
+.product-editor .check-row {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.product-editor .cr-checks input[type='checkbox'] {
+  width: 16px;
+  min-height: 0;
+}
 .cr-editor-status {
   display: flex;
   align-items: center;
@@ -151,6 +161,7 @@
 }
 .cr-photo-slot {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   align-content: start;
 }
@@ -167,7 +178,29 @@
   font-size: 12px;
 }
 .cr-photo-slot .upload-label {
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 8px;
+  margin: 0;
+  cursor: pointer;
   font-size: 12px;
+}
+.cr-photo-slot .upload-label:focus-within {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+/* Keep the native file picker accessible without its filename widening the grid. */
+.staff-shell .cr-photo-slot .upload-label input[type='file'] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
 }
 .cr-editor-actions {
   display: flex;
@@ -1503,7 +1536,7 @@
   padding: 4px 6px;
   vertical-align: middle;
 }
-.sheet input {
+.sheet input:not([type='checkbox']) {
   width: 100%;
   min-width: 140px;
   padding: 6px 8px;
@@ -2971,6 +3004,11 @@ body.staff-light .modal {
 .staff-shell .stock-sheet td:first-child {
   width: 44px;
   padding-inline: 14px 6px;
+}
+.stock-sheet input[type='checkbox'] {
+  width: 22px;
+  height: 22px;
+  min-height: 0;
 }
 .staff-shell .desk-scan input:not([type='checkbox']):not([type='radio']):not([type='range']) {
   font-size: 19px;

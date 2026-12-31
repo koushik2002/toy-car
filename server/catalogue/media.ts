@@ -89,7 +89,32 @@ export async function registerMediaRoutes(
   config: ServerConfig,
   { files, images }: MediaDependencies,
 ) {
-  const publicBase = config.mediaPublicBaseUrl?.replace(/\/$/, '');
+  let publicBase = config.mediaPublicBaseUrl?.replace(/\/$/, '');
+  // Local R2 has no public hostname. Expose only generated product photos, never invoice files.
+  if (!config.production && !publicBase && files && images) {
+    publicBase = '/api/local-media';
+    app.get<{ Params: { id: string; slot: number; file: string } }>(
+      '/api/local-media/products/:id/:slot/:file',
+      {
+        schema: {
+          params: {
+            ...params,
+            required: [...params.required, 'file'],
+            properties: {
+              ...params.properties,
+              file: { type: 'string', pattern: '^[a-f0-9-]{36}\\.webp$' },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const { id, slot, file } = request.params;
+        const photo = await files.get(`products/${id}/${slot}/${file}`);
+        if (!photo) return fail(reply, 404, 'IMAGE_NOT_FOUND', 'Photo not found.');
+        return reply.header('Content-Type', 'image/webp').send(photo.bytes);
+      },
+    );
+  }
   app.put<{ Params: { id: string; slot: number } }>(
     '/api/admin/products/:id/images/:slot',
     {

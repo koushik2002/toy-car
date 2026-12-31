@@ -314,7 +314,7 @@ function ProductEditor({
     <Modal
       title={product ? `Edit ${product.name}` : 'Add collectible'}
       onClose={onClose}
-      className="wide-modal"
+      className="wide-modal product-editor"
     >
       <form onSubmit={save}>
         {product?.requiresReview && (
@@ -532,6 +532,7 @@ function ProductEditor({
                     {current ? 'Replace' : 'Upload'}
                     <input
                       type="file"
+                      aria-label={`${current ? 'Replace' : 'Upload'} ${name} photo`}
                       accept="image/jpeg,image/png,image/webp,image/avif,image/heif"
                       disabled={busy}
                       onChange={(event) => {
